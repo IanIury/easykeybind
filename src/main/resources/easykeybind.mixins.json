@@ -1,0 +1,24 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "org.ian.easykeybind.mixin",
+  "compatibilityLevel": "JAVA_21",
+  "mixins": [
+  ],
+  "client": [
+    "KeyboardHandlerMixin",
+    "MouseHandlerMixin",
+    "MouseHandlerAccessor",
+    "MinecraftAccessor",
+    "KeyMappingAccessor",
+    "KeyMappingMixin",
+    "KeyMappingLookupMixin",
+    "IKeyMappingExtensionMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  },
+  "overwrites": {
+    "requireAnnotations": true
+  }
+}

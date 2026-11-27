@@ -1,0 +1,358 @@
+package org.ian.easykeybind.core.keyboard
+
+import org.ian.easykeybind.core.conflict.ConflictDetector
+import org.ian.easykeybind.core.conflict.QuickBindPlanner
+import org.ian.easykeybind.core.model.KeyBindingSnapshot
+import org.ian.easykeybind.core.model.KeyCode
+import org.ian.easykeybind.core.model.KeyInputType
+import org.ian.easykeybind.core.model.KeyModifierType
+import org.ian.easykeybind.core.model.ModifierFilter
+import org.ian.easykeybind.core.model.VirtualInputId
+
+enum class VirtualKeyStatus {
+    FREE,
+    IN_USE,
+    CONFLICT
+}
+
+data class VirtualKeyCellState(
+    val keyDef: VirtualKeyDef,
+    val status: VirtualKeyStatus,
+    val sameContextBindings: List<KeyBindingSnapshot>,
+    val allBindingsForKeyAndModifier: List<KeyBindingSnapshot>,
+    val isAssignedToTarget: Boolean,
+    val isModifierInUse: Boolean = false,
+    val modifierUsedInBindings: List<KeyBindingSnapshot> = emptyList(),
+    val isActiveModifierFilter: Boolean = false
+)
+
+data class KeyAutoResolveMove(
+    val bindingId: String,
+    val newKeyCode: Int,
+    val newModifier: KeyModifierType,
+    val newCustomModifier: KeyCode? = null
+)
+
+class VirtualKeyboardState(
+    var targetBindingId: String,
+    initialModifier: KeyModifierType = KeyModifierType.NONE,
+    initialCustomModifier: KeyCode? = null
+) {
+    var modifierFilter: ModifierFilter = ModifierFilter(
+        standard = if (initialCustomModifier != null && !initialCustomModifier.isUnknown) KeyModifierType.NONE else initialModifier,
+        customKey = initialCustomModifier?.takeUnless { it.isUnknown }
+    )
+
+    var selectedModifier: KeyModifierType
+        get() = modifierFilter.standard
+        set(value) {
+            modifierFilter = ModifierFilter(standard = value, customKey = null)
+        }
+
+    var customModifierKey: KeyCode?
+        get() = modifierFilter.customKey
+        set(value) {
+            val clean = value?.takeUnless { it.isUnknown }
+            modifierFilter = if (clean != null) {
+                ModifierFilter(standard = KeyModifierType.NONE, customKey = clean)
+            } else {
+                ModifierFilter(standard = modifierFilter.standard, customKey = null)
+            }
+        }
+
+    private var cellStates: Map<VirtualInputId, VirtualKeyCellState> = emptyMap()
+
+    fun refresh(allBindings: List<KeyBindingSnapshot>, extraMouseButtons: Set<Int> = emptySet()) {
+        val targetBinding = allBindings.firstOrNull { it.id == targetBindingId }
+        val targetContext = targetBinding?.context
+
+        val detectedExtraButtons = HashSet(extraMouseButtons)
+        val modifierBindingsByInput = HashMap<VirtualInputId, MutableList<KeyBindingSnapshot>>()
+
+        for (binding in allBindings) {
+            if (!binding.key.isUnknown && binding.key.type == KeyInputType.MOUSE && binding.key.value in 5..7) {
+                detectedExtraButtons.add(binding.key.value)
+            }
+            if (!binding.defaultKey.isUnknown && binding.defaultKey.type == KeyInputType.MOUSE && binding.defaultKey.value in 5..7) {
+                detectedExtraButtons.add(binding.defaultKey.value)
+            }
+            val cm = binding.customModifier
+            if (cm != null && !cm.isUnknown && cm.type == KeyInputType.MOUSE && cm.value in 5..7) {
+                detectedExtraButtons.add(cm.value)
+            }
+
+            if (!binding.key.isUnknown) {
+                val modInputId = if (cm != null && !cm.isUnknown) {
+                    VirtualInputId(cm.type, cm.value)
+                } else {
+                    standardModifierInputId(binding.modifier)
+                }
+                if (modInputId != null) {
+                    modifierBindingsByInput.getOrPut(modInputId) { mutableListOf() }.add(binding)
+                }
+            }
+        }
+
+        val activeFilter = modifierFilter
+        val activeFilterModInputId = activeFilter.customKey
+            ?.takeUnless { it.isUnknown }
+            ?.let { VirtualInputId(it.type, it.value) }
+            ?: standardModifierInputId(activeFilter.standard)
+
+        val allDefs = KeyboardLayout.allKeys + KeyboardLayout.mouseKeys(detectedExtraButtons)
+        val map = HashMap<VirtualInputId, VirtualKeyCellState>(allDefs.size)
+
+        for (keyDef in allDefs) {
+            val matchingForCombo = allBindings.filter { binding ->
+                !binding.key.isUnknown &&
+                    binding.key.type == keyDef.inputType &&
+                    binding.key.value == keyDef.glfwCode &&
+                    binding.matchesFilter(activeFilter)
+            }
+
+            val sameContext = if (targetContext != null) {
+                matchingForCombo.filter { it.context.conflictsWith(targetContext) }
+            } else {
+                matchingForCombo
+            }
+
+            val hasContextConflict = hasAnyConflictingPair(matchingForCombo) ||
+                (targetContext != null && sameContext.size >= 2)
+
+            val status = when {
+                matchingForCombo.isEmpty() -> VirtualKeyStatus.FREE
+                hasContextConflict -> VirtualKeyStatus.CONFLICT
+                else -> VirtualKeyStatus.IN_USE
+            }
+
+            val isAssignedToTarget = targetBinding != null &&
+                !targetBinding.key.isUnknown &&
+                targetBinding.key.type == keyDef.inputType &&
+                targetBinding.key.value == keyDef.glfwCode &&
+                targetBinding.matchesFilter(activeFilter)
+
+            val modUsedIn = modifierBindingsByInput[keyDef.inputId]?.toList() ?: emptyList()
+
+            map[keyDef.inputId] = VirtualKeyCellState(
+                keyDef = keyDef,
+                status = status,
+                sameContextBindings = sameContext,
+                allBindingsForKeyAndModifier = matchingForCombo,
+                isAssignedToTarget = isAssignedToTarget,
+                isModifierInUse = modUsedIn.isNotEmpty(),
+                modifierUsedInBindings = modUsedIn,
+                isActiveModifierFilter = activeFilterModInputId == keyDef.inputId
+            )
+        }
+        cellStates = map
+    }
+
+    private fun standardModifierInputId(modifier: KeyModifierType): VirtualInputId? = when (modifier) {
+        KeyModifierType.NONE -> null
+        KeyModifierType.SHIFT -> VirtualInputId(KeyInputType.KEYBOARD, 340)
+        KeyModifierType.RIGHT_SHIFT -> VirtualInputId(KeyInputType.KEYBOARD, 344)
+        KeyModifierType.CONTROL -> VirtualInputId(KeyInputType.KEYBOARD, 341)
+        KeyModifierType.RIGHT_CONTROL -> VirtualInputId(KeyInputType.KEYBOARD, 345)
+        KeyModifierType.ALT -> VirtualInputId(KeyInputType.KEYBOARD, 342)
+        KeyModifierType.RIGHT_ALT -> VirtualInputId(KeyInputType.KEYBOARD, 346)
+    }
+
+    fun getCellState(glfwCode: Int): VirtualKeyCellState? =
+        cellStates[VirtualInputId(KeyInputType.KEYBOARD, glfwCode)]
+
+    fun getCellState(inputType: KeyInputType, code: Int): VirtualKeyCellState? =
+        cellStates[VirtualInputId(inputType, code)]
+
+    fun getCellState(inputId: VirtualInputId): VirtualKeyCellState? = cellStates[inputId]
+
+    fun getAllCellStates(): Map<VirtualInputId, VirtualKeyCellState> = cellStates
+
+    private fun hasAnyConflictingPair(bindings: List<KeyBindingSnapshot>): Boolean {
+        for (i in bindings.indices) {
+            for (j in i + 1 until bindings.size) {
+                if (bindings[i].context.conflictsWith(bindings[j].context)) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    companion object {
+        fun planConflictAutoResolution(
+            glfwCode: Int,
+            modifier: KeyModifierType,
+            allBindings: List<KeyBindingSnapshot>
+        ): List<KeyAutoResolveMove> {
+            return planConflictAutoResolution(
+                inputType = KeyInputType.KEYBOARD,
+                code = glfwCode,
+                filter = ModifierFilter(standard = modifier),
+                allBindings = allBindings
+            )
+        }
+
+        /**
+         * Plans deterministic auto-resolution moves for conflicting bindings on (inputType, code, filter):
+         * keeps the first binding (plus any non-conflicting context siblings) and moves conflicting
+         * bindings to the nearest free keyboard keys (or Right Alt + key as fallback).
+         */
+        fun planConflictAutoResolution(
+            inputType: KeyInputType,
+            code: Int,
+            filter: ModifierFilter,
+            allBindings: List<KeyBindingSnapshot>
+        ): List<KeyAutoResolveMove> {
+            val onKey = allBindings.filter { binding ->
+                !binding.key.isUnknown &&
+                    binding.key.type == inputType &&
+                    binding.key.value == code &&
+                    binding.matchesFilter(filter)
+            }
+            if (onKey.size < 2) return emptyList()
+
+            val kept = mutableListOf<KeyBindingSnapshot>()
+            val toMove = mutableListOf<KeyBindingSnapshot>()
+            for (binding in onKey) {
+                val conflictsWithKept = kept.any { it.context.conflictsWith(binding.context) }
+                if (kept.isEmpty() || !conflictsWithKept) {
+                    kept += binding
+                } else {
+                    toMove += binding
+                }
+            }
+            if (toMove.isEmpty()) return emptyList()
+
+            val originDef = if (inputType == KeyInputType.KEYBOARD) {
+                KeyboardLayout.allKeys.firstOrNull { it.glfwCode == code }
+            } else {
+                KeyboardLayout.allMouseKeys.firstOrNull { it.glfwCode == code }
+            }
+            val originX = originDef?.xUnits ?: 5.0f
+            val originRow = originDef?.rowIndex?.toFloat() ?: 2.0f
+
+            val customMod = filter.customKey
+            val standardMod = if (filter.isCustom) KeyModifierType.NONE else filter.standard
+
+            val candidateKeys = KeyboardLayout.allKeys
+                .filter { def ->
+                    !def.isModifierKey &&
+                        def.glfwCode != 256 &&
+                        !(inputType == KeyInputType.KEYBOARD && def.glfwCode == code) &&
+                        !(customMod != null && customMod.type == KeyInputType.KEYBOARD && def.glfwCode == customMod.value) &&
+                        !QuickBindPlanner.isOsReservedShortcut(def.glfwCode, KeyModifierType.NONE)
+                }
+                .sortedWith(
+                    compareBy<VirtualKeyDef> {
+                        when (it.block) {
+                            KeyboardBlock.MAIN -> 0
+                            KeyboardBlock.NAVIGATION -> 1
+                            KeyboardBlock.NUMPAD -> 2
+                            KeyboardBlock.MOUSE -> 3
+                        }
+                    }.thenBy { def ->
+                        val dx = def.xUnits - originX
+                        val dy = (def.rowIndex - originRow) * 1.4f
+                        dx * dx + dy * dy
+                    }
+                )
+
+            val simulated = allBindings.toMutableList()
+            val moves = mutableListOf<KeyAutoResolveMove>()
+
+            for (binding in toMove) {
+                var chosen: Triple<Int, KeyModifierType, KeyCode?>? = null
+
+                // 1. Prefer nearby free keyboard key with the same modifier / custom chord
+                for (candidate in candidateKeys) {
+                    if (!filter.isCustom && QuickBindPlanner.isOsReservedShortcut(candidate.glfwCode, standardMod)) continue
+                    val candidateCode = KeyCode(
+                        type = KeyInputType.KEYBOARD,
+                        value = candidate.glfwCode,
+                        nameKey = "key.keyboard.${candidate.glfwCode}",
+                        displayLabel = candidate.displayTitle
+                    )
+                    if (ConflictDetector.isCombinationFreeFor(
+                            targetBindingId = binding.id,
+                            targetContext = binding.context,
+                            key = candidateCode,
+                            modifier = standardMod,
+                            allBindings = simulated,
+                            customModifier = customMod
+                        )
+                    ) {
+                        chosen = Triple(candidate.glfwCode, standardMod, customMod)
+                        break
+                    }
+                }
+
+                // 2. Fallback: Right Alt + original keyboard key (if keyboard and not already Right Alt / custom)
+                if (chosen == null && inputType == KeyInputType.KEYBOARD && !filter.isCustom &&
+                    standardMod != KeyModifierType.RIGHT_ALT &&
+                    !QuickBindPlanner.isOsReservedShortcut(code, KeyModifierType.RIGHT_ALT)
+                ) {
+                    val sameKeyCode = KeyCode(
+                        type = KeyInputType.KEYBOARD,
+                        value = code,
+                        nameKey = "key.keyboard.$code",
+                        displayLabel = originDef?.displayTitle ?: ""
+                    )
+                    if (ConflictDetector.isCombinationFreeFor(
+                            targetBindingId = binding.id,
+                            targetContext = binding.context,
+                            key = sameKeyCode,
+                            modifier = KeyModifierType.RIGHT_ALT,
+                            allBindings = simulated
+                        )
+                    ) {
+                        chosen = Triple(code, KeyModifierType.RIGHT_ALT, null)
+                    }
+                }
+
+                // 3. Fallback: nearby free keyboard key with Right Alt
+                if (chosen == null && (filter.isCustom || standardMod != KeyModifierType.RIGHT_ALT)) {
+                    for (candidate in candidateKeys) {
+                        if (QuickBindPlanner.isOsReservedShortcut(candidate.glfwCode, KeyModifierType.RIGHT_ALT)) continue
+                        val candidateCode = KeyCode(
+                            type = KeyInputType.KEYBOARD,
+                            value = candidate.glfwCode,
+                            nameKey = "key.keyboard.${candidate.glfwCode}",
+                            displayLabel = candidate.displayTitle
+                        )
+                        if (ConflictDetector.isCombinationFreeFor(
+                                targetBindingId = binding.id,
+                                targetContext = binding.context,
+                                key = candidateCode,
+                                modifier = KeyModifierType.RIGHT_ALT,
+                                allBindings = simulated
+                            )
+                        ) {
+                            chosen = Triple(candidate.glfwCode, KeyModifierType.RIGHT_ALT, null)
+                            break
+                        }
+                    }
+                }
+
+                if (chosen != null) {
+                    val (newGlfw, newMod, newCustom) = chosen
+                    moves += KeyAutoResolveMove(binding.id, newGlfw, newMod, newCustom)
+                    val idx = simulated.indexOfFirst { it.id == binding.id }
+                    if (idx >= 0) {
+                        simulated[idx] = simulated[idx].copy(
+                            key = KeyCode(
+                                type = KeyInputType.KEYBOARD,
+                                value = newGlfw,
+                                nameKey = "key.keyboard.$newGlfw",
+                                displayLabel = newGlfw.toString()
+                            ),
+                            modifier = newMod,
+                            customModifier = newCustom
+                        )
+                    }
+                }
+            }
+
+            return moves
+        }
+    }
+}
