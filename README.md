@@ -122,4 +122,10 @@ Right-clicking any slice inside the Radial Menu opens an instant quick-action me
   - **Mod ID:** `easykeybind`
   - **Version:** `1.0-SNAPSHOT`
   - **Author:** `IanIury13`
-  - **License:** All Rights Reserved
+  - **License:** [MIT License](LICENSE)
+
+---
+
+### 🤖 Development Note
+This project was designed and developed with **AI assistance**.
+
