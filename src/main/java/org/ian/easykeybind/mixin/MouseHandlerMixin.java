@@ -95,6 +95,14 @@ public abstract class MouseHandlerMixin implements CombatMouseAccess {
         if (action == GLFW.GLFW_PRESS) {
             KeyConflictResolver.INSTANCE.recordMouseButton(button);
 
+            if (this.minecraft.screen instanceof RadialKeybindScreen radialScreen && radialScreen.isTriggeredByMouseTrigger(button)) {
+                if (!radialScreen.tryHandleDoubleTapTrigger()) {
+                    radialScreen.onClose();
+                }
+                ci.cancel();
+                return;
+            }
+
             if (this.minecraft.screen == null && KeyConflictResolver.INSTANCE.tryHandleModShortcutMouseForceOpen(window, button, modifiers)) {
                 ci.cancel();
                 return;

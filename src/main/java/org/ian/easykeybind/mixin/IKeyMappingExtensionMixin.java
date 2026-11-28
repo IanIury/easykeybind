@@ -52,4 +52,25 @@ public interface IKeyMappingExtensionMixin {
             }
         }
     }
+
+    @Inject(
+        method = "isConflictContextAndModifierActive()Z",
+        at = @At("HEAD"),
+        cancellable = true,
+        remap = false
+    )
+    private void easykeybind$onIsConflictContextAndModifierActive(
+        CallbackInfoReturnable<Boolean> cir
+    ) {
+        if ((Object) this instanceof KeyMapping self) {
+            KeyMapping activeExclusive = ExclusiveDispatchContext.getActiveMapping();
+            if (activeExclusive != null) {
+                if (self != activeExclusive) {
+                    cir.setReturnValue(false);
+                    return;
+                }
+                cir.setReturnValue(self.getKeyConflictContext().isActive());
+            }
+        }
+    }
 }

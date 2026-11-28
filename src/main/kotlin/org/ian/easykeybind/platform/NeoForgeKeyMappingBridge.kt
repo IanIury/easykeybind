@@ -300,17 +300,20 @@ class NeoForgeKeyMappingBridge(
 
     override fun toggleIgnored(keyId: String): Boolean {
         DoubleTapGraceTracker.clear()
+        KeyConflictResolver.clearRememberedChoices()
         return configStore.toggleIgnored(keyId)
     }
 
     override fun setIgnored(keyId: String, ignored: Boolean) {
         DoubleTapGraceTracker.clear()
+        KeyConflictResolver.clearRememberedChoices()
         configStore.setIgnored(keyId, ignored)
     }
 
     override fun unignoreAll(keyIds: List<String>) {
         if (keyIds.isEmpty()) return
         DoubleTapGraceTracker.clear()
+        KeyConflictResolver.clearRememberedChoices()
         configStore.setIgnoredBatch(keyIds, false)
     }
 
@@ -326,8 +329,29 @@ class NeoForgeKeyMappingBridge(
         return configStore.toggleCombatScrollMode()
     }
 
+    override fun isRememberChoice(): Boolean {
+        return configStore.isRememberChoice()
+    }
+
+    override fun toggleRememberChoice(): Boolean {
+        val enabled = configStore.toggleRememberChoice()
+        if (!enabled) {
+            DoubleTapGraceTracker.clear()
+        }
+        return enabled
+    }
+
+    override fun getRememberedSliceIndex(key: KeyCode, sliceCount: Int): Int? {
+        return KeyConflictResolver.getRememberedSliceIndex(toInputKey(key), sliceCount)
+    }
+
+    override fun recordRememberedSliceIndex(key: KeyCode, sliceIndex: Int) {
+        KeyConflictResolver.recordLastSelectedIndex(toInputKey(key), sliceIndex)
+    }
+
     override fun resetAllModSettings() {
         DoubleTapGraceTracker.clear()
+        KeyConflictResolver.clearRememberedChoices()
         configStore.resetAllToDefaults(snapshotAllBindings())
     }
 
@@ -388,6 +412,7 @@ class NeoForgeKeyMappingBridge(
 
     fun commitOptionsChange() {
         DoubleTapGraceTracker.clear()
+        KeyConflictResolver.clearRememberedChoices()
         KeyMapping.resetMapping()
         Minecraft.getInstance().options.save()
     }

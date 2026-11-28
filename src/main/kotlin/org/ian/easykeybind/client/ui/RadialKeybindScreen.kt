@@ -1,6 +1,7 @@
 package org.ian.easykeybind.client.ui
 
 import com.mojang.blaze3d.platform.InputConstants
+import com.mojang.blaze3d.systems.RenderSystem
 import net.minecraft.ChatFormatting
 import net.minecraft.client.KeyMapping
 import net.minecraft.client.Minecraft
@@ -10,6 +11,7 @@ import net.minecraft.client.resources.language.I18n
 import net.minecraft.network.chat.Component
 import org.ian.easykeybind.core.conflict.ConflictDetectionResult
 import org.ian.easykeybind.core.conflict.QuickAssignPlan
+import org.ian.easykeybind.core.conflict.RememberChoiceTracker
 import org.ian.easykeybind.core.keyboard.KeyboardLayout
 import org.ian.easykeybind.core.model.ContextMenuActionType
 import org.ian.easykeybind.core.model.ContextMenuState
@@ -18,12 +20,14 @@ import org.ian.easykeybind.core.model.KeyInputType
 import org.ian.easykeybind.core.model.KeyModifierType
 import org.ian.easykeybind.core.model.RadialSlice
 import org.ian.easykeybind.core.radial.RadialGeometry
+import org.ian.easykeybind.mixin.MinecraftAccessor
 import org.ian.easykeybind.mixin.MouseHandlerAccessor
 import org.ian.easykeybind.platform.CombatMouseAccess
 import org.ian.easykeybind.platform.KeyConflictResolver
 import org.ian.easykeybind.platform.KeybindPlatformBridge
 import org.ian.easykeybind.platform.ModIconCache
 import org.lwjgl.glfw.GLFW
+import org.lwjgl.opengl.GL11
 import kotlin.math.PI
 import kotlin.math.atan2
 import kotlin.math.hypot
@@ -96,9 +100,17 @@ class RadialKeybindScreen(
     private var virtualKeyboard: VirtualKeyboardWidget? = null
 
     private var openTimestampMs: Long = System.currentTimeMillis()
-    private var combatSelectedIndex: Int = 0
+    private var combatSelectedIndex: Int = RememberChoiceTracker.resolveInitialSliceIndex(
+        rememberChoiceEnabled = bridge.isRememberChoice(),
+        rememberedIndex = bridge.getRememberedSliceIndex(conflictedKey, slices.size),
+        sliceCount = slices.size
+    )
     private var hasScrolledInCombat: Boolean = false
+    private var hasMouseMovedSinceOpen: Boolean = false
+    private var initialPointerX: Double = Double.NaN
+    private var initialPointerY: Double = Double.NaN
     private var combatToggleRect: CombatButtonRect? = null
+    private var rememberToggleRect: CombatButtonRect? = null
 
     private var radialCenterX: Float = 0f
     private var radialCenterY: Float = 0f
@@ -114,6 +126,24 @@ class RadialKeybindScreen(
             KeyInputType.SCANCODE -> conflictedKey.value == scanCode
             KeyInputType.MOUSE -> false
         }
+    }
+
+    fun isTriggeredByMouseTrigger(button: Int): Boolean {
+        if (button < 3 || conflictedKey.isUnknown) return false
+        return conflictedKey.type == KeyInputType.MOUSE && conflictedKey.value == button
+    }
+
+    fun tryHandleDoubleTapTrigger(): Boolean {
+        if (isDefaultLookupMode || isForcedInspectMode || slices.isEmpty()) return false
+        val targetIdx = RememberChoiceTracker.resolveDoubleTapSliceIndex(
+            rememberChoiceEnabled = bridge.isRememberChoice(),
+            rememberedIndex = bridge.getRememberedSliceIndex(conflictedKey, slices.size),
+            sliceCount = slices.size,
+            openTimestampMs = openTimestampMs,
+            nowMs = System.currentTimeMillis()
+        ) ?: return false
+        confirmSelection(slices[targetIdx])
+        return true
     }
 
     fun isTriggeredByInputKey(inputKey: InputConstants.Key): Boolean {
@@ -219,7 +249,19 @@ class RadialKeybindScreen(
     }
 
     override fun renderBackground(guiGraphics: GuiGraphics, mouseX: Int, mouseY: Int, partialTick: Float) {
-        guiGraphics.fill(0, 0, width, height, 0x36080B12)
+        val parent = parentScreen
+        if (parent != null) {
+            guiGraphics.flush()
+            guiGraphics.pose().pushPose()
+            parent.render(guiGraphics, -1, -1, partialTick)
+            guiGraphics.pose().popPose()
+            guiGraphics.flush()
+            RenderSystem.clear(GL11.GL_DEPTH_BUFFER_BIT, Minecraft.ON_OSX)
+            this.renderBlurredBackground(partialTick)
+            guiGraphics.fill(0, 0, width, height, 0x6C080B12)
+        } else {
+            guiGraphics.fill(0, 0, width, height, 0x36080B12)
+        }
     }
 
     override fun render(guiGraphics: GuiGraphics, mouseX: Int, mouseY: Int, partialTick: Float) {
@@ -233,12 +275,17 @@ class RadialKeybindScreen(
         val curOuter = outerRadius * animScale
 
         val combatGrabbed = isCombatMouseGrabActive()
-        val hoveredIndex = when {
-            slices.isEmpty() -> -1
-            combatGrabbed -> combatSelectedIndex.coerceIn(slices.indices)
+        val blockingOverlayHovered =
             contextMenu?.isMouseOver(mouseX.toDouble(), mouseY.toDouble()) == true ||
                 ignoredTriggersOverlay?.isMouseOver(mouseX.toDouble(), mouseY.toDouble()) == true ||
-                virtualKeyboard?.isMouseOver(mouseX.toDouble(), mouseY.toDouble()) == true -> -1
+                virtualKeyboard?.isMouseOver(mouseX.toDouble(), mouseY.toDouble()) == true ||
+                combatToggleRect?.contains(mouseX.toDouble(), mouseY.toDouble()) == true ||
+                rememberToggleRect?.contains(mouseX.toDouble(), mouseY.toDouble()) == true
+
+        val mouseHoverIndex = when {
+            slices.isEmpty() -> -1
+            combatGrabbed -> combatSelectedIndex.coerceIn(slices.indices)
+            blockingOverlayHovered -> -1
             else -> RadialGeometry.hitTestSlice(
                 centerX = radialCenterX.toDouble(),
                 centerY = radialCenterY.toDouble(),
@@ -248,6 +295,19 @@ class RadialKeybindScreen(
                 mouseX = mouseX.toDouble(),
                 mouseY = mouseY.toDouble()
             )
+        }
+
+        val usePreselectedInNormalMode =
+            slices.isNotEmpty() &&
+                !combatGrabbed &&
+                !blockingOverlayHovered &&
+                ((isCombatScrollActive() && hasScrolledInCombat) || !hasMouseMovedSinceOpen)
+
+        val hoveredIndex = when {
+            slices.isEmpty() -> -1
+            combatGrabbed -> combatSelectedIndex.coerceIn(slices.indices)
+            usePreselectedInNormalMode -> combatSelectedIndex.coerceIn(slices.indices)
+            else -> mouseHoverIndex
         }
 
         // 1. Layer 1: Slices (or empty ring when forced open on an unbound key)
@@ -348,7 +408,7 @@ class RadialKeybindScreen(
 
         // Smooth pointer indicator arc right inside the center hub edge
         if (hoveredIndex >= 0) {
-            val pointerAngle = if (combatGrabbed) {
+            val pointerAngle = if (combatGrabbed || usePreselectedInNormalMode) {
                 slices[hoveredIndex].midAngleRad
             } else {
                 val dx = (mouseX - radialCenterX).toDouble()
@@ -450,8 +510,8 @@ class RadialKeybindScreen(
         // Center Hub: Stylized vector Mouse Icon when key is a mouse button, else bold key label
         renderCenterHubKey(guiGraphics, curInner)
 
-        // Top-right discrete Combat Scroll Mode toggle pill
-        renderCombatToggleButton(guiGraphics, mouseX, mouseY, combatGrabbed)
+        // Top-right discrete Free Look & Remember Choice toggle pills
+        renderTopRightToggleButtons(guiGraphics, mouseX, mouseY, combatGrabbed)
 
         // Bottom hint
         val hintKey = when {
@@ -491,13 +551,17 @@ class RadialKeybindScreen(
         // 9. Right-click Context Menu (Z = 400f)
         contextMenu?.render(guiGraphics, font, mouseX, mouseY)
 
-        // 10. Free Look button tooltip (Z = 450f)
+        // 10. Top-right toggle tooltips (Z = 450f)
         if (!combatGrabbed &&
             ignoredTriggersOverlay == null &&
-            contextMenu?.isMouseOver(mouseX.toDouble(), mouseY.toDouble()) != true &&
-            combatToggleRect?.contains(mouseX.toDouble(), mouseY.toDouble()) == true
+            contextMenu?.isMouseOver(mouseX.toDouble(), mouseY.toDouble()) != true
         ) {
-            renderFreeLookTooltip(guiGraphics, mouseX, mouseY)
+            when {
+                combatToggleRect?.contains(mouseX.toDouble(), mouseY.toDouble()) == true ->
+                    renderFreeLookTooltip(guiGraphics, mouseX, mouseY)
+                rememberToggleRect?.contains(mouseX.toDouble(), mouseY.toDouble()) == true ->
+                    renderRememberChoiceTooltip(guiGraphics, mouseX, mouseY)
+            }
         }
     }
 
@@ -589,47 +653,89 @@ class RadialKeybindScreen(
         }
     }
 
-    private fun renderCombatToggleButton(
+    private fun renderTopRightToggleButtons(
         guiGraphics: GuiGraphics,
         mouseX: Int,
         mouseY: Int,
         combatGrabbed: Boolean
     ) {
-        val enabled = bridge.isCombatScrollMode()
-        val labelKey = if (enabled) "easykeybind.radial.combat_mode.on" else "easykeybind.radial.combat_mode.off"
-        val label = Component.translatable(labelKey).string
         val scale = if (width < 520) 0.72f else 0.78f
-        val bw = (font.width(label) * scale).roundToInt() + 12
         val bh = 16
-        val bx = width - bw - 8
-        val by = 8
-        combatToggleRect = CombatButtonRect(bx, by, bw, bh)
 
-        val hovered = !combatGrabbed && combatToggleRect?.contains(mouseX.toDouble(), mouseY.toDouble()) == true
-        val fill = when {
-            enabled -> if (hovered) 0xDD9A3412.toInt() else 0xCC7C2D12.toInt()
-            hovered -> 0xDD1E3A5F.toInt()
+        val freeLookEnabled = bridge.isCombatScrollMode()
+        val freeLookLabel = Component.translatable(
+            if (freeLookEnabled) "easykeybind.radial.combat_mode.on" else "easykeybind.radial.combat_mode.off"
+        ).string
+        val freeLookW = (font.width(freeLookLabel) * scale).roundToInt() + 12
+        val freeLookX = width - freeLookW - 8
+        val freeLookY = 8
+        combatToggleRect = CombatButtonRect(freeLookX, freeLookY, freeLookW, bh)
+
+        val rememberEnabled = bridge.isRememberChoice()
+        val rememberLabel = Component.translatable(
+            if (rememberEnabled) "easykeybind.radial.remember_choice.on" else "easykeybind.radial.remember_choice.off"
+        ).string
+        val rememberW = (font.width(rememberLabel) * scale).roundToInt() + 12
+
+        val topCardMaxW = min(330, (width * 0.66f).toInt().coerceAtLeast(200))
+        val topCardRight = (width + topCardMaxW) / 2
+        val sideBySideX = freeLookX - 6 - rememberW
+        val (rememberX, rememberY) = if (sideBySideX >= topCardRight + 6) {
+            sideBySideX to freeLookY
+        } else {
+            (width - rememberW - 8) to (freeLookY + bh + 4)
+        }
+        rememberToggleRect = CombatButtonRect(rememberX, rememberY, rememberW, bh)
+
+        val freeLookHovered = !combatGrabbed && combatToggleRect?.contains(mouseX.toDouble(), mouseY.toDouble()) == true
+        val freeLookFill = when {
+            freeLookEnabled -> if (freeLookHovered) 0xDD9A3412.toInt() else 0xCC7C2D12.toInt()
+            freeLookHovered -> 0xDD1E3A5F.toInt()
             else -> 0xBB0F172A.toInt()
         }
-        val border = when {
-            enabled -> 0xFFFB923C.toInt()
-            hovered -> 0xFF38BDF8.toInt()
+        val freeLookBorder = when {
+            freeLookEnabled -> 0xFFFB923C.toInt()
+            freeLookHovered -> 0xFF38BDF8.toInt()
             else -> 0xFF334155.toInt()
         }
-        val txtColor = if (enabled) 0xFFFED7AA.toInt() else 0xFFCBD5E1.toInt()
+        val freeLookTxt = if (freeLookEnabled) 0xFFFED7AA.toInt() else 0xFFCBD5E1.toInt()
+
+        val rememberHovered = !combatGrabbed && rememberToggleRect?.contains(mouseX.toDouble(), mouseY.toDouble()) == true
+        val rememberFill = when {
+            rememberEnabled -> if (rememberHovered) 0xDD115E59.toInt() else 0xCC134E4A.toInt()
+            rememberHovered -> 0xDD1E3A5F.toInt()
+            else -> 0xBB0F172A.toInt()
+        }
+        val rememberBorder = when {
+            rememberEnabled -> 0xFF2DD4BF.toInt()
+            rememberHovered -> 0xFF38BDF8.toInt()
+            else -> 0xFF334155.toInt()
+        }
+        val rememberTxt = if (rememberEnabled) 0xFFCCFBF1.toInt() else 0xFFCBD5E1.toInt()
 
         guiGraphics.flush()
         guiGraphics.pose().pushPose()
         guiGraphics.pose().translate(0f, 0f, 220f)
-        RadialRenderUtils.drawPanel(guiGraphics, bx, by, bw, bh, fill, border)
+        RadialRenderUtils.drawPanel(guiGraphics, freeLookX, freeLookY, freeLookW, bh, freeLookFill, freeLookBorder)
         RadialRenderUtils.drawScaledCenteredText(
             guiGraphics = guiGraphics,
             font = font,
-            text = label,
-            centerX = bx + bw * 0.5f,
-            centerY = by + bh * 0.5f,
+            text = freeLookLabel,
+            centerX = freeLookX + freeLookW * 0.5f,
+            centerY = freeLookY + bh * 0.5f,
             scale = scale,
-            color = txtColor,
+            color = freeLookTxt,
+            shadow = false
+        )
+        RadialRenderUtils.drawPanel(guiGraphics, rememberX, rememberY, rememberW, bh, rememberFill, rememberBorder)
+        RadialRenderUtils.drawScaledCenteredText(
+            guiGraphics = guiGraphics,
+            font = font,
+            text = rememberLabel,
+            centerX = rememberX + rememberW * 0.5f,
+            centerY = rememberY + bh * 0.5f,
+            scale = scale,
+            color = rememberTxt,
             shadow = false
         )
         guiGraphics.flush()
@@ -641,6 +747,21 @@ class RadialKeybindScreen(
         val titleKey = if (enabled) "easykeybind.radial.combat_mode.on" else "easykeybind.radial.combat_mode.off"
         val title = Component.translatable(titleKey).withStyle(ChatFormatting.GOLD, ChatFormatting.BOLD)
         val desc = Component.translatable("easykeybind.free_look.tooltip").withStyle(ChatFormatting.GRAY)
+        val maxTooltipW = min(220, (width - 20).coerceAtLeast(110))
+        val lines = font.split(title, maxTooltipW) + font.split(desc, maxTooltipW)
+        guiGraphics.flush()
+        guiGraphics.pose().pushPose()
+        guiGraphics.pose().translate(0f, 0f, 450f)
+        guiGraphics.renderTooltip(font, lines, mouseX, mouseY)
+        guiGraphics.flush()
+        guiGraphics.pose().popPose()
+    }
+
+    private fun renderRememberChoiceTooltip(guiGraphics: GuiGraphics, mouseX: Int, mouseY: Int) {
+        val enabled = bridge.isRememberChoice()
+        val titleKey = if (enabled) "easykeybind.radial.remember_choice.on" else "easykeybind.radial.remember_choice.off"
+        val title = Component.translatable(titleKey).withStyle(ChatFormatting.AQUA, ChatFormatting.BOLD)
+        val desc = Component.translatable("easykeybind.remember_choice.tooltip").withStyle(ChatFormatting.GRAY)
         val maxTooltipW = min(220, (width - 20).coerceAtLeast(110))
         val lines = font.split(title, maxTooltipW) + font.split(desc, maxTooltipW)
         guiGraphics.flush()
@@ -899,6 +1020,27 @@ class RadialKeybindScreen(
         return candidates.firstOrNull { I18n.exists(it) }
     }
 
+    private fun onRememberChoiceToggled() {
+        val nowEnabled = bridge.toggleRememberChoice()
+        if (!hasMouseMovedSinceOpen && !hasScrolledInCombat) {
+            combatSelectedIndex = RememberChoiceTracker.resolveInitialSliceIndex(
+                rememberChoiceEnabled = nowEnabled,
+                rememberedIndex = bridge.getRememberedSliceIndex(conflictedKey, slices.size),
+                sliceCount = slices.size
+            )
+        }
+    }
+
+    override fun mouseMoved(mouseX: Double, mouseY: Double) {
+        if (initialPointerX.isNaN()) {
+            initialPointerX = mouseX
+            initialPointerY = mouseY
+        } else if (hypot(mouseX - initialPointerX, mouseY - initialPointerY) > 2.5) {
+            hasMouseMovedSinceOpen = true
+        }
+        super.mouseMoved(mouseX, mouseY)
+    }
+
     override fun mouseClicked(mouseX: Double, mouseY: Double, button: Int): Boolean {
         val ignoredPanel = ignoredTriggersOverlay
         if (ignoredPanel != null) {
@@ -909,6 +1051,11 @@ class RadialKeybindScreen(
                 if (button == GLFW.GLFW_MOUSE_BUTTON_LEFT) {
                     if (combatToggleRect?.contains(mouseX, mouseY) == true) {
                         bridge.toggleCombatScrollMode()
+                        syncMouseGrabState()
+                        return true
+                    }
+                    if (rememberToggleRect?.contains(mouseX, mouseY) == true) {
+                        onRememberChoiceToggled()
                         syncMouseGrabState()
                         return true
                     }
@@ -940,6 +1087,11 @@ class RadialKeybindScreen(
                         syncMouseGrabState()
                         return true
                     }
+                    if (rememberToggleRect?.contains(mouseX, mouseY) == true) {
+                        onRememberChoiceToggled()
+                        syncMouseGrabState()
+                        return true
+                    }
                     val keyboard = virtualKeyboard
                     if (keyboard != null && keyboard.isMouseOver(mouseX, mouseY)) {
                         syncMouseGrabState()
@@ -967,9 +1119,14 @@ class RadialKeybindScreen(
             return true
         }
 
-        // Combat Mode toggle button in top-right corner
+        // Top-right toggle buttons (Free Look & Remember Choice)
         if (button == 0 && combatToggleRect?.contains(mouseX, mouseY) == true) {
             bridge.toggleCombatScrollMode()
+            syncMouseGrabState()
+            return true
+        }
+        if (button == 0 && rememberToggleRect?.contains(mouseX, mouseY) == true) {
+            onRememberChoiceToggled()
             syncMouseGrabState()
             return true
         }
@@ -977,6 +1134,15 @@ class RadialKeybindScreen(
         val keyboard = virtualKeyboard
         if (keyboard != null && keyboard.isMouseOver(mouseX, mouseY)) {
             return keyboard.handleClick(mouseX, mouseY, button)
+        }
+
+        // Middle-click when Free Look is ON in GUI (ungrabbed) or on pre-selected slice confirms active choice
+        if (button == GLFW.GLFW_MOUSE_BUTTON_MIDDLE && slices.isNotEmpty() &&
+            ((isCombatScrollActive() && hasScrolledInCombat) || !hasMouseMovedSinceOpen)
+        ) {
+            val chosen = slices[combatSelectedIndex.coerceIn(slices.indices)]
+            confirmSelection(chosen)
+            return true
         }
 
         val hitIndex = RadialGeometry.hitTestSlice(
@@ -989,6 +1155,18 @@ class RadialKeybindScreen(
             mouseY = mouseY
         )
 
+        val distFromCenter = hypot(mouseX - radialCenterX, mouseY - radialCenterY)
+        if (!hasMouseMovedSinceOpen && slices.isNotEmpty() && distFromCenter <= outerRadius * 1.4) {
+            val preselected = slices[combatSelectedIndex.coerceIn(slices.indices)]
+            if (button == 0) {
+                confirmSelection(preselected)
+                return true
+            } else if (button == 1) {
+                openContextMenuForSlice(preselected, mouseX.toInt(), mouseY.toInt())
+                return true
+            }
+        }
+
         if (hitIndex in slices.indices) {
             val clickedSlice = slices[hitIndex]
             if (button == 0) {
@@ -998,7 +1176,7 @@ class RadialKeybindScreen(
                 openContextMenuForSlice(clickedSlice, mouseX.toInt(), mouseY.toInt())
                 return true
             }
-        } else if (button == 0 && hypot(mouseX - radialCenterX, mouseY - radialCenterY) > outerRadius * 1.4) {
+        } else if (button == 0 && distFromCenter > outerRadius * 1.4) {
             if (virtualKeyboard == null) {
                 onClose()
                 return true
@@ -1061,11 +1239,14 @@ class RadialKeybindScreen(
 
     private fun closeAndRestoreScreen() {
         val mc = Minecraft.getInstance()
-        if (parentScreen == null) {
+        val parent = parentScreen
+        if (parent != null) {
+            this.removed()
+            (mc as MinecraftAccessor).`easykeybind$setScreenField`(parent)
+            restoreInitialMousePosition(parent)
+        } else {
             KeyConflictResolver.resyncMovementKeys()
-        }
-        mc.setScreen(parentScreen)
-        if (parentScreen == null) {
+            mc.setScreen(null)
             mc.mouseHandler.grabMouse()
             KeyConflictResolver.resyncMovementKeys()
             KeyConflictResolver.schedulePostCloseMovementResync()
@@ -1086,10 +1267,13 @@ class RadialKeybindScreen(
     }
 
     private fun confirmSelection(slice: RadialSlice) {
+        if (!isDefaultLookupMode && !isForcedInspectMode) {
+            bridge.recordRememberedSliceIndex(conflictedKey, slice.index)
+        }
         val conflictingIds = activeBindings.map { it.id }
         val parent = parentScreen
         if (parent != null) {
-            restoreInitialMousePosition(parent)
+            closeAndRestoreScreen()
             bridge.triggerScreenBinding(
                 keyId = slice.binding.id,
                 conflictingKeyIds = conflictingIds,

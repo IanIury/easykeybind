@@ -9,6 +9,7 @@ import net.neoforged.bus.api.EventPriority
 import net.neoforged.neoforge.client.event.ClientPlayerNetworkEvent
 import net.neoforged.neoforge.client.event.ClientTickEvent
 import net.neoforged.neoforge.client.event.MovementInputUpdateEvent
+import net.neoforged.neoforge.client.event.RenderFrameEvent
 import net.neoforged.neoforge.client.event.ScreenEvent
 import net.neoforged.neoforge.common.NeoForge
 import org.ian.easykeybind.client.ui.RadialKeybindScreen
@@ -16,7 +17,7 @@ import org.lwjgl.glfw.GLFW
 
 /**
  * Registers NeoForge client event listeners with EventPriority.HIGHEST where needed,
- * advances SimulatedKeyDispatcher ticks, and keeps player movement
+ * advances SimulatedKeyDispatcher ticks/render-deferred GUI dispatches, and keeps player movement
  * responsive while RadialKeybindScreen is open.
  */
 object ClientEventBridge {
@@ -33,6 +34,14 @@ object ClientEventBridge {
             if (KeyConflictResolver.tryHandleScreenKeyPressedPre(event.screen, event.keyCode, event.scanCode, event.modifiers)) {
                 event.isCanceled = true
             }
+        }
+
+        bus.addListener(EventPriority.LOWEST, false, ScreenEvent.Render.Post::class.java) { event ->
+            SimulatedKeyDispatcher.onScreenRenderPost(event.screen)
+        }
+
+        bus.addListener(EventPriority.LOWEST, false, RenderFrameEvent.Post::class.java) { _ ->
+            SimulatedKeyDispatcher.onRenderFramePost()
         }
 
         bus.addListener(EventPriority.HIGHEST, false, ClientTickEvent.Pre::class.java) { _ ->

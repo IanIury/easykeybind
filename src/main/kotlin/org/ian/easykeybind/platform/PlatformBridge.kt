@@ -28,6 +28,10 @@ interface KeybindPlatformBridge {
     fun isIgnored(keyId: String): Boolean
     fun isCombatScrollMode(): Boolean
     fun toggleCombatScrollMode(): Boolean
+    fun isRememberChoice(): Boolean
+    fun toggleRememberChoice(): Boolean
+    fun getRememberedSliceIndex(key: KeyCode, sliceCount: Int): Int?
+    fun recordRememberedSliceIndex(key: KeyCode, sliceIndex: Int)
     fun resetAllModSettings()
     fun moveOrSwapKeyBindings(
         sourceKey: KeyCode,

@@ -35,8 +35,22 @@ object SimulatedKeyDispatcher {
         var releaseEmitted: Boolean = false
     )
 
+    private data class PendingGuiKeyDispatch(
+        val targetScreen: Screen,
+        val targetMapping: KeyMapping,
+        val conflictingMappings: List<KeyMapping>,
+        val keyCode: Int,
+        val scanCode: Int,
+        val modifiers: Int,
+        @Volatile var hasRenderedFrame: Boolean = false,
+        var ticksWaiting: Int = 0
+    )
+
     @Volatile
     private var currentSession: DispatchSession? = null
+
+    @Volatile
+    private var pendingGuiDispatch: PendingGuiKeyDispatch? = null
 
     fun triggerImmediateIsolated(
         targetMapping: KeyMapping,
@@ -112,7 +126,17 @@ object SimulatedKeyDispatcher {
         }
 
         val mc = Minecraft.getInstance()
-        mc.setScreen(parentScreen)
+        if (targetMapping === org.ian.easykeybind.EasyKeybind.OPEN_MANAGER_KEY) {
+            mc.setScreen(org.ian.easykeybind.client.ui.VisualKeybindManagerScreen(KeyConflictResolver.bridge))
+            return
+        }
+
+        val currentScreen = mc.screen
+        if (currentScreen !== parentScreen) {
+            currentScreen?.removed()
+            (mc as MinecraftAccessor).`easykeybind$setScreenField`(parentScreen)
+        }
+
         val win = mc.window
         val scaledX = mc.mouseHandler.xpos() * win.guiScaledWidth.toDouble() / win.screenWidth.coerceAtLeast(1).toDouble()
         val scaledY = mc.mouseHandler.ypos() * win.guiScaledHeight.toDouble() / win.screenHeight.coerceAtLeast(1).toDouble()
@@ -123,34 +147,86 @@ object SimulatedKeyDispatcher {
             parentScreen.onClose()
             return
         }
-        if (targetMapping === org.ian.easykeybind.EasyKeybind.OPEN_MANAGER_KEY) {
-            mc.setScreen(org.ian.easykeybind.client.ui.VisualKeybindManagerScreen(KeyConflictResolver.bridge))
-            return
-        }
 
-        // Case 2: Other GUI mod actions -> simulate keyPressed directly on parentScreen
+        // Case 2: Other GUI mod actions -> schedule keyPressed after next rendered frame on parentScreen
         val keyCode = when {
             physicalKey.type == KeyInputType.KEYBOARD && !physicalKey.isUnknown -> physicalKey.value
             targetMapping.key.type == InputConstants.Type.KEYSYM && targetMapping.key != InputConstants.UNKNOWN -> targetMapping.key.value
-            else -> return
+            else -> GLFW.GLFW_KEY_UNKNOWN
         }
-        val effectiveScanCode = if (scanCode != 0) scanCode else GLFW.glfwGetKeyScancode(keyCode).coerceAtLeast(0)
+        val effectiveScanCode = when {
+            scanCode != 0 -> scanCode
+            physicalKey.type == KeyInputType.SCANCODE && !physicalKey.isUnknown -> physicalKey.value
+            keyCode != GLFW.GLFW_KEY_UNKNOWN -> GLFW.glfwGetKeyScancode(keyCode).coerceAtLeast(0)
+            else -> 0
+        }
+        if (keyCode == GLFW.GLFW_KEY_UNKNOWN && effectiveScanCode == 0) {
+            return
+        }
+
+        pendingGuiDispatch = PendingGuiKeyDispatch(
+            targetScreen = parentScreen,
+            targetMapping = targetMapping,
+            conflictingMappings = allConflictingMappings,
+            keyCode = keyCode,
+            scanCode = effectiveScanCode,
+            modifiers = modifiers
+        )
+    }
+
+    fun onScreenRenderPost(screen: Screen) {
+        val pending = pendingGuiDispatch ?: return
+        val mc = Minecraft.getInstance()
+        if (mc.screen === pending.targetScreen && screen === pending.targetScreen) {
+            pending.hasRenderedFrame = true
+        }
+    }
+
+    fun onRenderFramePost() {
+        val pending = pendingGuiDispatch ?: return
+        if (!pending.hasRenderedFrame) return
+        executePendingGuiDispatch(pending)
+    }
+
+    private fun executePendingGuiDispatch(pending: PendingGuiKeyDispatch) {
+        if (pendingGuiDispatch !== pending) return
+        pendingGuiDispatch = null
+
+        val mc = Minecraft.getInstance()
+        val targetScreen = pending.targetScreen
+        if (mc.screen !== targetScreen) return
+
+        resetMappingState(pending.targetMapping)
+        for (mapping in pending.conflictingMappings) {
+            resetMappingState(mapping)
+        }
 
         KeyConflictResolver.runWithoutInterception {
-            ExclusiveDispatchContext.runWithExclusive(targetMapping) {
+            ExclusiveDispatchContext.runWithExclusive(pending.targetMapping) {
+                var handled = false
                 Screen.wrapScreenError({
-                    parentScreen.afterKeyboardAction()
-                    var handled = ClientHooks.onScreenKeyPressedPre(parentScreen, keyCode, effectiveScanCode, modifiers)
+                    targetScreen.afterKeyboardAction()
+                    handled = ClientHooks.onScreenKeyPressedPre(
+                        targetScreen,
+                        pending.keyCode,
+                        pending.scanCode,
+                        pending.modifiers
+                    )
                     if (!handled) {
-                        handled = parentScreen.keyPressed(keyCode, effectiveScanCode, modifiers)
+                        handled = targetScreen.keyPressed(pending.keyCode, pending.scanCode, pending.modifiers)
                     }
                     if (!handled) {
-                        handled = ClientHooks.onScreenKeyPressedPost(parentScreen, keyCode, effectiveScanCode, modifiers)
+                        handled = ClientHooks.onScreenKeyPressedPost(
+                            targetScreen,
+                            pending.keyCode,
+                            pending.scanCode,
+                            pending.modifiers
+                        )
                     }
-                    if (!handled) {
-                        ClientHooks.onKeyInput(keyCode, effectiveScanCode, GLFW.GLFW_PRESS, modifiers)
-                    }
-                }, "keyPressed event handler", parentScreen.javaClass.canonicalName)
+                }, "keyPressed event handler", targetScreen.javaClass.canonicalName)
+                if (!handled && mc.screen === targetScreen) {
+                    ClientHooks.onKeyInput(pending.keyCode, pending.scanCode, GLFW.GLFW_PRESS, pending.modifiers)
+                }
             }
         }
     }
@@ -230,6 +306,20 @@ object SimulatedKeyDispatcher {
     }
 
     fun onClientTickPre() {
+        pendingGuiDispatch?.let { pending ->
+            val mc = Minecraft.getInstance()
+            if (mc.screen !== pending.targetScreen) {
+                pendingGuiDispatch = null
+            } else if (pending.hasRenderedFrame) {
+                executePendingGuiDispatch(pending)
+            } else {
+                pending.ticksWaiting++
+                if (pending.ticksWaiting > 10) {
+                    pendingGuiDispatch = null
+                }
+            }
+        }
+
         val session = currentSession ?: return
         val mc = Minecraft.getInstance()
 
@@ -260,6 +350,7 @@ object SimulatedKeyDispatcher {
     }
 
     fun clearAll() {
+        pendingGuiDispatch = null
         val session = currentSession ?: return
         releaseSession(session, emitEvent = false)
     }

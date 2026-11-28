@@ -1,6 +1,7 @@
 package org.ian.easykeybind.platform
 
 import com.mojang.blaze3d.platform.InputConstants
+import com.mojang.blaze3d.vertex.BufferUploader
 import net.minecraft.client.KeyMapping
 import net.minecraft.client.Minecraft
 import net.minecraft.client.gui.screens.Screen
@@ -12,9 +13,11 @@ import org.ian.easykeybind.core.config.KeybindConfigStore
 import org.ian.easykeybind.core.conflict.ConflictDetectionResult
 import org.ian.easykeybind.core.conflict.ConflictDetector
 import org.ian.easykeybind.core.conflict.QuickBindPlanner
+import org.ian.easykeybind.core.conflict.RememberChoiceTracker
 import org.ian.easykeybind.core.model.KeyCode
 import org.ian.easykeybind.core.model.KeyModifierType
 import org.ian.easykeybind.mixin.KeyMappingAccessor
+import org.ian.easykeybind.mixin.MinecraftAccessor
 import org.lwjgl.glfw.GLFW
 import java.nio.file.Path
 import java.util.concurrent.ConcurrentHashMap
@@ -53,6 +56,7 @@ object KeyConflictResolver {
     private var pendingPostCloseMovementResync = false
 
     private val discoveredExtraMouseButtons = ConcurrentHashMap.newKeySet<Int>()
+    val lastSelectedIndexByKey: MutableMap<InputConstants.Key, Int> = ConcurrentHashMap()
 
     fun init(configDir: Path) {
         if (initialized) return
@@ -402,8 +406,9 @@ object KeyConflictResolver {
 
         forceClearBindingsForKey(inputKey)
         forceClearBindingsForKey(EasyKeybind.OPEN_MANAGER_KEY.key)
-        mc.setScreen(
-            RadialKeybindScreen(
+        openRadialScreen(
+            mc = mc,
+            radialScreen = RadialKeybindScreen(
                 conflictResult = ConflictDetectionResult(
                     pressedKey = keyCode,
                     activeModifier = KeyModifierType.NONE,
@@ -415,7 +420,8 @@ object KeyConflictResolver {
                 pressedModifiers = modifiers,
                 isDefaultLookupMode = false,
                 isForcedInspectMode = true
-            )
+            ),
+            parentScreen = parentScreen
         )
         return true
     }
@@ -440,8 +446,9 @@ object KeyConflictResolver {
 
         forceClearBindingsForKey(inputKey)
         forceClearBindingsForKey(EasyKeybind.OPEN_MANAGER_KEY.key)
-        mc.setScreen(
-            RadialKeybindScreen(
+        openRadialScreen(
+            mc = mc,
+            radialScreen = RadialKeybindScreen(
                 conflictResult = ConflictDetectionResult(
                     pressedKey = keyCode,
                     activeModifier = KeyModifierType.NONE,
@@ -453,7 +460,8 @@ object KeyConflictResolver {
                 pressedModifiers = modifiers,
                 isDefaultLookupMode = false,
                 isForcedInspectMode = true
-            )
+            ),
+            parentScreen = null
         )
         return true
     }
@@ -519,6 +527,40 @@ object KeyConflictResolver {
         )
     }
 
+    fun getRememberedSliceIndex(inputKey: InputConstants.Key, sliceCount: Int): Int? {
+        if (inputKey == InputConstants.UNKNOWN || sliceCount <= 0) return null
+        val saved = lastSelectedIndexByKey[inputKey] ?: return null
+        return saved.takeIf { it in 0 until sliceCount }
+    }
+
+    fun recordLastSelectedIndex(inputKey: InputConstants.Key, sliceIndex: Int) {
+        if (inputKey == InputConstants.UNKNOWN || sliceIndex < 0) return
+        lastSelectedIndexByKey[inputKey] = sliceIndex
+    }
+
+    fun clearRememberedChoices() {
+        lastSelectedIndexByKey.clear()
+    }
+
+    private fun openRadialScreen(
+        mc: Minecraft,
+        radialScreen: RadialKeybindScreen,
+        parentScreen: Screen?
+    ) {
+        if (parentScreen == null) {
+            mc.setScreen(radialScreen)
+            return
+        }
+        // Preserve parentScreen intact without triggering Screen.removed() or Menu.removed()
+        BufferUploader.reset()
+        mc.mouseHandler.releaseMouse()
+        KeyMapping.releaseAll()
+        (mc as MinecraftAccessor).`easykeybind$setScreenField`(radialScreen)
+        radialScreen.added()
+        val win = mc.window
+        radialScreen.init(mc, win.guiScaledWidth, win.guiScaledHeight)
+    }
+
     private fun detectAndOpenRadial(
         inputKey: InputConstants.Key,
         previousScreen: Screen?,
@@ -571,36 +613,17 @@ object KeyConflictResolver {
             return false
         }
 
-        if (!isScreenOpen) {
-            val graceAction = DoubleTapGraceTracker.tryConsumeGrace(
-                pressedKey = result.pressedKey,
-                resolvedModifier = result.activeModifier,
-                resolvedCustomModifier = result.activeCustomModifier
-            )
-            if (graceAction != null) {
-                val conflictingMappings = result.conflictingBindings
-                    .mapNotNull { bridge.findKeyMapping(it.id) }
-                    .ifEmpty { graceAction.conflictingMappings }
-                SimulatedKeyDispatcher.triggerImmediateIsolated(
-                    targetMapping = graceAction.targetMapping,
-                    allConflictingMappings = conflictingMappings,
-                    physicalKey = keyCode,
-                    scanCode = pressedScanCode,
-                    modifiers = pressedModifiers
-                )
-                return true
-            }
-        }
-
         forceClearBindingsForKey(inputKey)
-        mc.setScreen(
-            RadialKeybindScreen(
+        openRadialScreen(
+            mc = mc,
+            radialScreen = RadialKeybindScreen(
                 conflictResult = result,
                 bridge = bridge,
                 parentScreen = parentScreen,
                 pressedScanCode = pressedScanCode,
                 pressedModifiers = pressedModifiers
-            )
+            ),
+            parentScreen = parentScreen
         )
         return true
     }

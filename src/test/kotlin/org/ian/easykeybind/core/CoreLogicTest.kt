@@ -3,6 +3,7 @@ package org.ian.easykeybind.core
 import org.ian.easykeybind.core.config.KeybindConfigStore
 import org.ian.easykeybind.core.conflict.ConflictDetector
 import org.ian.easykeybind.core.conflict.QuickBindPlanner
+import org.ian.easykeybind.core.conflict.RememberChoiceTracker
 import org.ian.easykeybind.core.keyboard.KeyboardLayout
 import org.ian.easykeybind.core.keyboard.VirtualKeyStatus
 import org.ian.easykeybind.core.keyboard.VirtualKeyboardState
@@ -1001,6 +1002,98 @@ class CoreLogicTest {
         assertTrue(kb.getCellState(77)?.isActiveModifierFilter == true)
         assertTrue(kb.getCellState(77)?.isModifierInUse == true)
         assertFalse(kb.getCellState(342)?.isActiveModifierFilter == true)
+    }
+
+    @Test
+    fun `remember choice pre-selects saved slice, executes on double-tap within 280ms, and disables both when OFF`() {
+        val tempDir = Files.createTempDirectory("easykeybind-remember-choice-test")
+        try {
+            val store = KeybindConfigStore(tempDir)
+            store.load()
+            assertFalse(store.isRememberChoice())
+
+            assertTrue(store.toggleRememberChoice())
+            assertTrue(store.isRememberChoice())
+
+            val reloaded = KeybindConfigStore(tempDir)
+            reloaded.load()
+            assertTrue(reloaded.isRememberChoice())
+
+            reloaded.resetAllToDefaults(emptyList())
+            assertFalse(reloaded.isRememberChoice())
+
+            // Pre-selection ON vs OFF
+            assertEquals(
+                2,
+                RememberChoiceTracker.resolveInitialSliceIndex(
+                    rememberChoiceEnabled = true,
+                    rememberedIndex = 2,
+                    sliceCount = 4
+                )
+            )
+            // Out-of-bounds falls back to 0
+            assertEquals(
+                0,
+                RememberChoiceTracker.resolveInitialSliceIndex(
+                    rememberChoiceEnabled = true,
+                    rememberedIndex = 5,
+                    sliceCount = 4
+                )
+            )
+            // OFF always starts at index 0
+            assertEquals(
+                0,
+                RememberChoiceTracker.resolveInitialSliceIndex(
+                    rememberChoiceEnabled = false,
+                    rememberedIndex = 2,
+                    sliceCount = 4
+                )
+            )
+
+            // Double-tap <= 280 ms when ON executes saved slice
+            assertEquals(
+                1,
+                RememberChoiceTracker.resolveDoubleTapSliceIndex(
+                    rememberChoiceEnabled = true,
+                    rememberedIndex = 1,
+                    sliceCount = 3,
+                    openTimestampMs = 1000L,
+                    nowMs = 1280L
+                )
+            )
+            // > 280 ms does not auto-execute
+            assertNull(
+                RememberChoiceTracker.resolveDoubleTapSliceIndex(
+                    rememberChoiceEnabled = true,
+                    rememberedIndex = 1,
+                    sliceCount = 3,
+                    openTimestampMs = 1000L,
+                    nowMs = 1281L
+                )
+            )
+            // No saved choice yet -> null
+            assertNull(
+                RememberChoiceTracker.resolveDoubleTapSliceIndex(
+                    rememberChoiceEnabled = true,
+                    rememberedIndex = null,
+                    sliceCount = 3,
+                    openTimestampMs = 1000L,
+                    nowMs = 1100L
+                )
+            )
+            // Remember Choice OFF disables double-tap completely even at 50ms
+            assertNull(
+                RememberChoiceTracker.resolveDoubleTapSliceIndex(
+                    rememberChoiceEnabled = false,
+                    rememberedIndex = 1,
+                    sliceCount = 3,
+                    openTimestampMs = 1000L,
+                    nowMs = 1050L
+                )
+            )
+        } finally {
+            tempDir.toFile().deleteRecursively()
+        }
     }
 }
 

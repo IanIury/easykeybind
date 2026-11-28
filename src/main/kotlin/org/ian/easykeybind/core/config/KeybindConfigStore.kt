@@ -36,7 +36,8 @@ class KeybindConfigStore(private val configDir: Path) {
     )
 
     private data class SettingsConfigDto(
-        val combatScrollMode: Boolean = false
+        val combatScrollMode: Boolean = false,
+        val rememberChoice: Boolean = false
     )
 
     private data class PhysicalKeyId(
@@ -80,6 +81,9 @@ class KeybindConfigStore(private val configDir: Path) {
 
     @Volatile
     private var combatScrollMode: Boolean = false
+
+    @Volatile
+    private var rememberChoice: Boolean = false
 
     @Synchronized
     fun load() {
@@ -260,6 +264,7 @@ class KeybindConfigStore(private val configDir: Path) {
         rightCtrlIds = HashSet()
         customChords = HashMap()
         combatScrollMode = false
+        rememberChoice = false
         defaultsSeeded = true
         saveRightSideModifiers()
         saveCustomChords()
@@ -355,6 +360,23 @@ class KeybindConfigStore(private val configDir: Path) {
         combatScrollMode = !combatScrollMode
         saveSettings()
         return combatScrollMode
+    }
+
+    fun isRememberChoice(): Boolean = rememberChoice
+
+    @Synchronized
+    fun setRememberChoice(enabled: Boolean) {
+        if (rememberChoice != enabled) {
+            rememberChoice = enabled
+            saveSettings()
+        }
+    }
+
+    @Synchronized
+    fun toggleRememberChoice(): Boolean {
+        rememberChoice = !rememberChoice
+        saveSettings()
+        return rememberChoice
     }
 
     private fun loadIgnored() {
@@ -508,6 +530,7 @@ class KeybindConfigStore(private val configDir: Path) {
 
     private fun loadSettings() {
         combatScrollMode = false
+        rememberChoice = false
         if (!Files.exists(settingsFile)) {
             saveSettings()
             return
@@ -516,6 +539,7 @@ class KeybindConfigStore(private val configDir: Path) {
             val content = Files.readString(settingsFile)
             val dto = gson.fromJson(content, SettingsConfigDto::class.java)
             combatScrollMode = dto?.combatScrollMode ?: false
+            rememberChoice = dto?.rememberChoice ?: false
         }.onFailure { err ->
             if (err is JsonSyntaxException) {
                 saveSettings()
@@ -525,7 +549,10 @@ class KeybindConfigStore(private val configDir: Path) {
 
     private fun saveSettings() {
         Files.createDirectories(configDir)
-        val dto = SettingsConfigDto(combatScrollMode = combatScrollMode)
+        val dto = SettingsConfigDto(
+            combatScrollMode = combatScrollMode,
+            rememberChoice = rememberChoice
+        )
         Files.writeString(settingsFile, gson.toJson(dto))
     }
 

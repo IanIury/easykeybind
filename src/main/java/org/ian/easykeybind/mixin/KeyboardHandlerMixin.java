@@ -65,7 +65,9 @@ public abstract class KeyboardHandlerMixin {
                 }
                 if (radialScreen.isTriggeredByKey(key, scanCode)) {
                     if (action == GLFW.GLFW_PRESS) {
-                        radialScreen.onClose();
+                        if (!radialScreen.tryHandleDoubleTapTrigger()) {
+                            radialScreen.onClose();
+                        }
                     }
                     ci.cancel();
                     return;
