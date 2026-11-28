@@ -28,7 +28,7 @@
 
 ### 1. Smart Context-Aware Radial Menu ("Pie" Menu)
 - **Context-Sensitive Detection:** Opens automatically **only when a real conflict exists in the current context**, strictly separating `IN_GAME` actions from `GUI` actions (such as JEI recipe lookups or container screens), and supporting exact modifier + base-key fallback matching.
-- **GUI Scroll & Live Blurred Background Preservation:** When opened over an inventory or storage screen (like Creative Inventory or Tom's Simple Storage), the background remains live and blurred while preserving your exact scroll position and cursor coordinates, dispatching GUI actions cleanly after the screen refreshes.
+- **GUI Scroll & Live Blurred Background Preservation:** When opened over an inventory or storage screen (like Chest, Creative Inventory or Applied Energistics 2 (AE2)), the background remains live and blurred while preserving your exact scroll position and cursor coordinates, dispatching GUI actions cleanly after the screen refreshes.
 - **Rich Visual Feedback:** Displays authentic mod icons, translated command names, a dynamic vector mouse icon in the center hub for mouse-button conflicts, and top/left **Command Details** panels showing category, original default key, mod description, and conflicting siblings.
 - **Zero-Interruption Movement & Held Actions:** Continue moving (`W, A, S, D`, jump, sneak, sprint) while the radial menu is open. Continuous or hold-type actions remain held cleanly until you physically release the trigger key.
 
@@ -84,8 +84,8 @@ Right-clicking any slice inside the Radial Menu opens an instant quick-action me
 
 | Action / Context | Input / Shortcut | Behavior |
 | :--- | :--- | :--- |
-| **Open Keybind Manager** | `/` *(Tap — customizable in Controls)* | Opens the Full-Size Visual Keybind Manager (participates in conflict detection if `/` is shared). |
-| **Force-Inspect Any Key** | Hold `/` + `[Key]` or `[Mouse Button]` | Forces the Radial Menu open showing **all** bindings on that key, including `[Ignored]` triggers. |
+| **Open Keybind Manager** | `;` *(Tap — customizable in Controls)* | Opens the Full-Size Visual Keybind Manager (participates in conflict detection if `;` is shared). |
+| **Force-Inspect Any Key** | Hold `;` + `[Key]` or `[Mouse Button]` | Forces the Radial Menu open showing **all** bindings on that key, including `[Ignored]` triggers. |
 | **Select Radial Slice** | `Left-Click` | Executes the selected action in complete 1:1 isolation. |
 | **Double-Tap Quick Run** | Press trigger key twice (`≤ 280 ms`) | With **Remember Choice: ON**, skips selection and immediately runs the remembered action. |
 | **Free Look Navigation** | `Mouse Scroll` + `Middle-Click` | With **Free Look: ON**, rotates selection while keeping camera look unlocked; `Middle-Click` confirms. |
@@ -109,13 +109,13 @@ Right-clicking any slice inside the Radial Menu opens an instant quick-action me
 1. Install **NeoForge** for Minecraft `1.21.1`.
 2. Download **Kotlin for Forge** (`5.3.0+`) and place it in your `.minecraft/mods/` folder.
 3. Place the **Easy Keybind** `.jar` file in your `.minecraft/mods/` folder.
-4. Launch the game—no configuration required! Press `/` anytime to open the Visual Keybind Manager.
+4. Launch the game—no configuration required! Press `;` anytime to open the Visual Keybind Manager.
 
 ---
 
 ## 🧩 Compatibility & Credits
 
-- **Inventory & Recipe GUIs:** Built-in frame-synchronized GUI key dispatch and scroll/state preservation ensure full compatibility with **Just Enough Items (JEI)**, **EMI**, **REI**, **Applied Energistics 2 (AE2)**, **Tom's Simple Storage**, and vanilla/modded container screens.
+- **Inventory & Recipe GUIs:** Built-in frame-synchronized GUI key dispatch and scroll/state preservation ensure full compatibility with **Just Enough Items (JEI)**, **EMI**, **REI**, **Applied Energistics 2 (AE2)**, and vanilla/modded container screens.
 - **Event-Driven & Custom-Context Mods:** Full support for NeoForge `InputEvent`, `KeyConflictContext`, and `KeyModifier` isolation with mods such as **Timeless and Classics Zero (TaCZ)**, **Create**, **Iris Shaders**, **Immersive Aircraft**, and **Iron's Spells 'n Spellbooks**.
 - **Mod Details:**
   - **Mod Name:** Easy Keybind
