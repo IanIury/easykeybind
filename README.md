@@ -84,8 +84,8 @@ Right-clicking any slice inside the Radial Menu opens an instant quick-action me
 
 | Action / Context | Input / Shortcut | Behavior |
 | :--- | :--- | :--- |
-| **Open Keybind Manager** | `;` *(Tap — customizable in Controls)* | Opens the Full-Size Visual Keybind Manager (participates in conflict detection if `;` is shared). |
-| **Force-Inspect Any Key** | Hold `;` + `[Key]` or `[Mouse Button]` | Forces the Radial Menu open showing **all** bindings on that key, including `[Ignored]` triggers. |
+| **Open Keybind Manager** | `/` *(Tap — customizable in Controls)* | Opens the Full-Size Visual Keybind Manager (participates in conflict detection if `/` is shared). |
+| **Force-Inspect Any Key** | Hold `R-ALT` + `/` + `[Key]` or `[Mouse Button]` | Forces the Radial Menu open showing **all** bindings on that key, including `[Ignored]` triggers. |
 | **Select Radial Slice** | `Left-Click` | Executes the selected action in complete 1:1 isolation. |
 | **Double-Tap Quick Run** | Press trigger key twice (`≤ 280 ms`) | With **Remember Choice: ON**, skips selection and immediately runs the remembered action. |
 | **Free Look Navigation** | `Mouse Scroll` + `Middle-Click` | With **Free Look: ON**, rotates selection while keeping camera look unlocked; `Middle-Click` confirms. |
@@ -109,7 +109,7 @@ Right-clicking any slice inside the Radial Menu opens an instant quick-action me
 1. Install **NeoForge** for Minecraft `1.21.1`.
 2. Download **Kotlin for Forge** (`5.3.0+`) and place it in your `.minecraft/mods/` folder.
 3. Place the **Easy Keybind** `.jar` file in your `.minecraft/mods/` folder.
-4. Launch the game—no configuration required! Press `;` anytime to open the Visual Keybind Manager.
+4. Launch the game—no configuration required! Press `/` anytime to open the Visual Keybind Manager.
 
 ---
 

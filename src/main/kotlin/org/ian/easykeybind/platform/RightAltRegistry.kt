@@ -113,9 +113,15 @@ object RightAltRegistry {
         val window = Minecraft.getInstance().window?.window ?: return false
         if (window == 0L) return false
         return when (keyCode.type) {
-            KeyInputType.KEYBOARD -> InputConstants.isKeyDown(window, keyCode.value)
+            KeyInputType.KEYBOARD -> {
+                if (keyCode.value == GLFW.GLFW_KEY_LEFT_CONTROL && KeyConflictResolver.isSyntheticLeftCtrlActive()) {
+                    false
+                } else {
+                    InputConstants.isKeyDown(window, keyCode.value)
+                }
+            }
             KeyInputType.MOUSE -> GLFW.glfwGetMouseButton(window, keyCode.value) == GLFW.GLFW_PRESS
-            KeyInputType.SCANCODE -> false
+            KeyInputType.SCANCODE -> KeyConflictResolver.isScancodePhysicallyDown(window, keyCode.value)
         }
     }
 
@@ -215,22 +221,28 @@ object RightAltRegistry {
 
     @JvmStatic
     fun formatTranslatedMessage(keyMapping: KeyMapping): Component? {
+        val keyDisplay = org.ian.easykeybind.client.ui.KeyboardKeyInfoResolver
+            .safeGetInputKeyDisplayComponent(keyMapping.key)
         val custom = getCustomModifier(keyMapping)
         if (custom != null) {
             return Component.translatable(
                 "easykeybind.modifier.custom_combo",
                 custom.displayLabel,
-                keyMapping.key.displayName
+                keyDisplay
             )
         }
         return when (getRequiredRightSideModifier(keyMapping)) {
             KeyModifierType.RIGHT_ALT ->
-                Component.translatable("easykeybind.modifier.right_alt", keyMapping.key.displayName)
+                Component.translatable("easykeybind.modifier.right_alt", keyDisplay)
             KeyModifierType.RIGHT_SHIFT ->
-                Component.translatable("easykeybind.modifier.right_shift", keyMapping.key.displayName)
+                Component.translatable("easykeybind.modifier.right_shift", keyDisplay)
             KeyModifierType.RIGHT_CONTROL ->
-                Component.translatable("easykeybind.modifier.right_ctrl", keyMapping.key.displayName)
-            else -> null
+                Component.translatable("easykeybind.modifier.right_ctrl", keyDisplay)
+            else -> if (keyMapping.key.type == InputConstants.Type.SCANCODE) {
+                keyMapping.keyModifier.getCombinedName(keyMapping.key) { keyDisplay }
+            } else {
+                null
+            }
         }
     }
 

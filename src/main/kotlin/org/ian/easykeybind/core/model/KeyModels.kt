@@ -29,7 +29,7 @@ enum class KeyModifierType(
     val translationKey: String,
     val shortLabel: String
 ) {
-    NONE("easykeybind.modifier.none", "Sem Mod"),
+    NONE("easykeybind.modifier.none", "No Modifier"),
     SHIFT("easykeybind.modifier.shift", "Shift"),
     RIGHT_SHIFT("easykeybind.modifier.right_shift.short", "R-Shift"),
     CONTROL("easykeybind.modifier.ctrl", "Ctrl"),

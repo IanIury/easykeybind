@@ -6,6 +6,7 @@ import net.minecraft.client.gui.GuiGraphics
 import net.minecraft.client.gui.components.EditBox
 import net.minecraft.client.gui.screens.Screen
 import net.minecraft.network.chat.Component
+import org.ian.easykeybind.core.config.KeybindConfigStore
 import org.ian.easykeybind.core.keyboard.KeyboardLayout
 import org.ian.easykeybind.core.keyboard.VirtualKeyCellState
 import org.ian.easykeybind.core.keyboard.VirtualKeyDef
@@ -385,11 +386,7 @@ class VisualKeybindManagerScreen(
         val activeCustom = keyboardState.customModifierKey
         val pillEntries = buildList {
             for (mod in standardModifiers) {
-                val label = if (mod == KeyModifierType.NONE) {
-                    Component.translatable(mod.translationKey).string
-                } else {
-                    mod.shortLabel
-                }
+                val label = Component.translatable(mod.translationKey).string
                 add(Triple(mod, false, label))
             }
             if (activeCustom != null && !activeCustom.isUnknown) {
@@ -1154,27 +1151,32 @@ class VisualKeybindManagerScreen(
                     refreshData()
                 }
 
-                // Row 2 button: Ignorar no Radial / Ativar no Radial
+                // Row 2 button: Ignorar no Radial / Ativar no Radial (disabled for OPEN_MANAGER_KEY)
+                val canIgnore = b.id != KeybindConfigStore.MOD_OPEN_MANAGER_KEY_ID
                 val btnY2 = y + 39
                 val toggleX = cardX + 4
                 val toggleW = innerW - 8
-                val toggleHover = mouseX >= toggleX && mouseX <= toggleX + toggleW &&
+                val toggleHover = canIgnore && mouseX >= toggleX && mouseX <= toggleX + toggleW &&
                     mouseY >= btnY2 && mouseY <= btnY2 + btnH &&
                     mouseY in inspListTop..inspListBottom
                 val toggleLabel = Component.translatable(
                     if (b.isIgnored) "easykeybind.manager.btn.enable_radial" else "easykeybind.manager.btn.ignore_radial"
                 ).string
-                val toggleFill = if (b.isIgnored) {
-                    if (toggleHover) 0xFF115E59.toInt() else 0xFF0F3D34.toInt()
-                } else {
-                    if (toggleHover) 0xFF78350F.toInt() else 0xFF45270E.toInt()
+                val toggleFill = when {
+                    !canIgnore -> 0xFF1A2230.toInt()
+                    b.isIgnored -> if (toggleHover) 0xFF115E59.toInt() else 0xFF0F3D34.toInt()
+                    else -> if (toggleHover) 0xFF78350F.toInt() else 0xFF45270E.toInt()
                 }
-                val toggleBorder = if (b.isIgnored) {
-                    if (toggleHover) 0xFF5EEAD4.toInt() else 0xFF2DD4BF.toInt()
-                } else {
-                    if (toggleHover) 0xFFFBBF24.toInt() else 0xFFD97706.toInt()
+                val toggleBorder = when {
+                    !canIgnore -> 0xFF334155.toInt()
+                    b.isIgnored -> if (toggleHover) 0xFF5EEAD4.toInt() else 0xFF2DD4BF.toInt()
+                    else -> if (toggleHover) 0xFFFBBF24.toInt() else 0xFFD97706.toInt()
                 }
-                val toggleTextColor = if (b.isIgnored) 0xFFCCFBF1.toInt() else 0xFFFDE68A.toInt()
+                val toggleTextColor = when {
+                    !canIgnore -> 0xFF64748B.toInt()
+                    b.isIgnored -> 0xFFCCFBF1.toInt()
+                    else -> 0xFFFDE68A.toInt()
+                }
                 RadialRenderUtils.drawPanel(guiGraphics, toggleX, btnY2, toggleW, btnH, toggleFill, toggleBorder)
                 RadialRenderUtils.drawScaledCenteredText(
                     guiGraphics,
@@ -1186,9 +1188,11 @@ class VisualKeybindManagerScreen(
                     toggleTextColor,
                     false
                 )
-                registerScrollClippedClick(toggleX, btnY2, toggleW, btnH) {
-                    bridge.setIgnored(b.id, !b.isIgnored)
-                    refreshData()
+                if (canIgnore) {
+                    registerScrollClippedClick(toggleX, btnY2, toggleW, btnH) {
+                        bridge.setIgnored(b.id, !b.isIgnored)
+                        refreshData()
+                    }
                 }
             }
             y += rowH + rowGap
@@ -1236,7 +1240,11 @@ class VisualKeybindManagerScreen(
                 val name = RadialRenderUtils.ellipsize(font, Component.translatable(b.id).string, innerW - 26)
                 guiGraphics.drawString(font, name, cardX + 20, y + 3, 0xFFF1F5F9.toInt(), false)
 
-                val curBind = if (b.key.isUnknown) "None" else b.formatCombo()
+                val curBind = if (b.key.isUnknown) {
+                    KeyboardKeyInfoResolver.safeGetInputKeyDisplayName(com.mojang.blaze3d.platform.InputConstants.UNKNOWN)
+                } else {
+                    b.formatCombo()
+                }
                 val sub = RadialRenderUtils.ellipsize(
                     font,
                     "${b.modDisplayName} [$curBind]",
@@ -1322,7 +1330,11 @@ class VisualKeybindManagerScreen(
                     val name = RadialRenderUtils.ellipsize(font, Component.translatable(b.id).string, innerW - 26)
                     guiGraphics.drawString(font, name, cardX + 20, y + 3, 0xFFF1F5F9.toInt(), false)
 
-                    val bindLabel = if (b.key.isUnknown) "None" else b.formatCombo()
+                    val bindLabel = if (b.key.isUnknown) {
+                        KeyboardKeyInfoResolver.safeGetInputKeyDisplayName(com.mojang.blaze3d.platform.InputConstants.UNKNOWN)
+                    } else {
+                        b.formatCombo()
+                    }
                     val sub = RadialRenderUtils.ellipsize(font, "${b.modDisplayName} • $bindLabel", ((innerW - 24) / 0.74f).toInt())
                     guiGraphics.pose().pushPose()
                     guiGraphics.pose().translate((cardX + 20).toFloat(), (y + 13).toFloat(), 0f)
@@ -1330,7 +1342,7 @@ class VisualKeybindManagerScreen(
                     guiGraphics.drawString(font, sub, 0, 0, 0xFF7DD3FC.toInt(), false)
                     guiGraphics.pose().popPose()
 
-                    if (!b.key.isUnknown && (b.key.type == KeyInputType.KEYBOARD || b.key.type == KeyInputType.MOUSE)) {
+                    if (!b.key.isUnknown && (b.key.type == KeyInputType.KEYBOARD || b.key.type == KeyInputType.SCANCODE || b.key.type == KeyInputType.MOUSE)) {
                         registerScrollClippedClick(cardX, y, innerW, rowH) {
                             keyboardState.modifierFilter = ModifierFilter(
                                 standard = if (b.hasCustomModifier) KeyModifierType.NONE else b.modifier,
@@ -2127,16 +2139,22 @@ class VisualKeybindManagerScreen(
                     inputType = kr.keyDef.inputType,
                     code = kr.keyDef.glfwCode,
                     filter = keyboardState.modifierFilter,
-                    allBindings = allBindings
+                    allBindings = allBindings,
+                    availableInputIds = KeyboardKeyInfoResolver.getAvailableLayoutInputIds()
                 )
                 if (moves.isNotEmpty()) {
                     val keyLookup = keyRects.associateBy { it.keyDef.inputId }
                     val batch = moves.map { move ->
-                        val targetRect = keyLookup[VirtualInputId(KeyInputType.KEYBOARD, move.newKeyCode)]
+                        val targetRect = keyLookup[VirtualInputId(move.newInputType, move.newKeyCode)]
                         val targetKeyCode = if (targetRect != null) {
                             KeyboardKeyInfoResolver.toKeyCode(targetRect.keyDef)
                         } else {
-                            KeyCode(KeyInputType.KEYBOARD, move.newKeyCode, "key.keyboard.${move.newKeyCode}", move.newKeyCode.toString())
+                            val fallbackNameKey = if (move.newInputType == KeyInputType.SCANCODE) {
+                                "scancode.${move.newKeyCode}"
+                            } else {
+                                "key.keyboard.${move.newKeyCode}"
+                            }
+                            KeyCode(move.newInputType, move.newKeyCode, fallbackNameKey, move.newKeyCode.toString())
                         }
                         RebindSpec(
                             keyId = move.bindingId,

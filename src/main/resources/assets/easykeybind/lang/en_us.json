@@ -104,5 +104,7 @@
   "easykeybind.manager.ctx.clear_modifier": "Clear Modifier (%s)",
   "easykeybind.manager.ctx.restore_defaults": "Restore Defaults for This Key",
   "easykeybind.manager.ctx.unbind_all": "Unbind All from This Key",
-  "easykeybind.manager.ctx.auto_resolve": "Auto-Resolve Conflicts"
+  "easykeybind.manager.ctx.auto_resolve": "Auto-Resolve Conflicts",
+  "easykeybind.key.abnt2_slash": "Slash (/)",
+  "easykeybind.key.none": "None"
 }

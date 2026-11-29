@@ -3,6 +3,7 @@ package org.ian.easykeybind.client.ui
 import net.minecraft.client.gui.Font
 import net.minecraft.client.gui.GuiGraphics
 import net.minecraft.network.chat.Component
+import org.ian.easykeybind.core.config.KeybindConfigStore
 import org.ian.easykeybind.core.conflict.QuickBindPlanner
 import org.ian.easykeybind.core.keyboard.KeyboardLayout
 import org.ian.easykeybind.core.model.ContextMenuActionType
@@ -37,7 +38,11 @@ class ContextMenuOverlay(
     )
 
     val binding: KeyBindingSnapshot = state.slice.binding
-    val quickPlan = QuickBindPlanner.findQuickAssignment(binding, allBindings)
+    val quickPlan = QuickBindPlanner.findQuickAssignment(
+        target = binding,
+        allBindings = allBindings,
+        availableInputIds = KeyboardKeyInfoResolver.getAvailableLayoutInputIds()
+    )
 
     val panelWidth = 198
     val panelHeight: Int
@@ -79,7 +84,9 @@ class ContextMenuOverlay(
         )
 
         val quickBadge = quickPlan?.let { plan ->
-            val keyLabel = KeyboardLayout.allKeys.firstOrNull { it.glfwCode == plan.key.value }?.let {
+            val keyLabel = KeyboardLayout.allKeys.firstOrNull {
+                it.inputType == plan.key.type && it.glfwCode == plan.key.value
+            }?.let {
                 KeyboardKeyInfoResolver.resolve(it).keycapLabel
             } ?: plan.key.displayLabel
             plan.modifier.formatWithKey(keyLabel)
@@ -113,7 +120,8 @@ class ContextMenuOverlay(
             action = ContextMenuActionType.TOGGLE_IGNORE,
             label = Component.translatable(
                 if (isIgnored) "easykeybind.context.unignore" else "easykeybind.context.ignore"
-            ).string
+            ).string,
+            enabled = binding.id != KeybindConfigStore.MOD_OPEN_MANAGER_KEY_ID
         )
 
         addRow(

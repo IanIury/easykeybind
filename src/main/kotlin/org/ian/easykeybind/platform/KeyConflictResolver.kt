@@ -7,6 +7,7 @@ import net.minecraft.client.Minecraft
 import net.minecraft.client.gui.screens.Screen
 import net.neoforged.neoforge.client.settings.KeyConflictContext
 import org.ian.easykeybind.EasyKeybind
+import org.ian.easykeybind.client.ui.KeyboardKeyInfoResolver
 import org.ian.easykeybind.client.ui.RadialKeybindScreen
 import org.ian.easykeybind.client.ui.VisualKeybindManagerScreen
 import org.ian.easykeybind.core.config.KeybindConfigStore
@@ -56,6 +57,7 @@ object KeyConflictResolver {
     private var pendingPostCloseMovementResync = false
 
     private val discoveredExtraMouseButtons = ConcurrentHashMap.newKeySet<Int>()
+    private val heldInputKeys = ConcurrentHashMap.newKeySet<InputConstants.Key>()
     val lastSelectedIndexByKey: MutableMap<InputConstants.Key, Int> = ConcurrentHashMap()
 
     fun init(configDir: Path) {
@@ -90,11 +92,59 @@ object KeyConflictResolver {
         return discoveredExtraMouseButtons.toSet()
     }
 
+    fun resolveKeyboardInputKey(glfwKey: Int, scanCode: Int): InputConstants.Key {
+        if (glfwKey == GLFW.GLFW_KEY_UNKNOWN && scanCode <= 0) {
+            return InputConstants.UNKNOWN
+        }
+        return InputConstants.getKey(glfwKey, scanCode)
+    }
+
+    fun onPhysicalKeyPress(window: Long, glfwKey: Int, scanCode: Int) {
+        val mcWindow = Minecraft.getInstance().window?.window ?: 0L
+        if (window == mcWindow && mcWindow != 0L) {
+            val inputKey = resolveKeyboardInputKey(glfwKey, scanCode)
+            if (inputKey != InputConstants.UNKNOWN) {
+                heldInputKeys.add(inputKey)
+            }
+        }
+    }
+
+    fun onPhysicalKeyRelease(window: Long, glfwKey: Int, scanCode: Int) {
+        val mcWindow = Minecraft.getInstance().window?.window ?: 0L
+        if (window == mcWindow && mcWindow != 0L) {
+            val inputKey = resolveKeyboardInputKey(glfwKey, scanCode)
+            if (inputKey != InputConstants.UNKNOWN) {
+                heldInputKeys.remove(inputKey)
+            }
+            if (scanCode > 0) {
+                heldInputKeys.remove(InputConstants.Type.SCANCODE.getOrCreate(scanCode))
+            }
+        }
+    }
+
+    fun isScancodePhysicallyDown(window: Long, scanCode: Int): Boolean {
+        if (scanCode <= 0 || window == 0L) return false
+        val mc = Minecraft.getInstance()
+        val mcWindow = mc.window?.window ?: 0L
+        if (window != mcWindow || !mc.isWindowActive) return false
+        return InputConstants.Type.SCANCODE.getOrCreate(scanCode) in heldInputKeys
+    }
+
     fun getModShortcutDisplayLabel(): String {
-        if (!initialized) return "/"
+        if (!initialized) {
+            return KeyboardKeyInfoResolver.safeGetInputKeyDisplayName(EasyKeybind.OPEN_MANAGER_KEY.key)
+        }
         val mapping = EasyKeybind.OPEN_MANAGER_KEY
-        if (mapping.isUnbound) return "None"
-        return mapping.translatedKeyMessage.string.ifBlank { mapping.key.displayName.string }
+        if (mapping.isUnbound) {
+            return KeyboardKeyInfoResolver.safeGetInputKeyDisplayName(InputConstants.UNKNOWN)
+        }
+        val customFormatted = RightAltRegistry.formatTranslatedMessage(mapping)?.string?.trim()
+        if (!customFormatted.isNullOrEmpty()) {
+            return customFormatted
+        }
+        return mapping.translatedKeyMessage.string.ifBlank {
+            KeyboardKeyInfoResolver.safeGetInputKeyDisplayName(mapping.key)
+        }
     }
 
     fun onLeftControlPressed(window: Long) {
@@ -160,9 +210,12 @@ object KeyConflictResolver {
         modShortcutTapPending = false
     }
 
-    fun resetModShortcutState() {
+    fun resetModShortcutState(clearPhysicalKeys: Boolean = false) {
         modShortcutHeld = false
         modShortcutTapPending = false
+        if (clearPhysicalKeys) {
+            heldInputKeys.clear()
+        }
     }
 
     fun isModShortcutHeld(): Boolean {
@@ -176,19 +229,34 @@ object KeyConflictResolver {
         return true
     }
 
+    private fun isForceInspectComboHeld(window: Long): Boolean {
+        if (!initialized || suppressingInterception || window == 0L) return false
+        if (!RightAltRegistry.isRightAltDown()) return false
+        val shortcut = EasyKeybind.OPEN_MANAGER_KEY
+        if (shortcut.isUnbound) return false
+        return isModShortcutHeld() || isModShortcutPhysicallyDown(window)
+    }
+
     fun trackModShortcutKeyPressIfMatched(window: Long, glfwKey: Int, scanCode: Int) {
         if (!initialized || suppressingInterception) return
         val mc = Minecraft.getInstance()
         val mcWindow = mc.window?.window ?: 0L
         if (window != mcWindow || mcWindow == 0L) return
-        if (mc.screen != null || mc.overlay != null) return
+        if (!bridge.screenAllowsExecution(mc.screen) || mc.overlay != null) return
 
         val shortcut = EasyKeybind.OPEN_MANAGER_KEY
         if (!matchesShortcutKeyboard(shortcut, glfwKey, scanCode)) return
-        if (!isShortcutModifierSatisfied(shortcut)) return
+
+        val rightAltDown = RightAltRegistry.isRightAltDown()
+        val normalModSatisfied = isShortcutModifierSatisfied(shortcut)
+        val rightAltChordPrefix = rightAltDown && isShortcutCompatibleWithRightAltForcePrefix(shortcut)
+        if (!normalModSatisfied && !rightAltChordPrefix) return
 
         modShortcutHeld = true
-        modShortcutTapPending = true
+        modShortcutTapPending = normalModSatisfied && mc.screen == null && !rightAltDown
+        if (!modShortcutTapPending) {
+            forceClearBindingsForKey(shortcut.key)
+        }
     }
 
     fun shouldSuppressModShortcutRepeat(window: Long, glfwKey: Int, scanCode: Int): Boolean {
@@ -219,14 +287,21 @@ object KeyConflictResolver {
         val mc = Minecraft.getInstance()
         val mcWindow = mc.window?.window ?: 0L
         if (window != mcWindow || mcWindow == 0L) return
-        if (mc.screen != null || mc.overlay != null) return
+        if (!bridge.screenAllowsExecution(mc.screen) || mc.overlay != null) return
 
         val shortcut = EasyKeybind.OPEN_MANAGER_KEY
         if (!matchesShortcutMouse(shortcut, button)) return
-        if (!isShortcutModifierSatisfied(shortcut)) return
+
+        val rightAltDown = RightAltRegistry.isRightAltDown()
+        val normalModSatisfied = isShortcutModifierSatisfied(shortcut)
+        val rightAltChordPrefix = rightAltDown && isShortcutCompatibleWithRightAltForcePrefix(shortcut)
+        if (!normalModSatisfied && !rightAltChordPrefix) return
 
         modShortcutHeld = true
-        modShortcutTapPending = true
+        modShortcutTapPending = normalModSatisfied && mc.screen == null && !rightAltDown
+        if (!modShortcutTapPending) {
+            forceClearBindingsForKey(shortcut.key)
+        }
     }
 
     fun onModShortcutMouseReleased(window: Long, button: Int) {
@@ -263,11 +338,9 @@ object KeyConflictResolver {
 
     private fun matchesShortcutKeyboard(shortcut: KeyMapping, glfwKey: Int, scanCode: Int): Boolean {
         if (shortcut.isUnbound) return false
-        return when (shortcut.key.type) {
-            InputConstants.Type.KEYSYM -> glfwKey != GLFW.GLFW_KEY_UNKNOWN && shortcut.key.value == glfwKey
-            InputConstants.Type.SCANCODE -> scanCode > 0 && shortcut.key.value == scanCode
-            InputConstants.Type.MOUSE -> false
-        }
+        val inputKey = resolveKeyboardInputKey(glfwKey, scanCode)
+        if (inputKey == InputConstants.UNKNOWN) return false
+        return shortcut.key == inputKey
     }
 
     private fun matchesShortcutMouse(shortcut: KeyMapping, button: Int): Boolean {
@@ -280,13 +353,32 @@ object KeyConflictResolver {
         return shortcut.keyModifier.isActive(KeyConflictContext.UNIVERSAL)
     }
 
+    private fun isShortcutCompatibleWithRightAltForcePrefix(shortcut: KeyMapping): Boolean {
+        val custom = RightAltRegistry.getCustomModifier(shortcut)
+        if (custom != null) {
+            return RightAltRegistry.isKeyCodeDown(custom)
+        }
+        return when (RightAltRegistry.getRequiredRightSideModifier(shortcut)) {
+            KeyModifierType.RIGHT_SHIFT -> RightAltRegistry.isRightShiftDown()
+            KeyModifierType.RIGHT_CONTROL -> RightAltRegistry.isRightCtrlDown()
+            KeyModifierType.RIGHT_ALT, null -> when (shortcut.keyModifier) {
+                net.neoforged.neoforge.client.settings.KeyModifier.SHIFT ->
+                    RightAltRegistry.isLeftShiftDown() || RightAltRegistry.isRightShiftDown()
+                net.neoforged.neoforge.client.settings.KeyModifier.CONTROL ->
+                    RightAltRegistry.isLeftCtrlDown() || RightAltRegistry.isRightCtrlDown()
+                else -> true
+            }
+            else -> true
+        }
+    }
+
     private fun isModShortcutPhysicallyDown(window: Long): Boolean {
         val shortcut = EasyKeybind.OPEN_MANAGER_KEY
         if (shortcut.isUnbound) return false
         return when (shortcut.key.type) {
             InputConstants.Type.KEYSYM -> InputConstants.isKeyDown(window, shortcut.key.value)
             InputConstants.Type.MOUSE -> GLFW.glfwGetMouseButton(window, shortcut.key.value) == GLFW.GLFW_PRESS
-            InputConstants.Type.SCANCODE -> false
+            InputConstants.Type.SCANCODE -> isScancodePhysicallyDown(window, shortcut.key.value)
         }
     }
 
@@ -318,8 +410,11 @@ object KeyConflictResolver {
     }
 
     fun onClientTickPre() {
-        if (!pendingPostCloseMovementResync) return
         val mc = Minecraft.getInstance()
+        if (!mc.isWindowActive) {
+            heldInputKeys.clear()
+        }
+        if (!pendingPostCloseMovementResync) return
         if (mc.screen != null) return
         pendingPostCloseMovementResync = false
         resyncMovementKeys()
@@ -356,7 +451,7 @@ object KeyConflictResolver {
                     }
                 }
                 InputConstants.Type.MOUSE -> GLFW.glfwGetMouseButton(window, key.value) == GLFW.GLFW_PRESS
-                InputConstants.Type.SCANCODE -> false
+                InputConstants.Type.SCANCODE -> isScancodePhysicallyDown(window, key.value)
             }
 
             if (physicallyDown) {
@@ -377,15 +472,20 @@ object KeyConflictResolver {
         }
     }
 
+    /**
+     * Force-Inspect Any Key is triggered exclusively by holding BOTH:
+     * R-Alt (GLFW_KEY_RIGHT_ALT) + [OPEN_MANAGER_KEY] + pressing target key K.
+     */
     fun tryHandleModShortcutForceOpen(window: Long, glfwKey: Int, scanCode: Int, modifiers: Int): Boolean {
-        if (!isModShortcutHeld()) return false
         val mc = Minecraft.getInstance()
         val mcWindow = mc.window?.window ?: 0L
         if (window != mcWindow || mcWindow == 0L) return false
+        if (!isForceInspectComboHeld(mcWindow)) return false
         if (mc.overlay != null) return false
-        if (glfwKey == GLFW.GLFW_KEY_UNKNOWN ||
+        if ((glfwKey == GLFW.GLFW_KEY_UNKNOWN && scanCode <= 0) ||
             glfwKey == GLFW.GLFW_KEY_ESCAPE ||
-            QuickBindPlanner.isOsReservedShortcut(glfwKey, KeyModifierType.NONE)
+            glfwKey == GLFW.GLFW_KEY_RIGHT_ALT ||
+            (glfwKey != GLFW.GLFW_KEY_UNKNOWN && QuickBindPlanner.isOsReservedShortcut(glfwKey, KeyModifierType.NONE))
         ) {
             return false
         }
@@ -396,7 +496,8 @@ object KeyConflictResolver {
         val currentScreen = mc.screen
         if (!bridge.screenAllowsExecution(currentScreen)) return false
 
-        val inputKey = InputConstants.getKey(glfwKey, scanCode)
+        val inputKey = resolveKeyboardInputKey(glfwKey, scanCode)
+        if (inputKey == InputConstants.UNKNOWN) return false
         val keyCode = bridge.toKeyCode(inputKey)
         if (keyCode.isUnknown) return false
 
@@ -427,10 +528,10 @@ object KeyConflictResolver {
     }
 
     fun tryHandleModShortcutMouseForceOpen(window: Long, button: Int, modifiers: Int): Boolean {
-        if (!isModShortcutHeld()) return false
         val mc = Minecraft.getInstance()
         val mcWindow = mc.window?.window ?: 0L
         if (window != mcWindow || mcWindow == 0L) return false
+        if (!isForceInspectComboHeld(mcWindow)) return false
         if (mc.screen != null || mc.overlay != null) return false
         if (button < 0) return false
         if (matchesShortcutMouse(EasyKeybind.OPEN_MANAGER_KEY, button)) {
@@ -476,7 +577,7 @@ object KeyConflictResolver {
         val mcWindow = mc.window?.window ?: 0L
         if (window != mcWindow || mcWindow == 0L) return false
         if (mc.overlay != null) return false
-        if (glfwKey == GLFW.GLFW_KEY_ESCAPE || glfwKey == GLFW.GLFW_KEY_UNKNOWN) return false
+        if (glfwKey == GLFW.GLFW_KEY_ESCAPE || (glfwKey == GLFW.GLFW_KEY_UNKNOWN && scanCode <= 0)) return false
         if (glfwKey != GLFW.GLFW_KEY_F3 && InputConstants.isKeyDown(mcWindow, GLFW.GLFW_KEY_F3)) {
             return false
         }
@@ -484,12 +585,15 @@ object KeyConflictResolver {
         val currentScreen = mc.screen
         if (!bridge.screenAllowsExecution(currentScreen)) return false
 
-        val inputKey = InputConstants.getKey(glfwKey, scanCode)
+        val inputKey = resolveKeyboardInputKey(glfwKey, scanCode)
+        if (inputKey == InputConstants.UNKNOWN) return false
         return detectAndOpenRadial(
             inputKey = inputKey,
             previousScreen = currentScreen,
             pressedScanCode = scanCode,
-            pressedModifiers = modifiers
+            pressedModifiers = modifiers,
+            window = window,
+            glfwKey = glfwKey
         )
     }
 
@@ -505,25 +609,31 @@ object KeyConflictResolver {
             inputKey = inputKey,
             previousScreen = null,
             pressedScanCode = 0,
-            pressedModifiers = modifiers
+            pressedModifiers = modifiers,
+            window = window,
+            glfwKey = GLFW.GLFW_KEY_UNKNOWN,
+            mouseButton = button
         )
     }
 
     fun tryHandleScreenKeyPressedPre(screen: Screen, glfwKey: Int, scanCode: Int, modifiers: Int = 0): Boolean {
         if (!initialized || suppressingInterception) return false
-        if (glfwKey == GLFW.GLFW_KEY_ESCAPE || glfwKey == GLFW.GLFW_KEY_UNKNOWN) return false
+        if (glfwKey == GLFW.GLFW_KEY_ESCAPE || (glfwKey == GLFW.GLFW_KEY_UNKNOWN && scanCode <= 0)) return false
         val mcWindow = Minecraft.getInstance().window?.window ?: 0L
         if (mcWindow != 0L && glfwKey != GLFW.GLFW_KEY_F3 && InputConstants.isKeyDown(mcWindow, GLFW.GLFW_KEY_F3)) {
             return false
         }
         if (!bridge.screenAllowsExecution(screen)) return false
 
-        val inputKey = InputConstants.getKey(glfwKey, scanCode)
+        val inputKey = resolveKeyboardInputKey(glfwKey, scanCode)
+        if (inputKey == InputConstants.UNKNOWN) return false
         return detectAndOpenRadial(
             inputKey = inputKey,
             previousScreen = screen,
             pressedScanCode = scanCode,
-            pressedModifiers = modifiers
+            pressedModifiers = modifiers,
+            window = mcWindow,
+            glfwKey = glfwKey
         )
     }
 
@@ -565,30 +675,60 @@ object KeyConflictResolver {
         inputKey: InputConstants.Key,
         previousScreen: Screen?,
         pressedScanCode: Int,
-        pressedModifiers: Int
+        pressedModifiers: Int,
+        window: Long = 0L,
+        glfwKey: Int = GLFW.GLFW_KEY_UNKNOWN,
+        mouseButton: Int = -1
     ): Boolean {
         val mc = Minecraft.getInstance()
         if (!bridge.screenAllowsExecution(previousScreen)) return false
 
+        val openManagerShortcut = EasyKeybind.OPEN_MANAGER_KEY
+        val isOpenManagerKey = !openManagerShortcut.isUnbound && openManagerShortcut.key == inputKey
+
+        // Holding R-Alt + pressing OPEN_MANAGER_KEY arms Force-Inspect prefix (R-Alt + [OPEN_MANAGER_KEY] + K)
+        // before conflict resolution on OPEN_MANAGER_KEY itself (unless OPEN_MANAGER_KEY itself requires Alt/R-Alt/chord).
+        if (isOpenManagerKey && RightAltRegistry.isRightAltDown()) {
+            val openReqRight = RightAltRegistry.getRequiredRightSideModifier(openManagerShortcut)
+            val openCustomMod = RightAltRegistry.getCustomModifier(openManagerShortcut)
+            if (openReqRight != KeyModifierType.RIGHT_ALT &&
+                openManagerShortcut.keyModifier != net.neoforged.neoforge.client.settings.KeyModifier.ALT &&
+                openCustomMod == null &&
+                isShortcutCompatibleWithRightAltForcePrefix(openManagerShortcut)
+            ) {
+                forceClearBindingsForKey(inputKey)
+                if (window != 0L) {
+                    if (inputKey.type == InputConstants.Type.MOUSE && mouseButton >= 0) {
+                        trackModShortcutMousePressIfMatched(window, mouseButton)
+                    } else {
+                        trackModShortcutKeyPressIfMatched(window, glfwKey, pressedScanCode)
+                    }
+                }
+                return true
+            }
+        }
+
         // O(1) index lookup: avoid scanning all game KeyMappings on every key press
         val keyCandidates = KeyBindingIndex.getByKey(inputKey)
-        if (keyCandidates.size < 2) return false
+        if (!isOpenManagerKey && keyCandidates.size < 2) return false
 
         val activeCustomMods = RightAltRegistry.getActiveCustomModifiersForKey(inputKey)
 
         // O(1) HashSet ignore check before allocating snapshots or querying modifiers
-        var nonIgnoredCount = 0
-        for (mapping in keyCandidates) {
-            if (!configStore.isIgnored(mapping.name)) {
-                nonIgnoredCount++
-                if (nonIgnoredCount >= 2) break
+        if (!isOpenManagerKey) {
+            var nonIgnoredCount = 0
+            for (mapping in keyCandidates) {
+                if (!configStore.isIgnored(mapping.name)) {
+                    nonIgnoredCount++
+                    if (nonIgnoredCount >= 2) break
+                }
             }
-        }
-        if (nonIgnoredCount < 2) {
-            if (activeCustomMods.isNotEmpty()) {
-                clearNonChordMappings(keyCandidates, activeCustomMods)
+            if (nonIgnoredCount < 2) {
+                if (activeCustomMods.isNotEmpty()) {
+                    clearNonChordMappings(keyCandidates, activeCustomMods)
+                }
+                return false
             }
-            return false
         }
 
         val parentScreen = previousScreen?.takeUnless { it is RadialKeybindScreen }
@@ -607,6 +747,43 @@ object KeyConflictResolver {
             activeCustomModifiers = activeCustomMods
         )
         if (result == null) {
+            // Holding R-Alt + pressing OPEN_MANAGER_KEY arms Force-Inspect prefix (R-Alt + [OPEN_MANAGER_KEY] + K)
+            // without letting ignored triggers (e.g. key.command) consume the key or prematurely opening Manager.
+            if (isOpenManagerKey &&
+                RightAltRegistry.isRightAltDown() &&
+                isShortcutCompatibleWithRightAltForcePrefix(openManagerShortcut)
+            ) {
+                forceClearBindingsForKey(inputKey)
+                if (window != 0L) {
+                    if (inputKey.type == InputConstants.Type.MOUSE && mouseButton >= 0) {
+                        trackModShortcutMousePressIfMatched(window, mouseButton)
+                    } else {
+                        trackModShortcutKeyPressIfMatched(window, glfwKey, pressedScanCode)
+                    }
+                }
+                return true
+            }
+
+            // Priority protection: if OPEN_MANAGER_KEY shares a key ONLY with ignored triggers (e.g. key.command),
+            // cancel native input so ignored triggers do not swallow the key and open VisualKeybindManagerScreen directly.
+            if (isOpenManagerKey &&
+                ConflictDetector.shouldOpenManagerDirectly(
+                    pressedKey = keyCode,
+                    activeModifiers = activeModifiers,
+                    allBindings = snapshots,
+                    screenAllowsExecution = true,
+                    isScreenOpen = isScreenOpen,
+                    activeCustomModifiers = activeCustomMods,
+                    openManagerBindingId = KeybindConfigStore.MOD_OPEN_MANAGER_KEY_ID
+                )
+            ) {
+                forceClearBindingsForKey(inputKey)
+                resetModShortcutState()
+                SimulatedKeyDispatcher.clearAll()
+                mc.setScreen(VisualKeybindManagerScreen(bridge))
+                return true
+            }
+
             if (activeCustomMods.isNotEmpty()) {
                 clearNonChordMappings(keyCandidates, activeCustomMods)
             }

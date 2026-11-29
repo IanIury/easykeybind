@@ -500,11 +500,12 @@ class NeoForgeKeyMappingBridge(
             InputConstants.Type.SCANCODE -> KeyInputType.SCANCODE
             InputConstants.Type.MOUSE -> KeyInputType.MOUSE
         }
+        val displayLabel = org.ian.easykeybind.client.ui.KeyboardKeyInfoResolver.safeGetInputKeyDisplayName(key)
         return KeyCode(
             type = type,
             value = key.value,
             nameKey = key.name,
-            displayLabel = key.displayName.string
+            displayLabel = displayLabel
         )
     }
 

@@ -57,7 +57,7 @@ object ClientEventBridge {
         bus.addListener(EventPriority.NORMAL, false, ClientPlayerNetworkEvent.LoggingOut::class.java) { _ ->
             SimulatedKeyDispatcher.clearAll()
             DoubleTapGraceTracker.clear()
-            KeyConflictResolver.resetModShortcutState()
+            KeyConflictResolver.resetModShortcutState(clearPhysicalKeys = true)
         }
 
         bus.addListener(EventPriority.HIGH, false, MovementInputUpdateEvent::class.java) { event ->
@@ -111,7 +111,7 @@ object ClientEventBridge {
         return when (key.type) {
             InputConstants.Type.KEYSYM -> InputConstants.isKeyDown(window, key.value)
             InputConstants.Type.MOUSE -> GLFW.glfwGetMouseButton(window, key.value) == GLFW.GLFW_PRESS
-            InputConstants.Type.SCANCODE -> false
+            InputConstants.Type.SCANCODE -> KeyConflictResolver.isScancodePhysicallyDown(window, key.value)
         }
     }
 

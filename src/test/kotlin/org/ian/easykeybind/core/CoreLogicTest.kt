@@ -387,7 +387,7 @@ class CoreLogicTest {
             .mapIndexed { idx, def ->
                 binding(
                     id = "key.occupied.$idx",
-                    key = KeyCode(KeyInputType.KEYBOARD, def.glfwCode, "key.keyboard.${def.glfwCode}", def.displayTitle),
+                    key = KeyCode(def.inputType, def.glfwCode, "key.keyboard.${def.glfwCode}", def.displayTitle),
                     modifier = KeyModifierType.NONE
                 )
             } + target
@@ -1094,6 +1094,189 @@ class CoreLogicTest {
         } finally {
             tempDir.toFile().deleteRecursively()
         }
+    }
+
+    @Test
+    fun `maps ABNT2 slash key to scancode 115 and supports it across VirtualKeyboardState, ConflictDetector, and AutoResolve`() {
+        val slashKeyDef = KeyboardLayout.allKeys.firstOrNull {
+            it.inputType == KeyInputType.SCANCODE && it.glfwCode == 115
+        }
+        assertNotNull(slashKeyDef, "Expected ABNT2 / key mapped as SCANCODE 115")
+        assertEquals("/", slashKeyDef.label)
+        assertEquals(4, slashKeyDef.rowIndex)
+        assertEquals(12.25f, slashKeyDef.xUnits)
+        // Old World 1 (161) must no longer be mapped as /
+        assertNull(KeyboardLayout.allKeys.firstOrNull { it.inputType == KeyInputType.KEYBOARD && it.glfwCode == 161 })
+
+        val scancode115 = KeyCode(KeyInputType.SCANCODE, 115, "scancode.115", "/")
+        val bindings = listOf(
+            binding(KeybindConfigStore.MOD_OPEN_MANAGER_KEY_ID, key = scancode115, context = KeyContextType.UNIVERSAL),
+            binding("key.mod.abnt2_slash", key = scancode115, context = KeyContextType.IN_GAME)
+        )
+
+        val kb = VirtualKeyboardState(KeybindConfigStore.MOD_OPEN_MANAGER_KEY_ID, KeyModifierType.NONE)
+        kb.refresh(bindings)
+        val cell = kb.getCellState(KeyInputType.SCANCODE, 115)
+        assertNotNull(cell)
+        assertEquals(VirtualKeyStatus.CONFLICT, cell.status)
+        assertTrue(cell.isAssignedToTarget)
+
+        val conflict = ConflictDetector.detectRealConflict(
+            pressedKey = scancode115,
+            activeModifiers = emptySet(),
+            allBindings = bindings,
+            screenAllowsExecution = true
+        )
+        assertNotNull(conflict)
+        assertEquals(KeyInputType.SCANCODE, conflict.pressedKey.type)
+        assertEquals(115, conflict.pressedKey.value)
+
+        val moves = VirtualKeyboardState.planConflictAutoResolution(
+            inputType = KeyInputType.SCANCODE,
+            code = 115,
+            filter = ModifierFilter(standard = KeyModifierType.NONE),
+            allBindings = bindings
+        )
+        assertEquals(listOf("key.mod.abnt2_slash"), moves.map { it.bindingId })
+        assertFalse(moves.first().newInputType == KeyInputType.SCANCODE && moves.first().newKeyCode == 115)
+    }
+
+    @Test
+    fun `never ignores Open Keybind Manager and prioritizes opening manager directly over ignored siblings`() {
+        val tempDir = Files.createTempDirectory("easykeybind-manager-priority-test")
+        try {
+            val store = KeybindConfigStore(tempDir)
+            store.load()
+
+            // Attempting to ignore OPEN_MANAGER_KEY via any mutation API must be rejected
+            assertFalse(store.toggleIgnored(KeybindConfigStore.MOD_OPEN_MANAGER_KEY_ID))
+            assertFalse(store.isIgnored(KeybindConfigStore.MOD_OPEN_MANAGER_KEY_ID))
+
+            store.setIgnored(KeybindConfigStore.MOD_OPEN_MANAGER_KEY_ID, true)
+            assertFalse(store.isIgnored(KeybindConfigStore.MOD_OPEN_MANAGER_KEY_ID))
+
+            store.setIgnoredBatch(listOf("key.command", KeybindConfigStore.MOD_OPEN_MANAGER_KEY_ID), true)
+            assertTrue(store.isIgnored("key.command"))
+            assertFalse(store.isIgnored(KeybindConfigStore.MOD_OPEN_MANAGER_KEY_ID))
+
+            // Even if manually injected into JSON on disk, load() strips MOD_OPEN_MANAGER_KEY_ID
+            val ignoredFile = tempDir.resolve("easykeybind-ignored.json")
+            Files.writeString(
+                ignoredFile,
+                """{"defaultsSeeded":true,"ignoredKeyMappings":["key.command","${KeybindConfigStore.MOD_OPEN_MANAGER_KEY_ID}"],"manuallyUnignoredTriggers":[]}"""
+            )
+            val reloaded = KeybindConfigStore(tempDir)
+            reloaded.load()
+            assertTrue(reloaded.isIgnored("key.command"))
+            assertFalse(reloaded.isIgnored(KeybindConfigStore.MOD_OPEN_MANAGER_KEY_ID))
+
+            // Shared key `;` where key.command IS ignored -> no radial conflict, direct manager open = true
+            val semicolon = KeyCode(KeyInputType.KEYBOARD, 59, "key.keyboard.semicolon", ";")
+            val sharedWithIgnored = listOf(
+                binding("key.command", key = semicolon, context = KeyContextType.IN_GAME, ignored = true),
+                binding(KeybindConfigStore.MOD_OPEN_MANAGER_KEY_ID, key = semicolon, context = KeyContextType.UNIVERSAL, ignored = false)
+            )
+            assertNull(
+                ConflictDetector.detectRealConflict(
+                    pressedKey = semicolon,
+                    activeModifiers = emptySet(),
+                    allBindings = sharedWithIgnored,
+                    screenAllowsExecution = true
+                )
+            )
+            assertTrue(
+                ConflictDetector.shouldOpenManagerDirectly(
+                    pressedKey = semicolon,
+                    activeModifiers = emptySet(),
+                    allBindings = sharedWithIgnored,
+                    screenAllowsExecution = true
+                )
+            )
+
+            // Shared key `;` where key.command is NOT ignored -> real radial conflict, direct manager open = false
+            val sharedWithActive = listOf(
+                binding("key.command", key = semicolon, context = KeyContextType.IN_GAME, ignored = false),
+                binding(KeybindConfigStore.MOD_OPEN_MANAGER_KEY_ID, key = semicolon, context = KeyContextType.UNIVERSAL, ignored = false)
+            )
+            val radialResult = ConflictDetector.detectRealConflict(
+                pressedKey = semicolon,
+                activeModifiers = emptySet(),
+                allBindings = sharedWithActive,
+                screenAllowsExecution = true
+            )
+            assertNotNull(radialResult)
+            assertEquals(2, radialResult.conflictingBindings.size)
+            assertFalse(
+                ConflictDetector.shouldOpenManagerDirectly(
+                    pressedKey = semicolon,
+                    activeModifiers = emptySet(),
+                    allBindings = sharedWithActive,
+                    screenAllowsExecution = true
+                )
+            )
+        } finally {
+            tempDir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `filters QuickBindPlanner and AutoResolve candidates to physically available layout keys`() {
+        val slashKey = KeyCode(KeyInputType.KEYBOARD, 47, "key.keyboard.slash", "/")
+        val scancode115Id = VirtualInputId(KeyInputType.SCANCODE, 115)
+        val world2Id = VirtualInputId(KeyInputType.KEYBOARD, 162)
+        val keyHId = VirtualInputId(KeyInputType.KEYBOARD, 72)
+
+        // Simulate an ANSI US / QWERTZ layout where scancode.115 and WORLD_2 (162) do not exist,
+        // and only H (72) and R (82) are available on the layout (with H unused).
+        val ansiAvailableIds = setOf(
+            keyHId,
+            VirtualInputId(KeyInputType.KEYBOARD, 82),
+            VirtualInputId(KeyInputType.KEYBOARD, 47)
+        )
+
+        val target = binding("key.mod.target", key = slashKey, context = KeyContextType.IN_GAME)
+        val conflictSibling = binding("key.mod.sibling", key = slashKey, context = KeyContextType.UNIVERSAL)
+        val busyR = binding("key.mod.busy_r", key = keyR, context = KeyContextType.IN_GAME)
+        val allBindings = listOf(target, conflictSibling, busyR)
+
+        val quickPlan = QuickBindPlanner.findQuickAssignment(
+            target = target,
+            allBindings = allBindings,
+            availableInputIds = ansiAvailableIds
+        )
+        assertNotNull(quickPlan)
+        assertEquals(KeyInputType.KEYBOARD, quickPlan.key.type)
+        assertEquals(72, quickPlan.key.value)
+        assertEquals(KeyModifierType.NONE, quickPlan.modifier)
+
+        // When only scancode.115 / WORLD_2 are excluded and the single allowed key H is occupied in IN_GAME,
+        // QuickBindPlanner must fall back to Shift+H rather than assigning scancode.115 or WORLD_2.
+        val busyH = binding("key.mod.busy_h", key = KeyCode(KeyInputType.KEYBOARD, 72, "key.keyboard.h", "H"), context = KeyContextType.IN_GAME)
+        val onlyHAndR = listOf(target, conflictSibling, busyR, busyH)
+        val modFallbackPlan = QuickBindPlanner.findQuickAssignment(
+            target = target,
+            allBindings = onlyHAndR,
+            availableInputIds = setOf(keyHId, VirtualInputId(KeyInputType.KEYBOARD, 82))
+        )
+        assertNotNull(modFallbackPlan)
+        assertFalse(modFallbackPlan.key.type == KeyInputType.SCANCODE && modFallbackPlan.key.value == 115)
+        assertFalse(modFallbackPlan.key.type == KeyInputType.KEYBOARD && modFallbackPlan.key.value == 162)
+        assertEquals(KeyModifierType.SHIFT, modFallbackPlan.modifier)
+
+        // Auto-resolve must also never move a conflicting binding to scancode.115 or WORLD_2 on ANSI/QWERTZ
+        val autoMoves = VirtualKeyboardState.planConflictAutoResolution(
+            inputType = KeyInputType.KEYBOARD,
+            code = 47,
+            filter = ModifierFilter(standard = KeyModifierType.NONE),
+            allBindings = allBindings,
+            availableInputIds = ansiAvailableIds
+        )
+        assertEquals(listOf("key.mod.sibling"), autoMoves.map { it.bindingId })
+        val moved = autoMoves.first()
+        assertEquals(KeyInputType.KEYBOARD, moved.newInputType)
+        assertEquals(72, moved.newKeyCode)
+        assertFalse(VirtualInputId(moved.newInputType, moved.newKeyCode) == scancode115Id)
+        assertFalse(VirtualInputId(moved.newInputType, moved.newKeyCode) == world2Id)
     }
 }
 

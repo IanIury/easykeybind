@@ -25,6 +25,7 @@ object SimulatedKeyDispatcher {
 
     private data class DispatchSession(
         val inputType: KeyInputType,
+        val physicalInputKey: InputConstants.Key,
         val physicalKeyCode: Int,
         val scanCode: Int,
         val modifiers: Int,
@@ -85,9 +86,11 @@ object SimulatedKeyDispatcher {
             KeyInputType.MOUSE -> 0
         }
 
+        val physicalInputKey = KeyConflictResolver.bridge.toInputKey(physicalKey)
         val physicallyHeld = isPhysicallyPressed(physicalKey.type, physicalKey.value)
         val session = DispatchSession(
             inputType = physicalKey.type,
+            physicalInputKey = physicalInputKey,
             physicalKeyCode = physicalKey.value,
             scanCode = effectiveScanCode,
             modifiers = modifiers,
@@ -160,7 +163,7 @@ object SimulatedKeyDispatcher {
             keyCode != GLFW.GLFW_KEY_UNKNOWN -> GLFW.glfwGetKeyScancode(keyCode).coerceAtLeast(0)
             else -> 0
         }
-        if (keyCode == GLFW.GLFW_KEY_UNKNOWN && effectiveScanCode == 0) {
+        if (keyCode == GLFW.GLFW_KEY_UNKNOWN && effectiveScanCode <= 0) {
             return
         }
 
@@ -236,13 +239,12 @@ object SimulatedKeyDispatcher {
         val session = currentSession ?: return false
         val mcWindow = Minecraft.getInstance().window?.window ?: 0L
         if (window != mcWindow || mcWindow == 0L) return false
+        if (session.inputType == KeyInputType.MOUSE) return false
 
-        val matches = when (session.inputType) {
-            KeyInputType.KEYBOARD -> session.physicalKeyCode == key
-            KeyInputType.SCANCODE -> session.physicalKeyCode == scanCode
-            KeyInputType.MOUSE -> false
+        val releasedInputKey = KeyConflictResolver.resolveKeyboardInputKey(key, scanCode)
+        if (releasedInputKey == InputConstants.UNKNOWN || releasedInputKey != session.physicalInputKey) {
+            return false
         }
-        if (!matches) return false
 
         releaseSession(session, emitEvent = true, overrideModifiers = modifiers)
         return true
@@ -265,13 +267,11 @@ object SimulatedKeyDispatcher {
     fun shouldSuppressRepeat(window: Long, key: Int, scanCode: Int): Boolean {
         val session = currentSession ?: return false
         if (!session.isHeldMode || session.releaseEmitted) return false
+        if (session.inputType == KeyInputType.MOUSE) return false
         val mcWindow = Minecraft.getInstance().window?.window ?: 0L
         if (window != mcWindow || mcWindow == 0L) return false
-        return when (session.inputType) {
-            KeyInputType.KEYBOARD -> session.physicalKeyCode == key
-            KeyInputType.SCANCODE -> session.physicalKeyCode == scanCode
-            KeyInputType.MOUSE -> false
-        }
+        val repeatedInputKey = KeyConflictResolver.resolveKeyboardInputKey(key, scanCode)
+        return repeatedInputKey != InputConstants.UNKNOWN && repeatedInputKey == session.physicalInputKey
     }
 
     @JvmStatic
@@ -423,7 +423,7 @@ object SimulatedKeyDispatcher {
         return when (type) {
             KeyInputType.KEYBOARD -> InputConstants.isKeyDown(window, code)
             KeyInputType.MOUSE -> GLFW.glfwGetMouseButton(window, code) == GLFW.GLFW_PRESS
-            KeyInputType.SCANCODE -> false
+            KeyInputType.SCANCODE -> KeyConflictResolver.isScancodePhysicallyDown(window, code)
         }
     }
 }

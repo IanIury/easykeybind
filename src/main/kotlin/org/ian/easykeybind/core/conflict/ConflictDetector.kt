@@ -119,6 +119,65 @@ object ConflictDetector {
     }
 
     /**
+     * Returns true when [openManagerBindingId] is in the active winning trigger group for [pressedKey]
+     * and all other compatible triggers in that group are ignored (so native input should be cancelled
+     * and VisualKeybindManagerScreen opened directly without ignored triggers swallowing the key).
+     */
+    fun shouldOpenManagerDirectly(
+        pressedKey: KeyCode,
+        activeModifiers: Set<KeyModifierType>,
+        allBindings: List<KeyBindingSnapshot>,
+        screenAllowsExecution: Boolean,
+        isScreenOpen: Boolean = false,
+        activeCustomModifiers: Set<KeyCode> = emptySet(),
+        openManagerBindingId: String = "key.easykeybind.open_manager"
+    ): Boolean {
+        if (!screenAllowsExecution || isScreenOpen || isExcludedFromRadial(pressedKey)) return false
+
+        val compatibleBindings = allBindings.filter { binding ->
+            binding.isActiveInCurrentState &&
+                binding.context != KeyContextType.GUI &&
+                !binding.key.isUnknown &&
+                binding.key.type == pressedKey.type &&
+                binding.key.value == pressedKey.value
+        }
+        if (compatibleBindings.isEmpty()) return false
+
+        val winningGroup: List<KeyBindingSnapshot> = run {
+            if (activeCustomModifiers.isNotEmpty()) {
+                val matchingCustomGroups = compatibleBindings
+                    .filter { binding ->
+                        val cm = binding.customModifier
+                        cm != null && !cm.isUnknown &&
+                            activeCustomModifiers.any { it.type == cm.type && it.value == cm.value }
+                    }
+                    .groupBy { it.customModifier!!.type to it.customModifier.value }
+                if (matchingCustomGroups.isNotEmpty()) {
+                    val managerGroup = matchingCustomGroups.values.firstOrNull { group ->
+                        group.any { it.id == openManagerBindingId }
+                    }
+                    return@run managerGroup ?: emptyList()
+                }
+            }
+
+            val orderedHeldModifiers = KeyModifierType.orderedActive(activeModifiers)
+            for (heldMod in orderedHeldModifiers) {
+                val specific = compatibleBindings.filter { !it.hasCustomModifier && it.modifier == heldMod }
+                if (specific.isNotEmpty()) {
+                    return@run specific
+                }
+            }
+
+            compatibleBindings.filter { !it.hasCustomModifier && it.modifier == KeyModifierType.NONE }
+        }
+
+        val managerBinding = winningGroup.firstOrNull { it.id == openManagerBindingId && !it.isIgnored }
+            ?: return false
+        val otherSiblings = winningGroup.filter { it.id != managerBinding.id }
+        return otherSiblings.isNotEmpty() && otherSiblings.all { it.isIgnored }
+    }
+
+    /**
      * Checks whether a candidate (key, modifier, customModifier) combination is free for a given target binding's context.
      */
     fun isCombinationFreeFor(

@@ -104,5 +104,7 @@
   "easykeybind.manager.ctx.clear_modifier": "Remover Modificador (%s)",
   "easykeybind.manager.ctx.restore_defaults": "Restaurar Padrão Desta Tecla",
   "easykeybind.manager.ctx.unbind_all": "Desvincular Tudo Desta Tecla",
-  "easykeybind.manager.ctx.auto_resolve": "Auto-Resolver Conflitos"
+  "easykeybind.manager.ctx.auto_resolve": "Auto-Resolver Conflitos",
+  "easykeybind.key.abnt2_slash": "Barra (/)",
+  "easykeybind.key.none": "Nenhuma"
 }

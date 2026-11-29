@@ -13,7 +13,6 @@ import org.apache.logging.log4j.Logger
 import org.ian.easykeybind.core.config.KeybindConfigStore
 import org.ian.easykeybind.platform.ClientEventBridge
 import org.ian.easykeybind.platform.KeyConflictResolver
-import org.lwjgl.glfw.GLFW
 import thedarkcolour.kotlinforforge.neoforge.forge.MOD_BUS
 import thedarkcolour.kotlinforforge.neoforge.forge.runForDist
 
@@ -28,8 +27,8 @@ object EasyKeybind {
         KeyMapping(
             KeybindConfigStore.MOD_OPEN_MANAGER_KEY_ID,
             KeyConflictContext.UNIVERSAL,
-            InputConstants.Type.KEYSYM,
-            GLFW.GLFW_KEY_SLASH,
+            InputConstants.Type.SCANCODE,
+            115,
             KEY_CATEGORY
         )
     }

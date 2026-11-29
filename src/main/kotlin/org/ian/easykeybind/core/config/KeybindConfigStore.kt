@@ -104,6 +104,13 @@ class KeybindConfigStore(private val configDir: Path) {
 
     @Synchronized
     fun setIgnored(keyMappingId: String, ignored: Boolean) {
+        if (ignored && keyMappingId == MOD_OPEN_MANAGER_KEY_ID) {
+            if (keyMappingId in ignoredIds) {
+                ignoredIds = HashSet(ignoredIds).apply { remove(keyMappingId) }
+                saveIgnored()
+            }
+            return
+        }
         if (ignored) {
             if (keyMappingId in ignoredIds && keyMappingId !in manuallyUnignoredIds) return
             val nextIgnored = HashSet(ignoredIds).apply { add(keyMappingId) }
@@ -128,6 +135,10 @@ class KeybindConfigStore(private val configDir: Path) {
         val nextManual = HashSet(manuallyUnignoredIds)
         var changed = false
         for (id in keyMappingIds) {
+            if (ignored && id == MOD_OPEN_MANAGER_KEY_ID) {
+                if (nextIgnored.remove(id)) changed = true
+                continue
+            }
             if (ignored) {
                 if (nextIgnored.add(id)) changed = true
                 if (nextManual.remove(id)) changed = true
@@ -147,6 +158,13 @@ class KeybindConfigStore(private val configDir: Path) {
 
     @Synchronized
     fun toggleIgnored(keyMappingId: String): Boolean {
+        if (keyMappingId == MOD_OPEN_MANAGER_KEY_ID) {
+            if (keyMappingId in ignoredIds) {
+                ignoredIds = HashSet(ignoredIds).apply { remove(keyMappingId) }
+                saveIgnored()
+            }
+            return false
+        }
         val nextIgnored = HashSet(ignoredIds)
         val nextManual = HashSet(manuallyUnignoredIds)
         val nowIgnored = if (keyMappingId in nextIgnored) {
@@ -401,13 +419,15 @@ class KeybindConfigStore(private val configDir: Path) {
             }
             if (dto?.ignoredKeyMappings != null) {
                 for (id in dto.ignoredKeyMappings) {
-                    if (id.isNotBlank() && id !in loadedManual) loadedIgnored.add(id)
+                    if (id.isNotBlank() && id != MOD_OPEN_MANAGER_KEY_ID && id !in loadedManual) {
+                        loadedIgnored.add(id)
+                    }
                 }
             }
             manuallyUnignoredIds = loadedManual
             if (dto?.defaultsSeeded != true) {
                 for (coreId in DEFAULT_IGNORED_TRIGGERS) {
-                    if (coreId !in loadedManual) loadedIgnored.add(coreId)
+                    if (coreId != MOD_OPEN_MANAGER_KEY_ID && coreId !in loadedManual) loadedIgnored.add(coreId)
                 }
                 ignoredIds = loadedIgnored
                 defaultsSeeded = true

@@ -7,6 +7,7 @@ import org.ian.easykeybind.core.model.KeyBindingSnapshot
 import org.ian.easykeybind.core.model.KeyCode
 import org.ian.easykeybind.core.model.KeyInputType
 import org.ian.easykeybind.core.model.KeyModifierType
+import org.ian.easykeybind.core.model.VirtualInputId
 
 data class QuickAssignPlan(
     val key: KeyCode,
@@ -94,9 +95,10 @@ object QuickBindPlanner {
 
     fun findQuickAssignment(
         target: KeyBindingSnapshot,
-        allBindings: List<KeyBindingSnapshot>
+        allBindings: List<KeyBindingSnapshot>,
+        availableInputIds: Set<VirtualInputId>? = null
     ): QuickAssignPlan? {
-        val candidates = orderedSingleCandidates(target)
+        val candidates = orderedSingleCandidates(target, availableInputIds)
 
         // Priority 1A: Single key with ZERO bindings anywhere (no modifier at all)
         for (def in candidates) {
@@ -104,7 +106,7 @@ object QuickBindPlanner {
             val completelyUnused = allBindings.none { other ->
                 other.id != target.id &&
                     !other.key.isUnknown &&
-                    other.key.type == KeyInputType.KEYBOARD &&
+                    other.key.type == def.inputType &&
                     other.key.value == def.glfwCode
             }
             if (completelyUnused) {
@@ -154,18 +156,23 @@ object QuickBindPlanner {
         return null
     }
 
-    private fun orderedSingleCandidates(target: KeyBindingSnapshot): List<VirtualKeyDef> {
-        val byCode = KeyboardLayout.allKeys.associateBy { it.glfwCode }
+    private fun orderedSingleCandidates(
+        target: KeyBindingSnapshot,
+        availableInputIds: Set<VirtualInputId>?
+    ): List<VirtualKeyDef> {
+        val byKeyboardCode = KeyboardLayout.allKeys
+            .filter { it.inputType == KeyInputType.KEYBOARD }
+            .associateBy { it.glfwCode }
         val result = mutableListOf<VirtualKeyDef>()
-        val seen = HashSet<Int>()
+        val seen = HashSet<Pair<KeyInputType, Int>>()
 
         for (code in PREFERRED_ALPHANUM_ORDER) {
-            val def = byCode[code] ?: continue
-            if (seen.add(code)) result += def
+            val def = byKeyboardCode[code] ?: continue
+            if (seen.add(def.inputType to def.glfwCode)) result += def
         }
 
         val rest = KeyboardLayout.allKeys
-            .filter { it.glfwCode !in seen }
+            .filter { (it.inputType to it.glfwCode) !in seen }
             .sortedBy {
                 when (it.block) {
                     KeyboardBlock.MAIN -> 0
@@ -175,18 +182,28 @@ object QuickBindPlanner {
                 }
             }
         for (def in rest) {
-            if (seen.add(def.glfwCode)) result += def
+            if (seen.add(def.inputType to def.glfwCode)) result += def
         }
 
-        val currentCode = if (target.key.type == KeyInputType.KEYBOARD) target.key.value else -1
-        return result.filter { it.glfwCode != currentCode || target.modifier != KeyModifierType.NONE }
+        return result.filter { def ->
+            val isSameUnmodifiedTarget = def.inputType == target.key.type &&
+                def.glfwCode == target.key.value &&
+                target.modifier == KeyModifierType.NONE
+            val isAvailableOnLayout = availableInputIds == null || def.inputId in availableInputIds
+            !isSameUnmodifiedTarget && isAvailableOnLayout
+        }
     }
 
     private fun toKeyCode(def: VirtualKeyDef): KeyCode {
+        val nameKey = when (def.inputType) {
+            KeyInputType.KEYBOARD -> "key.keyboard.${def.glfwCode}"
+            KeyInputType.SCANCODE -> "scancode.${def.glfwCode}"
+            KeyInputType.MOUSE -> "key.mouse.${def.glfwCode}"
+        }
         return KeyCode(
-            type = KeyInputType.KEYBOARD,
+            type = def.inputType,
             value = def.glfwCode,
-            nameKey = "key.keyboard.${def.glfwCode}",
+            nameKey = nameKey,
             displayLabel = def.displayTitle
         )
     }

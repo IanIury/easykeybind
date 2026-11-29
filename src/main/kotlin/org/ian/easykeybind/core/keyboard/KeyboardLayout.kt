@@ -86,7 +86,7 @@ object KeyboardLayout {
             block = KeyboardBlock.MAIN,
             startX = 0.0f,
             defs = listOf(
-                Triple(96, "'", "Aspas / Crase (')") to 1.0f,
+                Triple(96, "'", "Grave (')") to 1.0f,
                 Triple(49, "1", "1") to 1.0f,
                 Triple(50, "2", "2") to 1.0f,
                 Triple(51, "3", "3") to 1.0f,
@@ -97,8 +97,8 @@ object KeyboardLayout {
                 Triple(56, "8", "8") to 1.0f,
                 Triple(57, "9", "9") to 1.0f,
                 Triple(48, "0", "0") to 1.0f,
-                Triple(45, "-", "Menos (-)") to 1.0f,
-                Triple(61, "=", "Igual (=)") to 1.0f,
+                Triple(45, "-", "Minus (-)") to 1.0f,
+                Triple(61, "=", "Equal (=)") to 1.0f,
                 Triple(259, "BKSP", "Backspace") to 2.0f
             )
         )
@@ -120,13 +120,13 @@ object KeyboardLayout {
                 Triple(73, "I", "I") to 1.0f,
                 Triple(79, "O", "O") to 1.0f,
                 Triple(80, "P", "P") to 1.0f,
-                Triple(91, "´", "Acento Agudo (´)") to 1.0f,
-                Triple(93, "[", "Colchete ([)") to 1.0f,
-                Triple(92, "]", "Colchete (]) / \\") to 1.5f
+                Triple(91, "[", "Left Bracket ([)") to 1.0f,
+                Triple(93, "]", "Right Bracket (])") to 1.0f,
+                Triple(92, "\\", "Backslash (\\)") to 1.5f
             )
         )
 
-        // Row 3: Caps + Home row + Ç + ~ + Enter (15.0 units)
+        // Row 3: Caps + Home row + Semicolon + Apostrophe + Enter (15.0 units)
         addRow(
             row = 3,
             block = KeyboardBlock.MAIN,
@@ -142,20 +142,20 @@ object KeyboardLayout {
                 Triple(74, "J", "J") to 1.0f,
                 Triple(75, "K", "K") to 1.0f,
                 Triple(76, "L", "L") to 1.0f,
-                Triple(59, "Ç", "Ç / Ponto e Vírgula") to 1.0f,
-                Triple(39, "~", "Til (~) / Aspas") to 1.0f,
+                Triple(59, ";", "Semicolon (;)") to 1.0f,
+                Triple(39, "'", "Apostrophe (')") to 1.0f,
                 Triple(257, "ENTER", "Enter") to 2.25f
             )
         )
 
-        // Row 4: Shift + ABNT2 \ + Z..M + , . ; / + RShift (15.0 units)
-        add(VirtualKeyDef(340, "SHIFT", "Shift Esquerdo", 1.25f, 1, 0.0f, 4, KeyboardBlock.MAIN, isModifierKey = true))
+        // Row 4: Shift + ISO \ + Z..M + , . / + ABNT2 / + RShift (15.0 units)
+        add(VirtualKeyDef(340, "SHIFT", "Left Shift", 1.25f, 1, 0.0f, 4, KeyboardBlock.MAIN, isModifierKey = true))
         addRow(
             row = 4,
             block = KeyboardBlock.MAIN,
             startX = 1.25f,
             defs = listOf(
-                Triple(162, "\\", "Barra Invertida (\\)") to 1.0f,
+                Triple(162, "\\", "ISO Backslash (\\)") to 1.0f,
                 Triple(90, "Z", "Z") to 1.0f,
                 Triple(88, "X", "X") to 1.0f,
                 Triple(67, "C", "C") to 1.0f,
@@ -163,20 +163,32 @@ object KeyboardLayout {
                 Triple(66, "B", "B") to 1.0f,
                 Triple(78, "N", "N") to 1.0f,
                 Triple(77, "M", "M") to 1.0f,
-                Triple(44, ",", "Vírgula (,)") to 1.0f,
-                Triple(46, ".", "Ponto (.)") to 1.0f,
-                Triple(47, ";", "Ponto e Vírgula / Barra") to 1.0f,
-                Triple(161, "/", "Barra (/) / World 1") to 1.0f
+                Triple(44, ",", "Comma (,)") to 1.0f,
+                Triple(46, ".", "Period (.)") to 1.0f,
+                Triple(47, "/", "Slash (/)") to 1.0f
             )
         )
-        add(VirtualKeyDef(344, "RSHFT", "Shift Direito", 1.75f, 1, 13.25f, 4, KeyboardBlock.MAIN, isModifierKey = true))
+        add(
+            VirtualKeyDef(
+                glfwCode = 115,
+                label = "/",
+                displayTitle = "Slash (/)",
+                widthUnits = 1.0f,
+                heightRows = 1,
+                xUnits = 12.25f,
+                rowIndex = 4,
+                block = KeyboardBlock.MAIN,
+                inputType = KeyInputType.SCANCODE
+            )
+        )
+        add(VirtualKeyDef(344, "RSHFT", "Right Shift", 1.75f, 1, 13.25f, 4, KeyboardBlock.MAIN, isModifierKey = true))
 
         // Row 5: Bottom modifiers + Space (15.0 units)
-        add(VirtualKeyDef(341, "CTRL", "Ctrl Esquerdo", 1.75f, 1, 0.0f, 5, KeyboardBlock.MAIN, isModifierKey = true))
-        add(VirtualKeyDef(342, "ALT", "Alt Esquerdo", 1.75f, 1, 1.75f, 5, KeyboardBlock.MAIN, isModifierKey = true))
-        add(VirtualKeyDef(32, "SPACE", "Espaço", 8.0f, 1, 3.5f, 5, KeyboardBlock.MAIN))
-        add(VirtualKeyDef(346, "RALT", "Alt Direito", 1.75f, 1, 11.5f, 5, KeyboardBlock.MAIN, isModifierKey = true))
-        add(VirtualKeyDef(345, "RCTRL", "Ctrl Direito", 1.75f, 1, 13.25f, 5, KeyboardBlock.MAIN, isModifierKey = true))
+        add(VirtualKeyDef(341, "CTRL", "Left Ctrl", 1.75f, 1, 0.0f, 5, KeyboardBlock.MAIN, isModifierKey = true))
+        add(VirtualKeyDef(342, "ALT", "Left Alt", 1.75f, 1, 1.75f, 5, KeyboardBlock.MAIN, isModifierKey = true))
+        add(VirtualKeyDef(32, "SPACE", "Space", 8.0f, 1, 3.5f, 5, KeyboardBlock.MAIN))
+        add(VirtualKeyDef(346, "RALT", "Right Alt", 1.75f, 1, 11.5f, 5, KeyboardBlock.MAIN, isModifierKey = true))
+        add(VirtualKeyDef(345, "RCTRL", "Right Ctrl", 1.75f, 1, 13.25f, 5, KeyboardBlock.MAIN, isModifierKey = true))
 
         // ============================================================
         // 2. NAVIGATION BLOCK (3.0 units wide, rows 0..5)
@@ -215,16 +227,16 @@ object KeyboardLayout {
             )
         )
         // Row 4: Up Arrow centered
-        add(VirtualKeyDef(265, "↑", "Seta Cima", 1.0f, 1, NAV_BLOCK_OFFSET_UNITS + 1.0f, 4, KeyboardBlock.NAVIGATION))
+        add(VirtualKeyDef(265, "↑", "Up Arrow", 1.0f, 1, NAV_BLOCK_OFFSET_UNITS + 1.0f, 4, KeyboardBlock.NAVIGATION))
         // Row 5: Left / Down / Right Arrows
         addRow(
             row = 5,
             block = KeyboardBlock.NAVIGATION,
             startX = NAV_BLOCK_OFFSET_UNITS,
             defs = listOf(
-                Triple(263, "←", "Seta Esquerda") to 1.0f,
-                Triple(264, "↓", "Seta Baixo") to 1.0f,
-                Triple(262, "→", "Seta Direita") to 1.0f
+                Triple(263, "←", "Left Arrow") to 1.0f,
+                Triple(264, "↓", "Down Arrow") to 1.0f,
+                Triple(262, "→", "Right Arrow") to 1.0f
             )
         )
 

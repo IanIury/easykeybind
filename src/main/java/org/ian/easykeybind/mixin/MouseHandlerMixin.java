@@ -115,9 +115,7 @@ public abstract class MouseHandlerMixin implements CombatMouseAccess {
                 return;
             }
 
-            if (this.minecraft.screen == null) {
-                KeyConflictResolver.INSTANCE.trackModShortcutMousePressIfMatched(window, button);
-            }
+            KeyConflictResolver.INSTANCE.trackModShortcutMousePressIfMatched(window, button);
         }
     }
 }

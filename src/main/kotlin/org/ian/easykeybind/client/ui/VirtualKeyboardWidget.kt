@@ -159,11 +159,7 @@ class VirtualKeyboardWidget(
         val activeCustom = state.customModifierKey
         val pillEntries = buildList {
             for (mod in standardModifiers) {
-                val label = if (mod == KeyModifierType.NONE) {
-                    Component.translatable(mod.translationKey).string
-                } else {
-                    mod.shortLabel
-                }
+                val label = Component.translatable(mod.translationKey).string
                 add(Triple(mod, false, label))
             }
             if (activeCustom != null && !activeCustom.isUnknown) {

@@ -34,7 +34,10 @@ public abstract class KeyboardHandlerMixin {
         int modifiers,
         CallbackInfo ci
     ) {
-        if (action == GLFW.GLFW_RELEASE) {
+        if (action == GLFW.GLFW_PRESS) {
+            KeyConflictResolver.INSTANCE.onPhysicalKeyPress(window, key, scanCode);
+        } else if (action == GLFW.GLFW_RELEASE) {
+            KeyConflictResolver.INSTANCE.onPhysicalKeyRelease(window, key, scanCode);
             if (key == GLFW.GLFW_KEY_LEFT_CONTROL) {
                 KeyConflictResolver.INSTANCE.onLeftControlReleased(window);
             }

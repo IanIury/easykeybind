@@ -121,11 +121,8 @@ class RadialKeybindScreen(
 
     fun isTriggeredByKey(glfwKey: Int, scanCode: Int): Boolean {
         if (conflictedKey.isUnknown) return false
-        return when (conflictedKey.type) {
-            KeyInputType.KEYBOARD -> conflictedKey.value == glfwKey
-            KeyInputType.SCANCODE -> conflictedKey.value == scanCode
-            KeyInputType.MOUSE -> false
-        }
+        val inputKey = KeyConflictResolver.resolveKeyboardInputKey(glfwKey, scanCode)
+        return isTriggeredByInputKey(inputKey)
     }
 
     fun isTriggeredByMouseTrigger(button: Int): Boolean {
@@ -148,11 +145,7 @@ class RadialKeybindScreen(
 
     fun isTriggeredByInputKey(inputKey: InputConstants.Key): Boolean {
         if (conflictedKey.isUnknown || inputKey == InputConstants.UNKNOWN) return false
-        return when (conflictedKey.type) {
-            KeyInputType.KEYBOARD -> inputKey.type == InputConstants.Type.KEYSYM && inputKey.value == conflictedKey.value
-            KeyInputType.SCANCODE -> inputKey.type == InputConstants.Type.SCANCODE && inputKey.value == conflictedKey.value
-            KeyInputType.MOUSE -> inputKey.type == InputConstants.Type.MOUSE && inputKey.value == conflictedKey.value
-        }
+        return inputKey == KeyConflictResolver.bridge.toInputKey(conflictedKey)
     }
 
     fun isTriggeredByMapping(mapping: KeyMapping): Boolean {
@@ -570,11 +563,11 @@ class RadialKeybindScreen(
             isDefaultLookupMode -> Component.translatable("easykeybind.radial.default_lookup_subtitle").string
             isForcedInspectMode -> Component.translatable(
                 "easykeybind.radial.forced_lookup_subtitle",
-                KeyConflictResolver.getModShortcutDisplayLabel()
+                "R-Alt + ${KeyConflictResolver.getModShortcutDisplayLabel()}"
             ).string
             conflictedCustomModifier != null && !conflictedCustomModifier.isUnknown ->
                 "${conflictedCustomModifier.displayLabel} +"
-            conflictedModifier != KeyModifierType.NONE -> conflictedModifier.shortLabel
+            conflictedModifier != KeyModifierType.NONE -> Component.translatable(conflictedModifier.translationKey).string
             else -> null
         }
 
@@ -588,12 +581,10 @@ class RadialKeybindScreen(
                 size = iconSize,
                 mouseButton = conflictedKey.value
             )
-            val shortMouseLabel = when (conflictedKey.value) {
-                0 -> "LMB"
-                1 -> "RMB"
-                2 -> "MMB"
-                else -> "M${conflictedKey.value + 1}"
-            }
+            val shortMouseLabel = KeyboardKeyInfoResolver.compactMouseLabel(
+                button = conflictedKey.value,
+                fallbackDisplayLabel = conflictedKey.displayLabel
+            )
             RadialRenderUtils.drawScaledCenteredComponent(
                 guiGraphics = guiGraphics,
                 font = font,
@@ -893,7 +884,9 @@ class RadialKeybindScreen(
 
         val modLine = "${Component.translatable("easykeybind.radial.detail.mod").string}: ${binding.modDisplayName}"
         val catLine = "${Component.translatable("easykeybind.radial.detail.category").string}: ${Component.translatable(binding.categoryId).string}"
-        val defLabel = binding.defaultKey.displayLabel.ifBlank { "None" }
+        val defLabel = binding.defaultKey.displayLabel.ifBlank {
+            KeyboardKeyInfoResolver.safeGetInputKeyDisplayName(InputConstants.UNKNOWN)
+        }
         val defLine = "${Component.translatable("easykeybind.radial.detail.default_key").string}: $defLabel"
 
         val descKey = findDescriptionLangKey(binding.id)
@@ -1340,7 +1333,9 @@ class RadialKeybindScreen(
             }
             ContextMenuActionType.QUICK_ASSIGN -> {
                 if (quickPlan != null) {
-                    val resolvedKey = KeyboardLayout.allKeys.firstOrNull { it.glfwCode == quickPlan.key.value }?.let {
+                    val resolvedKey = KeyboardLayout.allKeys.firstOrNull {
+                        it.inputType == quickPlan.key.type && it.glfwCode == quickPlan.key.value
+                    }?.let {
                         KeyboardKeyInfoResolver.toKeyCode(it)
                     } ?: quickPlan.key
                     bridge.rebind(target.id, resolvedKey, quickPlan.modifier)

@@ -30,7 +30,8 @@ data class KeyAutoResolveMove(
     val bindingId: String,
     val newKeyCode: Int,
     val newModifier: KeyModifierType,
-    val newCustomModifier: KeyCode? = null
+    val newCustomModifier: KeyCode? = null,
+    val newInputType: KeyInputType = KeyInputType.KEYBOARD
 )
 
 class VirtualKeyboardState(
@@ -182,13 +183,15 @@ class VirtualKeyboardState(
         fun planConflictAutoResolution(
             glfwCode: Int,
             modifier: KeyModifierType,
-            allBindings: List<KeyBindingSnapshot>
+            allBindings: List<KeyBindingSnapshot>,
+            availableInputIds: Set<VirtualInputId>? = null
         ): List<KeyAutoResolveMove> {
             return planConflictAutoResolution(
                 inputType = KeyInputType.KEYBOARD,
                 code = glfwCode,
                 filter = ModifierFilter(standard = modifier),
-                allBindings = allBindings
+                allBindings = allBindings,
+                availableInputIds = availableInputIds
             )
         }
 
@@ -201,7 +204,8 @@ class VirtualKeyboardState(
             inputType: KeyInputType,
             code: Int,
             filter: ModifierFilter,
-            allBindings: List<KeyBindingSnapshot>
+            allBindings: List<KeyBindingSnapshot>,
+            availableInputIds: Set<VirtualInputId>? = null
         ): List<KeyAutoResolveMove> {
             val onKey = allBindings.filter { binding ->
                 !binding.key.isUnknown &&
@@ -223,10 +227,10 @@ class VirtualKeyboardState(
             }
             if (toMove.isEmpty()) return emptyList()
 
-            val originDef = if (inputType == KeyInputType.KEYBOARD) {
-                KeyboardLayout.allKeys.firstOrNull { it.glfwCode == code }
-            } else {
+            val originDef = if (inputType == KeyInputType.MOUSE) {
                 KeyboardLayout.allMouseKeys.firstOrNull { it.glfwCode == code }
+            } else {
+                KeyboardLayout.allKeys.firstOrNull { it.inputType == inputType && it.glfwCode == code }
             }
             val originX = originDef?.xUnits ?: 5.0f
             val originRow = originDef?.rowIndex?.toFloat() ?: 2.0f
@@ -236,11 +240,12 @@ class VirtualKeyboardState(
 
             val candidateKeys = KeyboardLayout.allKeys
                 .filter { def ->
-                    !def.isModifierKey &&
-                        def.glfwCode != 256 &&
-                        !(inputType == KeyInputType.KEYBOARD && def.glfwCode == code) &&
-                        !(customMod != null && customMod.type == KeyInputType.KEYBOARD && def.glfwCode == customMod.value) &&
-                        !QuickBindPlanner.isOsReservedShortcut(def.glfwCode, KeyModifierType.NONE)
+                    (availableInputIds == null || def.inputId in availableInputIds) &&
+                        !def.isModifierKey &&
+                        !(def.inputType == KeyInputType.KEYBOARD && def.glfwCode == 256) &&
+                        !(def.inputType == inputType && def.glfwCode == code) &&
+                        !(customMod != null && customMod.type == def.inputType && def.glfwCode == customMod.value) &&
+                        !(def.inputType == KeyInputType.KEYBOARD && QuickBindPlanner.isOsReservedShortcut(def.glfwCode, KeyModifierType.NONE))
                 }
                 .sortedWith(
                     compareBy<VirtualKeyDef> {
@@ -261,15 +266,25 @@ class VirtualKeyboardState(
             val moves = mutableListOf<KeyAutoResolveMove>()
 
             for (binding in toMove) {
-                var chosen: Triple<Int, KeyModifierType, KeyCode?>? = null
+                var chosen: Triple<VirtualKeyDef, KeyModifierType, KeyCode?>? = null
 
                 // 1. Prefer nearby free keyboard key with the same modifier / custom chord
                 for (candidate in candidateKeys) {
-                    if (!filter.isCustom && QuickBindPlanner.isOsReservedShortcut(candidate.glfwCode, standardMod)) continue
+                    if (!filter.isCustom &&
+                        candidate.inputType == KeyInputType.KEYBOARD &&
+                        QuickBindPlanner.isOsReservedShortcut(candidate.glfwCode, standardMod)
+                    ) {
+                        continue
+                    }
+                    val candidateNameKey = if (candidate.inputType == KeyInputType.SCANCODE) {
+                        "scancode.${candidate.glfwCode}"
+                    } else {
+                        "key.keyboard.${candidate.glfwCode}"
+                    }
                     val candidateCode = KeyCode(
-                        type = KeyInputType.KEYBOARD,
+                        type = candidate.inputType,
                         value = candidate.glfwCode,
-                        nameKey = "key.keyboard.${candidate.glfwCode}",
+                        nameKey = candidateNameKey,
                         displayLabel = candidate.displayTitle
                     )
                     if (ConflictDetector.isCombinationFreeFor(
@@ -281,21 +296,23 @@ class VirtualKeyboardState(
                             customModifier = customMod
                         )
                     ) {
-                        chosen = Triple(candidate.glfwCode, standardMod, customMod)
+                        chosen = Triple(candidate, standardMod, customMod)
                         break
                     }
                 }
 
-                // 2. Fallback: Right Alt + original keyboard key (if keyboard and not already Right Alt / custom)
-                if (chosen == null && inputType == KeyInputType.KEYBOARD && !filter.isCustom &&
+                // 2. Fallback: Right Alt + original keyboard/scancode key (if not already Right Alt / custom)
+                if (chosen == null && inputType != KeyInputType.MOUSE && !filter.isCustom &&
                     standardMod != KeyModifierType.RIGHT_ALT &&
-                    !QuickBindPlanner.isOsReservedShortcut(code, KeyModifierType.RIGHT_ALT)
+                    originDef != null &&
+                    !(inputType == KeyInputType.KEYBOARD && QuickBindPlanner.isOsReservedShortcut(code, KeyModifierType.RIGHT_ALT))
                 ) {
+                    val sameNameKey = if (inputType == KeyInputType.SCANCODE) "scancode.$code" else "key.keyboard.$code"
                     val sameKeyCode = KeyCode(
-                        type = KeyInputType.KEYBOARD,
+                        type = inputType,
                         value = code,
-                        nameKey = "key.keyboard.$code",
-                        displayLabel = originDef?.displayTitle ?: ""
+                        nameKey = sameNameKey,
+                        displayLabel = originDef.displayTitle
                     )
                     if (ConflictDetector.isCombinationFreeFor(
                             targetBindingId = binding.id,
@@ -305,18 +322,27 @@ class VirtualKeyboardState(
                             allBindings = simulated
                         )
                     ) {
-                        chosen = Triple(code, KeyModifierType.RIGHT_ALT, null)
+                        chosen = Triple(originDef, KeyModifierType.RIGHT_ALT, null)
                     }
                 }
 
                 // 3. Fallback: nearby free keyboard key with Right Alt
                 if (chosen == null && (filter.isCustom || standardMod != KeyModifierType.RIGHT_ALT)) {
                     for (candidate in candidateKeys) {
-                        if (QuickBindPlanner.isOsReservedShortcut(candidate.glfwCode, KeyModifierType.RIGHT_ALT)) continue
+                        if (candidate.inputType == KeyInputType.KEYBOARD &&
+                            QuickBindPlanner.isOsReservedShortcut(candidate.glfwCode, KeyModifierType.RIGHT_ALT)
+                        ) {
+                            continue
+                        }
+                        val candidateNameKey = if (candidate.inputType == KeyInputType.SCANCODE) {
+                            "scancode.${candidate.glfwCode}"
+                        } else {
+                            "key.keyboard.${candidate.glfwCode}"
+                        }
                         val candidateCode = KeyCode(
-                            type = KeyInputType.KEYBOARD,
+                            type = candidate.inputType,
                             value = candidate.glfwCode,
-                            nameKey = "key.keyboard.${candidate.glfwCode}",
+                            nameKey = candidateNameKey,
                             displayLabel = candidate.displayTitle
                         )
                         if (ConflictDetector.isCombinationFreeFor(
@@ -327,23 +353,34 @@ class VirtualKeyboardState(
                                 allBindings = simulated
                             )
                         ) {
-                            chosen = Triple(candidate.glfwCode, KeyModifierType.RIGHT_ALT, null)
+                            chosen = Triple(candidate, KeyModifierType.RIGHT_ALT, null)
                             break
                         }
                     }
                 }
 
                 if (chosen != null) {
-                    val (newGlfw, newMod, newCustom) = chosen
-                    moves += KeyAutoResolveMove(binding.id, newGlfw, newMod, newCustom)
+                    val (targetDef, newMod, newCustom) = chosen
+                    moves += KeyAutoResolveMove(
+                        bindingId = binding.id,
+                        newKeyCode = targetDef.glfwCode,
+                        newModifier = newMod,
+                        newCustomModifier = newCustom,
+                        newInputType = targetDef.inputType
+                    )
                     val idx = simulated.indexOfFirst { it.id == binding.id }
                     if (idx >= 0) {
+                        val movedNameKey = if (targetDef.inputType == KeyInputType.SCANCODE) {
+                            "scancode.${targetDef.glfwCode}"
+                        } else {
+                            "key.keyboard.${targetDef.glfwCode}"
+                        }
                         simulated[idx] = simulated[idx].copy(
                             key = KeyCode(
-                                type = KeyInputType.KEYBOARD,
-                                value = newGlfw,
-                                nameKey = "key.keyboard.$newGlfw",
-                                displayLabel = newGlfw.toString()
+                                type = targetDef.inputType,
+                                value = targetDef.glfwCode,
+                                nameKey = movedNameKey,
+                                displayLabel = targetDef.displayTitle
                             ),
                             modifier = newMod,
                             customModifier = newCustom
