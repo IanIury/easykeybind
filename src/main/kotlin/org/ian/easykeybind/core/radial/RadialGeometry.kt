@@ -64,4 +64,16 @@ object RadialGeometry {
     fun pointOnCircle(centerX: Double, centerY: Double, radius: Double, angleRad: Double): Pair<Double, Double> {
         return (centerX + cos(angleRad) * radius) to (centerY + sin(angleRad) * radius)
     }
+
+    /**
+     * Cycles continuously across main radial slices [0..mainCount-1] followed by
+     * modifier-chord satellite slices [mainCount..mainCount+satelliteCount-1].
+     */
+    fun stepUnifiedIndex(currentIndex: Int, scrollYOffset: Double, mainCount: Int, satelliteCount: Int): Int {
+        val total = mainCount + satelliteCount
+        if (total <= 0) return 0
+        if (scrollYOffset == 0.0) return currentIndex.coerceIn(0, total - 1)
+        val step = if (scrollYOffset < 0.0) 1 else -1
+        return Math.floorMod(currentIndex + step, total)
+    }
 }

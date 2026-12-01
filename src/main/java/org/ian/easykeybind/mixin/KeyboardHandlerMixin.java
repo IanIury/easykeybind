@@ -36,42 +36,70 @@ public abstract class KeyboardHandlerMixin {
     ) {
         if (action == GLFW.GLFW_PRESS) {
             KeyConflictResolver.INSTANCE.onPhysicalKeyPress(window, key, scanCode);
-        } else if (action == GLFW.GLFW_RELEASE) {
-            KeyConflictResolver.INSTANCE.onPhysicalKeyRelease(window, key, scanCode);
-            if (key == GLFW.GLFW_KEY_LEFT_CONTROL) {
-                KeyConflictResolver.INSTANCE.onLeftControlReleased(window);
-            }
-            if (key == GLFW.GLFW_KEY_RIGHT_ALT) {
-                KeyConflictResolver.INSTANCE.onRightAltReleasedForAbnt2(window);
-            }
-            KeyConflictResolver.INSTANCE.onModShortcutKeyReleased(window, key, scanCode);
-            Screen currentScreen = Minecraft.getInstance().screen;
-            if (currentScreen instanceof RadialKeybindScreen radialScreen && radialScreen.onTriggerKeyReleased(key, scanCode)) {
-                ci.cancel();
+            KeyConflictResolver.INSTANCE.markFreshScreenKeyPress(key, scanCode);
+        } else {
+            KeyConflictResolver.INSTANCE.clearFreshScreenKeyPress();
+            if (action == GLFW.GLFW_RELEASE) {
+                KeyConflictResolver.INSTANCE.onPhysicalKeyRelease(window, key, scanCode);
+                if (key == GLFW.GLFW_KEY_LEFT_CONTROL) {
+                    KeyConflictResolver.INSTANCE.onLeftControlReleased(window);
+                }
+                if (key == GLFW.GLFW_KEY_RIGHT_ALT) {
+                    KeyConflictResolver.INSTANCE.onRightAltReleasedForAbnt2(window);
+                }
+                KeyConflictResolver.INSTANCE.onModShortcutKeyReleased(window, key, scanCode);
+                Screen currentScreen = Minecraft.getInstance().screen;
+                if (currentScreen instanceof RadialKeybindScreen radialScreen && radialScreen.isTriggeredByKey(key, scanCode)) {
+                    radialScreen.markTriggerKeyReleased();
+                    if (!radialScreen.onTriggerKeyReleased(key, scanCode)) {
+                        KeyConflictResolver.INSTANCE.clearKeyMappingDownState(
+                            KeyConflictResolver.INSTANCE.resolveKeyboardInputKey(key, scanCode)
+                        );
+                    }
+                    ci.cancel();
+                    return;
+                }
+                if (KeyConflictResolver.INSTANCE.tryHandlePendingSoloRelease(window, key, scanCode, modifiers)) {
+                    ci.cancel();
+                    return;
+                }
+                if (SimulatedKeyDispatcher.handlePhysicalKeyRelease(window, key, scanCode, modifiers)) {
+                    ci.cancel();
+                }
                 return;
             }
-            if (SimulatedKeyDispatcher.handlePhysicalKeyRelease(window, key, scanCode, modifiers)) {
-                ci.cancel();
-            }
-            return;
         }
 
         Screen currentScreen = Minecraft.getInstance().screen;
         if (currentScreen instanceof RadialKeybindScreen radialScreen) {
-            if (action == GLFW.GLFW_PRESS || action == GLFW.GLFW_REPEAT) {
-                if (action == GLFW.GLFW_PRESS) {
-                    if (key == GLFW.GLFW_KEY_LEFT_CONTROL && KeyConflictResolver.INSTANCE.shouldSuppressLeftControlKeyEvent(window)) {
-                        ci.cancel();
-                        return;
-                    }
-                    KeyConflictResolver.INSTANCE.cancelModShortcutTap();
-                }
+            if (action == GLFW.GLFW_REPEAT) {
                 if (radialScreen.isTriggeredByKey(key, scanCode)) {
-                    if (action == GLFW.GLFW_PRESS) {
-                        if (!radialScreen.tryHandleDoubleTapTrigger()) {
-                            radialScreen.onClose();
-                        }
-                    }
+                    ci.cancel();
+                    return;
+                }
+                if (key == GLFW.GLFW_KEY_ESCAPE || KeyConflictResolver.INSTANCE.isMovementKey(key, scanCode)) {
+                    return;
+                }
+                ci.cancel();
+                return;
+            }
+            if (action == GLFW.GLFW_PRESS) {
+                if (key == GLFW.GLFW_KEY_LEFT_CONTROL && KeyConflictResolver.INSTANCE.shouldSuppressLeftControlKeyEvent(window)) {
+                    ci.cancel();
+                    return;
+                }
+                KeyConflictResolver.INSTANCE.cancelModShortcutTap();
+                if (radialScreen.isTriggeredByKey(key, scanCode)) {
+                    radialScreen.tryHandleSameKeyRetrigger();
+                    ci.cancel();
+                    return;
+                }
+                if (KeyConflictResolver.INSTANCE.tryHandleRadialOpenManagerKeyContextMenu(window, radialScreen, key, scanCode)) {
+                    ci.cancel();
+                    return;
+                }
+                if (key != GLFW.GLFW_KEY_ESCAPE
+                    && KeyConflictResolver.INSTANCE.tryHandleHeldRadialChordPress(window, radialScreen, key, scanCode, modifiers)) {
                     ci.cancel();
                     return;
                 }
@@ -89,6 +117,14 @@ public abstract class KeyboardHandlerMixin {
                 return;
             }
             if (KeyConflictResolver.INSTANCE.shouldSuppressModShortcutRepeat(window, key, scanCode)) {
+                ci.cancel();
+                return;
+            }
+            if (KeyConflictResolver.INSTANCE.shouldSuppressPendingSoloRepeat(window, key, scanCode)) {
+                ci.cancel();
+                return;
+            }
+            if (KeyConflictResolver.INSTANCE.shouldSuppressRepeatOnKey(window, key, scanCode)) {
                 ci.cancel();
                 return;
             }

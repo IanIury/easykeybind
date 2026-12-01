@@ -47,12 +47,12 @@ object RadialRenderUtils {
     val KEY_MODIFIER_PURE_TEXT: Int = 0xFFFAF5FF.toInt()
     val KEY_SELECTED_BORDER: Int = 0xFFFACC15.toInt()
 
-    private const val FULL_CIRCLE_SEGMENTS = 168
-    private const val FEATHER_PX = 1.5f
+    private const val FULL_CIRCLE_SEGMENTS = 360
+    private const val FEATHER_PX = 1.6f
 
     private fun segmentsForSpan(spanRad: Double): Int {
         val ratio = kotlin.math.abs(spanRad) / (PI * 2.0)
-        return (FULL_CIRCLE_SEGMENTS * ratio).roundToInt().coerceIn(24, FULL_CIRCLE_SEGMENTS)
+        return (FULL_CIRCLE_SEGMENTS * ratio).roundToInt().coerceIn(48, FULL_CIRCLE_SEGMENTS)
     }
 
     /**
@@ -212,6 +212,90 @@ object RadialRenderUtils {
         RenderSystem.enableCull()
     }
 
+    /**
+     * Draws a soft ambient circular drop shadow behind a radial disc so the wheel contrasts cleanly
+     * against bright terrain, sky, snow, or GUI backgrounds.
+     */
+    fun drawRadialDropShadow(
+        guiGraphics: GuiGraphics,
+        centerX: Float,
+        centerY: Float,
+        outerRadius: Float,
+        offsetY: Float = 3.0f,
+        spread: Float = 14.0f,
+        maxAlpha: Int = 0x72
+    ) {
+        if (outerRadius <= 2f) return
+        val sx = centerX
+        val sy = centerY + offsetY
+        val innerR = max(4f, outerRadius - 3f)
+        val midR = outerRadius + spread * 0.42f
+        val outerR = outerRadius + spread
+        val coreColor = (maxAlpha.coerceIn(0, 255) shl 24)
+        val midColor = ((maxAlpha * 0.42f).roundToInt().coerceIn(0, 255) shl 24)
+        val zeroColor = 0x00000000
+
+        guiGraphics.flush()
+        val matrix = guiGraphics.pose().last().pose()
+        RenderSystem.enableBlend()
+        RenderSystem.defaultBlendFunc()
+        RenderSystem.disableCull()
+        RenderSystem.setShader(GameRenderer::getPositionColorShader)
+
+        val fan = Tesselator.getInstance().begin(VertexFormat.Mode.TRIANGLE_FAN, DefaultVertexFormat.POSITION_COLOR)
+        fan.addVertex(matrix, sx, sy, 0f).setColor(coreColor)
+        for (i in 0..FULL_CIRCLE_SEGMENTS) {
+            val angle = (PI * 2.0 * i) / FULL_CIRCLE_SEGMENTS
+            fan.addVertex(matrix, sx + cos(angle).toFloat() * innerR, sy + sin(angle).toFloat() * innerR, 0f)
+                .setColor(coreColor)
+        }
+        BufferUploader.drawWithShader(fan.buildOrThrow())
+
+        drawStripBand(matrix, sx, sy, innerR, midR, 0.0, PI * 2.0, coreColor, midColor, FULL_CIRCLE_SEGMENTS)
+        drawStripBand(matrix, sx, sy, midR, outerR, 0.0, PI * 2.0, midColor, zeroColor, FULL_CIRCLE_SEGMENTS)
+
+        RenderSystem.enableCull()
+    }
+
+    /**
+     * Draws an anti-aliased line segment between two arbitrary 2D points with start->end color transition.
+     */
+    fun drawSmoothSegment(
+        guiGraphics: GuiGraphics,
+        x1: Float,
+        y1: Float,
+        x2: Float,
+        y2: Float,
+        coreThickness: Float,
+        startColor: Int,
+        endColor: Int
+    ) {
+        val dx = x2 - x1
+        val dy = y2 - y1
+        val len = kotlin.math.hypot(dx, dy)
+        if (len < 0.5f) return
+        val nx = -dy / len
+        val ny = dx / len
+
+        val halfCore = coreThickness * 0.5f
+        val featherOut = halfCore + 1.1f
+        val startZero = startColor and 0x00FFFFFF
+        val endZero = endColor and 0x00FFFFFF
+
+        guiGraphics.flush()
+        val matrix = guiGraphics.pose().last().pose()
+        RenderSystem.enableBlend()
+        RenderSystem.defaultBlendFunc()
+        RenderSystem.disableCull()
+        RenderSystem.setShader(GameRenderer::getPositionColorShader)
+
+        drawQuadLineGradient(matrix, x1, y1, x2, y2, nx, ny, -featherOut, -halfCore, startZero, startColor, endZero, endColor)
+        drawQuadLineGradient(matrix, x1, y1, x2, y2, nx, ny, -halfCore, halfCore, startColor, startColor, endColor, endColor)
+        drawQuadLineGradient(matrix, x1, y1, x2, y2, nx, ny, halfCore, featherOut, startColor, startZero, endColor, endZero)
+
+        RenderSystem.enableCull()
+    }
+
     private fun drawStripBand(
         matrix: org.joml.Matrix4f,
         centerX: Float,
@@ -249,11 +333,29 @@ object RadialRenderUtils {
         colorA: Int,
         colorB: Int
     ) {
+        drawQuadLineGradient(matrix, x1, y1, x2, y2, nx, ny, offsetA, offsetB, colorA, colorB, colorA, colorB)
+    }
+
+    private fun drawQuadLineGradient(
+        matrix: org.joml.Matrix4f,
+        x1: Float,
+        y1: Float,
+        x2: Float,
+        y2: Float,
+        nx: Float,
+        ny: Float,
+        offsetA: Float,
+        offsetB: Float,
+        startColorA: Int,
+        startColorB: Int,
+        endColorA: Int,
+        endColorB: Int
+    ) {
         val buffer = Tesselator.getInstance().begin(VertexFormat.Mode.TRIANGLE_STRIP, DefaultVertexFormat.POSITION_COLOR)
-        buffer.addVertex(matrix, x1 + nx * offsetA, y1 + ny * offsetA, 0f).setColor(colorA)
-        buffer.addVertex(matrix, x1 + nx * offsetB, y1 + ny * offsetB, 0f).setColor(colorB)
-        buffer.addVertex(matrix, x2 + nx * offsetA, y2 + ny * offsetA, 0f).setColor(colorA)
-        buffer.addVertex(matrix, x2 + nx * offsetB, y2 + ny * offsetB, 0f).setColor(colorB)
+        buffer.addVertex(matrix, x1 + nx * offsetA, y1 + ny * offsetA, 0f).setColor(startColorA)
+        buffer.addVertex(matrix, x1 + nx * offsetB, y1 + ny * offsetB, 0f).setColor(startColorB)
+        buffer.addVertex(matrix, x2 + nx * offsetA, y2 + ny * offsetA, 0f).setColor(endColorA)
+        buffer.addVertex(matrix, x2 + nx * offsetB, y2 + ny * offsetB, 0f).setColor(endColorB)
         BufferUploader.drawWithShader(buffer.buildOrThrow())
     }
 
@@ -436,6 +538,154 @@ object RadialRenderUtils {
     }
 
     /**
+     * Wraps a label into 1 or at most 2 balanced lines without adding ellipsis ("...").
+     */
+    fun wrapTwoLines(font: Font, text: String, maxWidthPx: Int): List<String> {
+        val clean = text.trim()
+        if (clean.isEmpty()) return emptyList()
+        if (font.width(clean) <= maxWidthPx) return listOf(clean)
+
+        val words = clean.split(Regex("\\s+")).filter { it.isNotEmpty() }
+        if (words.size >= 2) {
+            var bestIdx = 1
+            var bestMaxW = Int.MAX_VALUE
+            var bestDiff = Int.MAX_VALUE
+            for (i in 1 until words.size) {
+                val l1 = words.subList(0, i).joinToString(" ")
+                val l2 = words.subList(i, words.size).joinToString(" ")
+                val w1 = font.width(l1)
+                val w2 = font.width(l2)
+                val maxW = max(w1, w2)
+                val diff = kotlin.math.abs(w1 - w2)
+                if (maxW < bestMaxW || (maxW == bestMaxW && diff < bestDiff)) {
+                    bestMaxW = maxW
+                    bestDiff = diff
+                    bestIdx = i
+                }
+            }
+            return listOf(
+                words.subList(0, bestIdx).joinToString(" "),
+                words.subList(bestIdx, words.size).joinToString(" ")
+            )
+        }
+
+        if (font.width(clean) <= (maxWidthPx * 1.35f).roundToInt() || clean.length < 6) {
+            return listOf(clean)
+        }
+        val mid = clean.length / 2
+        val splitIdx = (max(2, mid - 2)..min(clean.length - 2, mid + 2))
+            .firstOrNull { idx -> clean[idx].isUpperCase() || clean[idx] == '_' || clean[idx] == '-' || clean[idx] == '/' }
+            ?: mid
+        return listOf(clean.substring(0, splitIdx), clean.substring(splitIdx))
+    }
+
+    /**
+     * Wraps a label into at most 2 compact lines within [maxWidthPx], truncating the 2nd line with "..."
+     * only if the full text cannot fit within 2 lines at that width.
+     */
+    fun wrapTwoLinesWithEllipsis(font: Font, text: String, maxWidthPx: Int): List<String> {
+        val clean = text.trim()
+        if (clean.isEmpty()) return emptyList()
+        if (maxWidthPx <= 0) return emptyList()
+        if (font.width(clean) <= maxWidthPx) return listOf(clean)
+
+        val words = clean.split(Regex("\\s+")).filter { it.isNotEmpty() }
+        if (words.size >= 2) {
+            if (font.width(words[0]) <= maxWidthPx) {
+                val line1Builder = StringBuilder(words[0])
+                var splitIndex = 1
+                while (splitIndex < words.size) {
+                    val candidate = "$line1Builder ${words[splitIndex]}"
+                    if (font.width(candidate) <= maxWidthPx) {
+                        line1Builder.append(' ').append(words[splitIndex])
+                        splitIndex++
+                    } else {
+                        break
+                    }
+                }
+                val line1 = line1Builder.toString()
+                if (splitIndex >= words.size) {
+                    return listOf(line1)
+                }
+                val remaining = words.subList(splitIndex, words.size).joinToString(" ")
+                val line2 = if (font.width(remaining) <= maxWidthPx) {
+                    remaining
+                } else {
+                    ellipsize(font, remaining, maxWidthPx)
+                }
+                return listOf(line1, line2)
+            }
+        }
+
+        // Single long token (or first word wider than maxWidthPx): break cleanly into 2 lines
+        var breakIdx = clean.length
+        while (breakIdx > 1 && font.width(clean.substring(0, breakIdx)) > maxWidthPx) {
+            breakIdx--
+        }
+        val line1 = clean.substring(0, breakIdx).trimEnd()
+        val remainder = clean.substring(breakIdx).trimStart()
+        if (remainder.isEmpty()) {
+            return listOf(line1)
+        }
+        val line2 = if (font.width(remainder) <= maxWidthPx) {
+            remainder
+        } else {
+            ellipsize(font, remainder, maxWidthPx)
+        }
+        return listOf(line1, line2)
+    }
+
+    /**
+     * Draws a stylized physical 3D keycap badge centered at (centerX, centerY) with outer glow,
+     * beveled bottom skirt, subtle top highlight, and mode-aware accent (Cyan standard vs Orange Free Look).
+     */
+    fun drawKeycapBadge(
+        guiGraphics: GuiGraphics,
+        centerX: Float,
+        centerY: Float,
+        capWidth: Float,
+        capHeight: Float,
+        freeLookActive: Boolean
+    ) {
+        val w = capWidth.roundToInt().coerceAtLeast(16)
+        val h = capHeight.roundToInt().coerceAtLeast(15)
+        val x = (centerX - w * 0.5f).roundToInt()
+        val y = (centerY - h * 0.5f).roundToInt()
+
+        val glowOuter = if (freeLookActive) 0x24FB923C else 0x2438BDF8
+        val glowInner = if (freeLookActive) 0x3EFB923C else 0x3E38BDF8
+        val skirtFill = if (freeLookActive) 0xFF231108.toInt() else 0xFF0A1424.toInt()
+        val faceFill = if (freeLookActive) 0xFF2C170B.toInt() else 0xFF15253E.toInt()
+        val borderOuter = if (freeLookActive) 0xCCFB923C.toInt() else 0xCC38BDF8.toInt()
+        val topSpecular = if (freeLookActive) 0x66FDBA74 else 0x66BAE6FD
+        val innerBevel = if (freeLookActive) 0x55FB923C else 0x557DD3FC
+
+        // Soft ambient mode glow + drop shadow
+        guiGraphics.fill(x - 2, y - 2, x + w + 2, y + h + 2, glowOuter)
+        guiGraphics.fill(x - 1, y - 1, x + w + 1, y + h + 1, glowInner)
+        guiGraphics.fill(x + 1, y + 2, x + w - 1, y + h + 2, 0x55000000)
+
+        // Keycap base skirt (chamfered corners)
+        guiGraphics.fill(x + 1, y, x + w - 1, y + h, skirtFill)
+        guiGraphics.fill(x, y + 1, x + w, y + h - 1, skirtFill)
+
+        // Elevated keycap top face (shifted 2px up from bottom skirt)
+        val faceH = max(9, h - 3)
+        guiGraphics.fill(x + 2, y + 1, x + w - 2, y + faceH, faceFill)
+        guiGraphics.fill(x + 1, y + 2, x + w - 1, y + faceH - 1, faceFill)
+
+        // Top specular rim & inner bevel
+        guiGraphics.fill(x + 2, y + 1, x + w - 2, y + 2, topSpecular)
+        guiGraphics.fill(x + 2, y + faceH - 1, x + w - 2, y + faceH, innerBevel)
+
+        // Crisp chamfered border
+        guiGraphics.fill(x + 1, y, x + w - 1, y + 1, borderOuter)
+        guiGraphics.fill(x + 1, y + h - 1, x + w - 1, y + h, borderOuter)
+        guiGraphics.fill(x, y + 1, x + 1, y + h - 1, borderOuter)
+        guiGraphics.fill(x + w - 1, y + 1, x + w, y + h - 1, borderOuter)
+    }
+
+    /**
      * Draws a clean stylized vector mouse icon centered at (centerX, centerY),
      * highlighting the active button (0=LMB, 1=RMB, 2=MMB/Wheel, 3=M4 Back, 4=M5 Forward, 5+=Body).
      */
@@ -444,7 +694,8 @@ object RadialRenderUtils {
         centerX: Float,
         centerY: Float,
         size: Float,
-        mouseButton: Int
+        mouseButton: Int,
+        freeLookActive: Boolean = false
     ) {
         val w = (size * 0.72f).roundToInt().coerceAtLeast(14)
         val h = size.roundToInt().coerceAtLeast(20)
@@ -454,11 +705,11 @@ object RadialRenderUtils {
         val splitY = y + (h * 0.44f).roundToInt()
         val midX = x + w / 2
 
-        val activeFill = if (mouseButton == 2) 0xFFFB923C.toInt() else 0xFF38BDF8.toInt()
-        val activeGlow = if (mouseButton == 2) 0xFFFDBA74.toInt() else 0xFFBAE6FD.toInt()
-        val bodyFill = 0xFF132238.toInt()
-        val passiveBtnFill = 0xFF1C304E.toInt()
-        val borderColor = 0xFF7DD3FC.toInt()
+        val activeFill = if (freeLookActive || mouseButton == 2) 0xFFFB923C.toInt() else 0xFF38BDF8.toInt()
+        val activeGlow = if (freeLookActive || mouseButton == 2) 0xFFFDBA74.toInt() else 0xFFBAE6FD.toInt()
+        val bodyFill = if (freeLookActive) 0xFF23140C.toInt() else 0xFF132238.toInt()
+        val passiveBtnFill = if (freeLookActive) 0xFF311D12.toInt() else 0xFF1C304E.toInt()
+        val borderColor = if (freeLookActive) 0xFFFDBA74.toInt() else 0xFF7DD3FC.toInt()
         val dividerColor = 0xFF475569.toInt()
 
         // Drop shadow

@@ -51,7 +51,9 @@ interface KeybindPlatformBridge {
         activeCustomModifier: KeyCode? = null,
         scanCode: Int = 0,
         modifiers: Int = 0,
-        recordGrace: Boolean = true
+        recordGrace: Boolean = true,
+        forceSinglePulse: Boolean = false,
+        holdPhysicalKey: KeyCode = physicalKey
     )
     fun triggerScreenBinding(
         keyId: String,

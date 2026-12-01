@@ -7,6 +7,7 @@ import net.minecraft.client.gui.components.EditBox
 import net.minecraft.client.gui.screens.Screen
 import net.minecraft.network.chat.Component
 import org.ian.easykeybind.core.config.KeybindConfigStore
+import org.ian.easykeybind.core.conflict.ConflictDetector
 import org.ian.easykeybind.core.keyboard.KeyboardLayout
 import org.ian.easykeybind.core.keyboard.VirtualKeyCellState
 import org.ian.easykeybind.core.keyboard.VirtualKeyDef
@@ -52,6 +53,27 @@ class VisualKeybindManagerScreen(
     private data class FilterTabRect(
         val modifier: KeyModifierType,
         val isCustomPill: Boolean,
+        val baseLabel: String,
+        val conflictCount: Int,
+        val label: String,
+        val x: Int,
+        val y: Int,
+        val width: Int,
+        val height: Int
+    ) {
+        fun contains(mx: Double, my: Double): Boolean =
+            mx >= x && mx <= x + width && my >= y && my <= y + height
+    }
+
+    private enum class QuickVisualFilter(val translationKey: String) {
+        ALL("easykeybind.manager.quick_filter.all"),
+        CONFLICTS("easykeybind.manager.quick_filter.conflicts"),
+        CHORDS("easykeybind.manager.quick_filter.chords"),
+        IGNORED("easykeybind.manager.quick_filter.ignored")
+    }
+
+    private data class QuickFilterTabRect(
+        val filter: QuickVisualFilter,
         val label: String,
         val x: Int,
         val y: Int,
@@ -77,7 +99,15 @@ class VisualKeybindManagerScreen(
         RESTORE_DEFAULTS,
         UNBIND_ALL,
         USE_AS_MODIFIER,
-        AUTO_RESOLVE
+        AUTO_RESOLVE,
+        MOVE_MODIFIER_BINDS,
+        SWAP_MODIFIER_BINDS
+    }
+
+    private enum class KeyMenuTone {
+        STANDARD,
+        MODIFIER,
+        DANGER
     }
 
     private data class KeyMenuItem(
@@ -85,15 +115,21 @@ class VisualKeybindManagerScreen(
         val label: String,
         val badge: String?,
         val enabled: Boolean,
-        val isAccent: Boolean,
-        val isDanger: Boolean,
+        val tone: KeyMenuTone,
         val y: Int,
         val height: Int
     )
 
     private class KeyContextMenu(
-        val keyRect: KeyRect,
+        val title: String,
+        val statusText: String,
+        val statusColor: Int,
+        val keyRect: KeyRect?,
+        val sourceModifierFilter: ModifierFilter?,
+        val sourceModifierLabel: String?,
         val items: List<KeyMenuItem>,
+        val dividerYs: List<Int>,
+        val headerHeight: Int,
         val panelX: Int,
         val panelY: Int,
         val panelWidth: Int,
@@ -108,10 +144,17 @@ class VisualKeybindManagerScreen(
         }
     }
 
+    private data class PendingModifierTransfer(
+        val sourceFilter: ModifierFilter,
+        val sourceLabel: String,
+        val swap: Boolean
+    )
+
     private val keyboardState = VirtualKeyboardState("", KeyModifierType.NONE)
     private var allBindings: List<KeyBindingSnapshot> = emptyList()
 
     private var selectedInputId: VirtualInputId? = null
+    private var quickFilter: QuickVisualFilter = QuickVisualFilter.ALL
     private var searchQuery: String = ""
     private var matchingSearchKeys: Set<VirtualInputId> = emptySet()
     private var matchingSearchBindings: List<KeyBindingSnapshot> = emptyList()
@@ -126,6 +169,8 @@ class VisualKeybindManagerScreen(
     private var combatToggleRect: ClickRegion? = null
     private var globalResetBtnRect: ClickRegion? = null
     private var closeBtnRect: ClickRegion? = null
+    private var soloDeferBadgeRect: ClickRegion? = null
+    private var transferCancelBtnRect: ClickRegion? = null
 
     // Layout rects
     private var topBarX = 0
@@ -154,6 +199,7 @@ class VisualKeybindManagerScreen(
 
     private val keyRects = mutableListOf<KeyRect>()
     private val filterTabs = mutableListOf<FilterTabRect>()
+    private val quickFilterTabs = mutableListOf<QuickFilterTabRect>()
     private val inspectorClickRegions = mutableListOf<ClickRegion>()
 
     // Drag & Drop state
@@ -165,19 +211,21 @@ class VisualKeybindManagerScreen(
     // Right-click Context Menu
     private var keyContextMenu: KeyContextMenu? = null
 
-    // Global Reset Confirmation Modal
-    private var isGlobalResetModalOpen: Boolean = false
-    private var modalConfirmBtnRect: ClickRegion? = null
-    private var modalCancelBtnRect: ClickRegion? = null
-    private var modalCardX = 0
-    private var modalCardY = 0
-    private var modalCardW = 0
-    private var modalCardH = 0
+    // Batch modifier Move/Swap visual target selection mode
+    private var pendingModifierTransfer: PendingModifierTransfer? = null
+
+    // Two-click "Reset Mod" confirmation deadline
+    private var resetConfirmUntilMs: Long = 0L
+
+    private fun isResetConfirmArmed(): Boolean = System.currentTimeMillis() <= resetConfirmUntilMs
 
     override fun isPauseScreen(): Boolean = false
 
     override fun init() {
         super.init()
+        pendingModifierTransfer = null
+        keyContextMenu = null
+        resetConfirmUntilMs = 0L
         val previousQuery = searchQuery
         val searchBoxW = computeSearchBoxWidth()
 
@@ -193,6 +241,7 @@ class VisualKeybindManagerScreen(
         box.setHint(Component.translatable("easykeybind.manager.search_hint").withStyle(ChatFormatting.DARK_GRAY))
         box.setTextColor(0xFFF1F5F9.toInt())
         box.value = previousQuery
+        box.visible = true
         box.setResponder { query ->
             searchQuery = query
             inspectorScrollOffset = 0
@@ -204,6 +253,14 @@ class VisualKeybindManagerScreen(
         computeLayout()
     }
 
+    override fun onClose() {
+        pendingModifierTransfer = null
+        keyContextMenu = null
+        resetConfirmUntilMs = 0L
+        searchBox?.visible = true
+        super.onClose()
+    }
+
     private fun computeCombatToggleWidth(): Int {
         val onW = font.width(Component.translatable("easykeybind.manager.combat_on").string)
         val offW = font.width(Component.translatable("easykeybind.manager.combat_off").string)
@@ -212,9 +269,10 @@ class VisualKeybindManagerScreen(
     }
 
     private fun computeGlobalResetWidth(): Int {
-        val txtW = font.width(Component.translatable("easykeybind.manager.btn.reset_global").string)
+        val normalW = font.width(Component.translatable("easykeybind.manager.btn.reset_global").string)
+        val confirmW = font.width(Component.translatable("easykeybind.manager.btn.reset_confirm").string)
         val scale = if (width < 540) 0.70f else 0.75f
-        return (txtW * scale).roundToInt().coerceIn(52, 110) + 10
+        return (max(normalW, confirmW) * scale).roundToInt().coerceIn(58, 128) + 12
     }
 
     private fun computeSearchBoxWidth(): Int {
@@ -281,7 +339,18 @@ class VisualKeybindManagerScreen(
             keyContextMenu = null
             activeDragSource = null
             pendingDragKey = null
-            isGlobalResetModalOpen = true
+            if (isResetConfirmArmed()) {
+                bridge.resetAllModSettings()
+                resetConfirmUntilMs = 0L
+                keyboardState.selectedModifier = KeyModifierType.NONE
+                quickFilter = QuickVisualFilter.ALL
+                selectedInputId = null
+                isBindPickerOpen = false
+                inspectorScrollOffset = 0
+                refreshData()
+            } else {
+                resetConfirmUntilMs = System.currentTimeMillis() + 4000L
+            }
         }
 
         val combatW = computeCombatToggleWidth()
@@ -350,27 +419,33 @@ class VisualKeybindManagerScreen(
 
         val pad = if (panelW < 420) 5 else 8
         val filterH = if (height < 300) 14 else 16
-        val footerH = if (panelW < 580) 26 else 17
+        val quickFilterH = if (height < 300) 12 else 14
+        val footerH = if (panelW < 580) 24 else 16
         val rowGap = if (panelW < 450 || height < 310) 2 else 3
         val keyGap = if (panelW < 450) 1 else 2
 
         val usableKeyW = panelW - pad * 2
         val unitPx = usableKeyW / KeyboardLayout.TOTAL_WIDTH_UNITS
 
-        val overhead = pad * 2 + filterH + 6 + footerH + 6
+        val overhead = pad * 2 + filterH + 4 + quickFilterH + 5 + footerH + 5
         val maxKeyH = ((maxH - overhead - (KeyboardLayout.TOTAL_ROWS - 1) * rowGap) / KeyboardLayout.TOTAL_ROWS)
             .coerceAtLeast(11)
-        val keyH = (unitPx * 0.92f).roundToInt().coerceIn(11, min(26, maxKeyH))
+        val keyH = (unitPx * 1.02f).roundToInt().coerceIn(11, min(30, maxKeyH))
 
-        val naturalHeight = overhead +
-            KeyboardLayout.TOTAL_ROWS * keyH +
-            (KeyboardLayout.TOTAL_ROWS - 1) * rowGap
+        val gridH = KeyboardLayout.TOTAL_ROWS * keyH + (KeyboardLayout.TOTAL_ROWS - 1) * rowGap
+        val naturalHeight = overhead + gridH
         kbPanelH = fillPanelHeight ?: naturalHeight
 
-        // Center keys vertically if tall panel in side-by-side mode
-        val extraVertical = ((kbPanelH - naturalHeight).coerceAtLeast(0)) / 2
         val filterTop = panelY + pad
-        val keyAreaTop = panelY + pad + filterH + 6 + extraVertical
+        val quickFilterTop = filterTop + filterH + 4
+        val keyGridTopMin = quickFilterTop + quickFilterH + 5
+        val keyGridBottomMax = panelY + kbPanelH - pad - footerH - 5
+        val extraVertical = ((keyGridBottomMax - keyGridTopMin) - gridH).coerceAtLeast(0) / 2
+        val keyAreaTop = keyGridTopMin + extraVertical
+
+        val extraMouseButtons = bridge.getDiscoveredMouseButtons() +
+            keyboardState.getAllCellStates().keys.filter { it.type == KeyInputType.MOUSE }.map { it.code }
+        val extraMouseSet = extraMouseButtons.toSet()
 
         // Modifier pill bar
         filterTabs.clear()
@@ -386,41 +461,72 @@ class VisualKeybindManagerScreen(
         val activeCustom = keyboardState.customModifierKey
         val pillEntries = buildList {
             for (mod in standardModifiers) {
-                val label = Component.translatable(mod.translationKey).string
-                add(Triple(mod, false, label))
+                val baseLabel = Component.translatable(mod.translationKey).string
+                val tabFilter = ModifierFilter(standard = mod, customKey = null)
+                val conflictCount = VirtualKeyboardState.countConflictingKeys(tabFilter, allBindings, extraMouseSet)
+                add(Triple(mod, false, Pair(baseLabel, conflictCount)))
             }
             if (activeCustom != null && !activeCustom.isUnknown) {
-                add(
-                    Triple(
-                        KeyModifierType.NONE,
-                        true,
-                        Component.translatable("easykeybind.modifier.custom_pill", activeCustom.displayLabel).string
-                    )
-                )
+                val baseLabel = Component.translatable("easykeybind.modifier.custom_pill", activeCustom.displayLabel).string
+                val tabFilter = ModifierFilter(standard = KeyModifierType.NONE, customKey = activeCustom)
+                val conflictCount = VirtualKeyboardState.countConflictingKeys(tabFilter, allBindings, extraMouseSet)
+                add(Triple(KeyModifierType.NONE, true, Pair(baseLabel, conflictCount)))
             }
         }
 
         val tabGap = 2
-        val weights = pillEntries.map { (_, _, label) ->
-            (font.width(label) * 0.78f + 9).roundToInt().coerceAtLeast(24)
+        val weights = pillEntries.map { (_, _, meta) ->
+            val (baseLabel, conflictCount) = meta
+            val fullLabel = if (conflictCount > 0) "$baseLabel [$conflictCount]" else baseLabel
+            (font.width(fullLabel) * 0.78f + 9).roundToInt().coerceAtLeast(24)
         }
         val totalW = weights.sum().toFloat().coerceAtLeast(1f)
         val availTabW = usableKeyW - tabGap * (pillEntries.size - 1)
         var fx = panelX + pad
-        pillEntries.forEachIndexed { idx, (mod, isCustom, label) ->
+        pillEntries.forEachIndexed { idx, (mod, isCustom, meta) ->
+            val (baseLabel, conflictCount) = meta
+            val fullLabel = if (conflictCount > 0) "$baseLabel [$conflictCount]" else baseLabel
             val tw = if (idx == pillEntries.lastIndex) {
                 (panelX + panelW - pad) - fx
             } else {
                 ((weights[idx] / totalW) * availTabW).roundToInt().coerceAtLeast(18)
             }
-            filterTabs += FilterTabRect(mod, isCustom, label, fx, filterTop, tw, filterH)
+            filterTabs += FilterTabRect(mod, isCustom, baseLabel, conflictCount, fullLabel, fx, filterTop, tw, filterH)
             fx += tw + tabGap
         }
 
+        // Quick filter bar directly beneath modifier tabs
+        quickFilterTabs.clear()
+        val qGap = 3
+        val qEntries = QuickVisualFilter.entries.map { qf ->
+            qf to Component.translatable(qf.translationKey).string
+        }
+        val qWidths = qEntries.map { (_, lbl) ->
+            (font.width(lbl) * 0.72f + 12).roundToInt().coerceAtLeast(32)
+        }
+        val totalQW = qWidths.sum() + qGap * (qEntries.size - 1)
+        var qx = panelX + pad
+        if (totalQW > usableKeyW) {
+            val scaleDown = usableKeyW.toFloat() / totalQW.toFloat().coerceAtLeast(1f)
+            qEntries.forEachIndexed { idx, (qf, lbl) ->
+                val qw = if (idx == qEntries.lastIndex) {
+                    (panelX + panelW - pad) - qx
+                } else {
+                    (qWidths[idx] * scaleDown).roundToInt().coerceAtLeast(24)
+                }
+                quickFilterTabs += QuickFilterTabRect(qf, lbl, qx, quickFilterTop, qw, quickFilterH)
+                qx += qw + qGap
+            }
+        } else {
+            qEntries.forEachIndexed { idx, (qf, lbl) ->
+                val qw = qWidths[idx]
+                quickFilterTabs += QuickFilterTabRect(qf, lbl, qx, quickFilterTop, qw, quickFilterH)
+                qx += qw + qGap
+            }
+        }
+
         // Keyboard + Mouse Block keys
-        val extraMouseButtons = bridge.getDiscoveredMouseButtons() +
-            keyboardState.getAllCellStates().keys.filter { it.type == KeyInputType.MOUSE }.map { it.code }
-        val mouseDefs = KeyboardLayout.mouseKeys(extraMouseButtons.toSet())
+        val mouseDefs = KeyboardLayout.mouseKeys(extraMouseSet)
         val allDefs = KeyboardLayout.allKeys + mouseDefs
 
         keyRects.clear()
@@ -457,75 +563,175 @@ class VisualKeybindManagerScreen(
     override fun render(guiGraphics: GuiGraphics, mouseX: Int, mouseY: Int, partialTick: Float) {
         renderBackground(guiGraphics, mouseX, mouseY, partialTick)
 
-        val effectiveMouseX = if (isGlobalResetModalOpen) -1 else mouseX
-        val effectiveMouseY = if (isGlobalResetModalOpen) -1 else mouseY
-
-        renderTopBar(guiGraphics, effectiveMouseX, effectiveMouseY)
-        renderKeyboardPanel(guiGraphics, effectiveMouseX, effectiveMouseY)
-        renderInspectorPanel(guiGraphics, effectiveMouseX, effectiveMouseY)
+        renderTopBar(guiGraphics, mouseX, mouseY)
+        renderKeyboardPanel(guiGraphics, mouseX, mouseY)
+        renderInspectorPanel(guiGraphics, mouseX, mouseY)
 
         // Render EditBox widget inside top bar
-        super.render(guiGraphics, effectiveMouseX, effectiveMouseY, partialTick)
+        super.render(guiGraphics, mouseX, mouseY, partialTick)
 
         // Render clear button ('x') on top/next to search box
-        clearSearchRect?.let { clear ->
-            val hovered = clear.contains(effectiveMouseX.toDouble(), effectiveMouseY.toDouble())
-            RadialRenderUtils.drawPanel(
-                guiGraphics,
-                clear.x,
-                clear.y,
-                clear.width,
-                clear.height,
-                if (hovered) 0xFF334155.toInt() else 0xFF1E293B.toInt(),
-                if (hovered) 0xFF94A3B8.toInt() else 0xFF334155.toInt()
-            )
-            RadialRenderUtils.drawScaledCenteredText(
-                guiGraphics,
-                font,
-                "×",
-                clear.x + clear.width * 0.5f,
-                clear.y + clear.height * 0.5f,
-                0.85f,
-                if (searchQuery.isNotEmpty()) 0xFFF8FAFC.toInt() else 0xFF64748B.toInt(),
-                false
-            )
-        }
-
-        // Drag ghost badge following cursor (Z = 350f)
-        if (!isGlobalResetModalOpen) {
-            activeDragSource?.let { source ->
-                renderDragGhost(guiGraphics, source, mouseX, mouseY)
+        if (pendingModifierTransfer == null) {
+            clearSearchRect?.let { clear ->
+                val hovered = clear.contains(mouseX.toDouble(), mouseY.toDouble())
+                RadialRenderUtils.drawPanel(
+                    guiGraphics,
+                    clear.x,
+                    clear.y,
+                    clear.width,
+                    clear.height,
+                    if (hovered) 0xFF334155.toInt() else 0xFF1E293B.toInt(),
+                    if (hovered) 0xFF94A3B8.toInt() else 0xFF334155.toInt()
+                )
+                RadialRenderUtils.drawScaledCenteredText(
+                    guiGraphics,
+                    font,
+                    "×",
+                    clear.x + clear.width * 0.5f,
+                    clear.y + clear.height * 0.5f,
+                    0.85f,
+                    if (searchQuery.isNotEmpty()) 0xFFF8FAFC.toInt() else 0xFF64748B.toInt(),
+                    false
+                )
             }
         }
 
-        // Right-click context menu on a key (Z = 400f)
-        if (!isGlobalResetModalOpen) {
-            keyContextMenu?.let { menu ->
-                renderKeyContextMenu(guiGraphics, menu, mouseX, mouseY)
-            } ?: run {
-                if (activeDragSource == null) {
-                    if (globalResetBtnRect?.contains(mouseX.toDouble(), mouseY.toDouble()) == true) {
-                        renderGlobalResetTooltip(guiGraphics, mouseX, mouseY)
-                    } else if (combatToggleRect?.contains(mouseX.toDouble(), mouseY.toDouble()) == true) {
-                        renderFreeLookTooltip(guiGraphics, mouseX, mouseY)
+        // Drag ghost badge following cursor (Z = 350f)
+        activeDragSource?.let { source ->
+            renderDragGhost(guiGraphics, source, mouseX, mouseY)
+        }
+
+        // Right-click context menu on a key/tab (Z = 400f)
+        keyContextMenu?.let { menu ->
+            renderKeyContextMenu(guiGraphics, menu, mouseX, mouseY)
+        } ?: run {
+            val transfer = pendingModifierTransfer
+            if (transfer != null) {
+                val hoveredTab = filterTabs.firstOrNull { it.contains(mouseX.toDouble(), mouseY.toDouble()) }
+                if (hoveredTab != null) {
+                    val resolved = resolveTabFilterAndLabel(hoveredTab)
+                    if (resolved != null && !resolved.first.isSameModifier(transfer.sourceFilter)) {
+                        renderTransferTargetTooltip(guiGraphics, transfer, resolved.first, resolved.second, mouseX, mouseY)
+                    }
+                } else {
+                    val hoveredKey = keyRects.firstOrNull { it.contains(mouseX.toDouble(), mouseY.toDouble()) }
+                    if (hoveredKey != null) {
+                        val isEsc = hoveredKey.keyDef.inputType == KeyInputType.KEYBOARD &&
+                            hoveredKey.keyDef.glfwCode == GLFW.GLFW_KEY_ESCAPE
+                        val keyCode = KeyboardKeyInfoResolver.toKeyCode(hoveredKey.keyDef)
+                        val targetFilter = VirtualKeyboardState.modifierFilterForKey(keyCode)
+                        if (!isEsc && !targetFilter.isSameModifier(transfer.sourceFilter)) {
+                            renderTransferTargetTooltip(guiGraphics, transfer, targetFilter, hoveredKey.info.displayTitle, mouseX, mouseY)
+                        }
+                    }
+                }
+            } else if (activeDragSource == null) {
+                if (globalResetBtnRect?.contains(mouseX.toDouble(), mouseY.toDouble()) == true) {
+                    renderGlobalResetTooltip(guiGraphics, mouseX, mouseY)
+                } else if (combatToggleRect?.contains(mouseX.toDouble(), mouseY.toDouble()) == true) {
+                    renderFreeLookTooltip(guiGraphics, mouseX, mouseY)
+                } else if (soloDeferBadgeRect?.contains(mouseX.toDouble(), mouseY.toDouble()) == true) {
+                    renderSoloDeferTooltip(guiGraphics, mouseX, mouseY)
+                } else {
+                    val hoveredTab = filterTabs.firstOrNull { it.contains(mouseX.toDouble(), mouseY.toDouble()) }
+                    if (hoveredTab != null) {
+                        val resolved = resolveTabFilterAndLabel(hoveredTab)
+                        if (resolved != null) {
+                            val modCount = allBindings.count { !it.key.isUnknown && it.matchesFilter(resolved.first) }
+                            if (modCount > 0) {
+                                renderModifierTabTooltip(guiGraphics, resolved.second, modCount, mouseX, mouseY)
+                            }
+                        }
                     } else {
                         val hoveredKey = keyRects.firstOrNull { it.contains(mouseX.toDouble(), mouseY.toDouble()) }
                         hoveredKey?.let { kr ->
                             keyboardState.getCellState(kr.keyDef.inputId)?.let { cell ->
-                                renderKeyTooltip(guiGraphics, kr, cell, mouseX, mouseY)
+                                if (cell.allBindingsForKeyAndModifier.isNotEmpty() || cell.modifierUsedInBindings.isNotEmpty()) {
+                                    renderKeyTooltip(guiGraphics, kr, cell, mouseX, mouseY)
+                                }
                             }
                         }
                     }
                 }
             }
         }
-
-        if (isGlobalResetModalOpen) {
-            renderGlobalResetModal(guiGraphics, mouseX, mouseY)
-        }
     }
 
     private fun renderTopBar(guiGraphics: GuiGraphics, mouseX: Int, mouseY: Int) {
+        transferCancelBtnRect = null
+        val transfer = pendingModifierTransfer
+        if (transfer != null) {
+            val accentColor = if (transfer.swap) 0xFFF59E0B.toInt() else 0xFF38BDF8.toInt()
+            val fillColor = if (transfer.swap) 0xEA2B1906.toInt() else 0xEA0B2239.toInt()
+            RadialRenderUtils.drawSoftCard(
+                guiGraphics = guiGraphics,
+                x = topBarX,
+                y = topBarY,
+                width = topBarW,
+                height = topBarH,
+                fillColor = fillColor,
+                borderColor = accentColor
+            )
+            val cancelLabel = Component.translatable("easykeybind.manager.transfer.cancel").string
+            val cancelW = (font.width(cancelLabel) * 0.80f).roundToInt().coerceIn(50, 96) + 12
+            val cancelH = topBarH - 8
+            val cancelX = topBarX + topBarW - cancelW - 6
+            val cancelY = topBarY + (topBarH - cancelH) / 2
+            val cancelHover = mouseX >= cancelX && mouseX <= cancelX + cancelW &&
+                mouseY >= cancelY && mouseY <= cancelY + cancelH
+            RadialRenderUtils.drawPanel(
+                guiGraphics,
+                cancelX,
+                cancelY,
+                cancelW,
+                cancelH,
+                if (cancelHover) 0xCC991B1B.toInt() else 0xAA334155.toInt(),
+                if (cancelHover) 0xFFF87171.toInt() else 0xFF64748B.toInt()
+            )
+            RadialRenderUtils.drawScaledCenteredText(
+                guiGraphics,
+                font,
+                cancelLabel,
+                cancelX + cancelW * 0.5f,
+                cancelY + cancelH * 0.5f,
+                0.78f,
+                0xFFFFFFFF.toInt(),
+                false
+            )
+            transferCancelBtnRect = ClickRegion(cancelX, cancelY, cancelW, cancelH) {
+                pendingModifierTransfer = null
+                searchBox?.visible = true
+            }
+
+            val bannerKey = if (transfer.swap) {
+                "easykeybind.manager.transfer.banner_swap"
+            } else {
+                "easykeybind.manager.transfer.banner_move"
+            }
+            val bannerText = Component.translatable(bannerKey, transfer.sourceLabel).string
+            val availBannerW = (cancelX - (topBarX + 10) - 8).coerceAtLeast(60)
+            val rawBannerW = font.width(bannerText).coerceAtLeast(1)
+            val bannerScale = (availBannerW.toFloat() / rawBannerW.toFloat()).coerceIn(0.62f, 0.92f)
+            val clippedBanner = RadialRenderUtils.ellipsize(
+                font,
+                bannerText,
+                (availBannerW / bannerScale).toInt().coerceAtLeast(30)
+            )
+            guiGraphics.pose().pushPose()
+            guiGraphics.pose().translate((topBarX + 10).toFloat(), (topBarY + (topBarH - font.lineHeight * bannerScale) * 0.5f), 0f)
+            guiGraphics.pose().scale(bannerScale, bannerScale, 1f)
+            guiGraphics.drawString(
+                font,
+                clippedBanner,
+                0,
+                0,
+                if (transfer.swap) 0xFFFDE68A.toInt() else 0xFFBAE6FD.toInt(),
+                true
+            )
+            guiGraphics.pose().popPose()
+            return
+        }
+
         RadialRenderUtils.drawSoftCard(
             guiGraphics = guiGraphics,
             x = topBarX,
@@ -582,19 +788,40 @@ class VisualKeybindManagerScreen(
 
         globalResetBtnRect?.let { resetBtn ->
             val hovered = resetBtn.contains(mouseX.toDouble(), mouseY.toDouble())
+            val confirmArmed = isResetConfirmArmed()
+            val rawLabel = Component.translatable(
+                if (confirmArmed) "easykeybind.manager.btn.reset_confirm" else "easykeybind.manager.btn.reset_global"
+            ).string
             val resetLabel = RadialRenderUtils.ellipsize(
                 font,
-                Component.translatable("easykeybind.manager.btn.reset_global").string,
+                rawLabel,
                 ((resetBtn.width - 6) / 0.72f).toInt().coerceAtLeast(30)
             )
+            val fillColor = when {
+                confirmArmed && hovered -> 0xFFDC2626.toInt()
+                confirmArmed -> 0xFFB91C1C.toInt()
+                hovered -> 0xCC7C2D12.toInt()
+                else -> 0xAA291A18.toInt()
+            }
+            val borderColor = when {
+                confirmArmed && hovered -> 0xFFFCA5A5.toInt()
+                confirmArmed -> 0xFFEF4444.toInt()
+                hovered -> 0xFFF97316.toInt()
+                else -> 0xFF7C2D12.toInt()
+            }
+            val textColor = when {
+                confirmArmed -> 0xFFFFFFFF.toInt()
+                hovered -> 0xFFFED7AA.toInt()
+                else -> 0xFFFDBA74.toInt()
+            }
             RadialRenderUtils.drawPanel(
                 guiGraphics,
                 resetBtn.x,
                 resetBtn.y,
                 resetBtn.width,
                 resetBtn.height,
-                if (hovered) 0xCC7C2D12.toInt() else 0xAA291A18.toInt(),
-                if (hovered) 0xFFF97316.toInt() else 0xFF7C2D12.toInt()
+                fillColor,
+                borderColor
             )
             RadialRenderUtils.drawScaledCenteredText(
                 guiGraphics,
@@ -603,8 +830,8 @@ class VisualKeybindManagerScreen(
                 resetBtn.x + resetBtn.width * 0.5f,
                 resetBtn.y + resetBtn.height * 0.5f,
                 if (width < 540) 0.70f else 0.75f,
-                if (hovered) 0xFFFED7AA.toInt() else 0xFFFDBA74.toInt(),
-                false
+                textColor,
+                confirmArmed
             )
         }
 
@@ -643,7 +870,7 @@ class VisualKeybindManagerScreen(
             borderColor = 0xFF334155.toInt()
         )
 
-        // Modifier pill bar (7 standard + optional dynamic custom key chord pill)
+        val transfer = pendingModifierTransfer
         val hasCustomMod = keyboardState.modifierFilter.isCustom
         for (tab in filterTabs) {
             val selected = if (tab.isCustomPill) {
@@ -651,35 +878,99 @@ class VisualKeybindManagerScreen(
             } else {
                 !hasCustomMod && tab.modifier == keyboardState.selectedModifier
             }
-            val hovered = tab.contains(mouseX.toDouble(), mouseY.toDouble())
+            val hovered = keyContextMenu == null && tab.contains(mouseX.toDouble(), mouseY.toDouble())
+            val resolvedTab = resolveTabFilterAndLabel(tab)
+            val isTransferSourceTab = transfer != null && resolvedTab != null && resolvedTab.first.isSameModifier(transfer.sourceFilter)
+            val isTransferTargetTab = transfer != null && resolvedTab != null && !isTransferSourceTab
+
             val fill = when {
+                isTransferSourceTab -> 0xFF581C87.toInt()
+                isTransferTargetTab && hovered -> if (transfer!!.swap) 0xFF78350F.toInt() else 0xFF0C4A6E.toInt()
+                isTransferTargetTab -> 0xFF1E293B.toInt()
                 tab.isCustomPill && selected -> 0xFF6D28D9.toInt()
                 selected -> 0xFF1D4ED8.toInt()
                 hovered -> 0xFF283548.toInt()
                 else -> 0xFF192130.toInt()
             }
             val border = when {
+                isTransferSourceTab -> 0xFFC084FC.toInt()
+                isTransferTargetTab && hovered -> if (transfer!!.swap) 0xFFFBBF24.toInt() else 0xFF38BDF8.toInt()
+                isTransferTargetTab -> if (transfer!!.swap) 0x99F59E0B.toInt() else 0x9938BDF8.toInt()
                 tab.isCustomPill && selected -> 0xFFC084FC.toInt()
                 selected -> 0xFF60A5FA.toInt()
+                tab.conflictCount > 0 -> if (hovered) 0xCCEF4444.toInt() else 0x88EF4444.toInt()
                 hovered -> 0xFF64748B.toInt()
                 else -> 0xFF334155.toInt()
             }
             RadialRenderUtils.drawPanel(guiGraphics, tab.x, tab.y, tab.width, tab.height, fill, border)
             val rawTabW = font.width(tab.label).coerceAtLeast(1)
             val fitTabScale = ((tab.width - 4).toFloat() / rawTabW.toFloat()).coerceIn(0.45f, 0.78f)
-            val clipped = RadialRenderUtils.ellipsize(
-                font,
-                tab.label,
-                ((tab.width - 4) / fitTabScale).toInt().coerceAtLeast(8)
-            )
+            if (tab.conflictCount > 0 && !isTransferSourceTab && !(isTransferTargetTab && hovered)) {
+                val countSuffix = " [${tab.conflictCount}]"
+                val suffixW = font.width(countSuffix)
+                val maxBaseUnscaled = (((tab.width - 4) / fitTabScale).toInt() - suffixW).coerceAtLeast(4)
+                val clippedBase = RadialRenderUtils.ellipsize(font, tab.baseLabel, maxBaseUnscaled)
+                val totalScaledW = (font.width(clippedBase) + suffixW) * fitTabScale
+                val startX = tab.x + (tab.width - totalScaledW) * 0.5f
+                val textY = tab.y + (tab.height - font.lineHeight * fitTabScale) * 0.5f + 0.5f
+                val baseColor = if (selected) 0xFFFFFFFF.toInt() else 0xFFCBD5E1.toInt()
+                val badgeColor = if (selected) 0xFFFEE2E2.toInt() else 0xFFFCA5A5.toInt()
+                guiGraphics.pose().pushPose()
+                guiGraphics.pose().translate(startX, textY, 0f)
+                guiGraphics.pose().scale(fitTabScale, fitTabScale, 1f)
+                guiGraphics.drawString(font, clippedBase, 0, 0, baseColor, false)
+                guiGraphics.drawString(font, countSuffix, font.width(clippedBase), 0, badgeColor, false)
+                guiGraphics.pose().popPose()
+            } else {
+                val clipped = RadialRenderUtils.ellipsize(
+                    font,
+                    tab.label,
+                    ((tab.width - 4) / fitTabScale).toInt().coerceAtLeast(8)
+                )
+                RadialRenderUtils.drawScaledCenteredText(
+                    guiGraphics,
+                    font,
+                    clipped,
+                    tab.x + tab.width * 0.5f,
+                    tab.y + tab.height * 0.5f + 0.5f,
+                    fitTabScale,
+                    if (selected || isTransferSourceTab || (isTransferTargetTab && hovered)) 0xFFFFFFFF.toInt() else 0xFFCBD5E1.toInt(),
+                    false
+                )
+            }
+        }
+
+        // Quick filter bar directly beneath modifier tabs
+        for (qfTab in quickFilterTabs) {
+            val qSelected = quickFilter == qfTab.filter
+            val qHovered = keyContextMenu == null && transfer == null && qfTab.contains(mouseX.toDouble(), mouseY.toDouble())
+            val qFill = when {
+                qSelected && qfTab.filter == QuickVisualFilter.CONFLICTS -> 0xFF7F1D1D.toInt()
+                qSelected && qfTab.filter == QuickVisualFilter.CHORDS -> 0xFF581C87.toInt()
+                qSelected && qfTab.filter == QuickVisualFilter.IGNORED -> 0xFF78350F.toInt()
+                qSelected -> 0xFF1E3A8A.toInt()
+                qHovered -> 0xFF233044.toInt()
+                else -> 0xFF141B29.toInt()
+            }
+            val qBorder = when {
+                qSelected && qfTab.filter == QuickVisualFilter.CONFLICTS -> 0xFFF87171.toInt()
+                qSelected && qfTab.filter == QuickVisualFilter.CHORDS -> 0xFFC084FC.toInt()
+                qSelected && qfTab.filter == QuickVisualFilter.IGNORED -> 0xFFFBBF24.toInt()
+                qSelected -> 0xFF60A5FA.toInt()
+                qHovered -> 0xFF64748B.toInt()
+                else -> 0xFF283548.toInt()
+            }
+            RadialRenderUtils.drawPanel(guiGraphics, qfTab.x, qfTab.y, qfTab.width, qfTab.height, qFill, qBorder)
+            val qScale = ((qfTab.width - 4).toFloat() / font.width(qfTab.label).coerceAtLeast(1).toFloat())
+                .coerceIn(0.50f, 0.72f)
             RadialRenderUtils.drawScaledCenteredText(
                 guiGraphics,
                 font,
-                clipped,
-                tab.x + tab.width * 0.5f,
-                tab.y + tab.height * 0.5f + 0.5f,
-                fitTabScale,
-                if (selected) 0xFFFFFFFF.toInt() else 0xFFCBD5E1.toInt(),
+                RadialRenderUtils.ellipsize(font, qfTab.label, ((qfTab.width - 4) / qScale).toInt().coerceAtLeast(8)),
+                qfTab.x + qfTab.width * 0.5f,
+                qfTab.y + qfTab.height * 0.5f + 0.5f,
+                qScale,
+                if (qSelected) 0xFFFFFFFF.toInt() else 0xFF94A3B8.toInt(),
                 false
             )
         }
@@ -716,7 +1007,19 @@ class VisualKeybindManagerScreen(
                 !activeCustomMod.isUnknown &&
                 activeCustomMod.type == kr.keyDef.inputType &&
                 activeCustomMod.value == kr.keyDef.glfwCode
-            val isDragTarget = dragSource != null && !isDragSource && !isCustomModSource && hovered
+            val isDragTarget = dragSource != null &&
+                !isDragSource &&
+                VirtualKeyboardState.isKeyCompatibleWithModifier(
+                    KeyboardKeyInfoResolver.toKeyCode(kr.keyDef),
+                    keyboardState.modifierFilter
+                ) &&
+                hovered
+
+            val keyCodeForTransfer = if (transfer != null) KeyboardKeyInfoResolver.toKeyCode(kr.keyDef) else null
+            val transferKeyFilter = if (keyCodeForTransfer != null) VirtualKeyboardState.modifierFilterForKey(keyCodeForTransfer) else null
+            val isEsc = kr.keyDef.inputType == KeyInputType.KEYBOARD && kr.keyDef.glfwCode == GLFW.GLFW_KEY_ESCAPE
+            val isTransferSourceKey = transfer != null && transferKeyFilter != null && transferKeyFilter.isSameModifier(transfer.sourceFilter)
+            val isTransferTargetKey = transfer != null && !isEsc && !isTransferSourceKey && hovered
 
             val hasModifierHighlight = cell.isModifierInUse || cell.isActiveModifierFilter || isCustomModSource
             val (primaryFill, primaryBorder, baseTextColor) = resolveKeyColors(cell, hovered, isSelected)
@@ -764,6 +1067,15 @@ class VisualKeybindManagerScreen(
                     guiGraphics.renderOutline(kr.x + 1, kr.y + 1, kr.width - 2, kr.height - 2, pulseColor)
                 }
             }
+            if (isTransferSourceKey) {
+                guiGraphics.renderOutline(kr.x, kr.y, kr.width, kr.height, 0xFFC084FC.toInt())
+            } else if (isTransferTargetKey) {
+                val targetBorder = if (transfer!!.swap) 0xFFF59E0B.toInt() else 0xFF38BDF8.toInt()
+                guiGraphics.renderOutline(kr.x, kr.y, kr.width, kr.height, targetBorder)
+                if (kr.width > 4 && kr.height > 4) {
+                    guiGraphics.renderOutline(kr.x + 1, kr.y + 1, kr.width - 2, kr.height - 2, targetBorder)
+                }
+            }
             if (isDragTarget) {
                 val targetBorder = if (shiftHeld) 0xFFF59E0B.toInt() else 0xFF38BDF8.toInt()
                 guiGraphics.renderOutline(kr.x, kr.y, kr.width, kr.height, targetBorder)
@@ -808,6 +1120,29 @@ class VisualKeybindManagerScreen(
                     0.50f,
                     badgeColor,
                     false
+                )
+            }
+
+            val matchesQuickFilter = when (quickFilter) {
+                QuickVisualFilter.ALL -> true
+                QuickVisualFilter.CONFLICTS -> cell.status == VirtualKeyStatus.CONFLICT
+                QuickVisualFilter.CHORDS -> hasModifierHighlight || cell.allBindingsForKeyAndModifier.any {
+                    it.hasCustomModifier || it.modifier != KeyModifierType.NONE
+                }
+                QuickVisualFilter.IGNORED -> cell.allBindingsForKeyAndModifier.any { it.isIgnored }
+            }
+            if (quickFilter != QuickVisualFilter.ALL &&
+                !matchesQuickFilter &&
+                transfer == null &&
+                !isDragTarget &&
+                !isSearchHit
+            ) {
+                guiGraphics.fill(
+                    kr.x,
+                    kr.y,
+                    kr.x + kr.width,
+                    kr.y + kr.height,
+                    if (hovered || isSelected) 0x48090D16 else 0x8C090D16.toInt()
                 )
             }
         }
@@ -890,6 +1225,7 @@ class VisualKeybindManagerScreen(
 
     private fun renderInspectorPanel(guiGraphics: GuiGraphics, mouseX: Int, mouseY: Int) {
         inspectorClickRegions.clear()
+        soloDeferBadgeRect = null
 
         RadialRenderUtils.drawSoftCard(
             guiGraphics = guiGraphics,
@@ -919,25 +1255,27 @@ class VisualKeybindManagerScreen(
 
         val keyCode = KeyboardKeyInfoResolver.toKeyCode(kr.keyDef)
         val isCustomModSource = keyboardState.modifierFilter.matchesCustomKey(keyCode)
+        val isModifierCompatible = VirtualKeyboardState.isKeyCompatibleWithModifier(keyCode, keyboardState.modifierFilter)
+        val isModHeaderHighlight = isCustomModSource || !isModifierCompatible
 
         var curY = inspY + pad
         val comboTitle = keyboardState.modifierFilter.formatWithKey(kr.info.displayTitle)
         val clippedTitle = RadialRenderUtils.ellipsize(
             font,
             comboTitle,
-            if (isCustomModSource) innerW else innerW - 76
+            if (isModHeaderHighlight) innerW else innerW - 76
         )
         guiGraphics.drawString(
             font,
             Component.literal(clippedTitle).withStyle(ChatFormatting.BOLD),
             inspX + pad,
             curY,
-            if (isCustomModSource) 0xFFD8B4FE.toInt() else 0xFFF8FAFC.toInt(),
+            if (isModHeaderHighlight) 0xFFD8B4FE.toInt() else 0xFFF8FAFC.toInt(),
             true
         )
 
-        // "+ Vincular Ação" / "Voltar" toggle button at top-right of inspector header (hidden if key itself is the active custom modifier)
-        if (!isCustomModSource) {
+        // "+ Vincular Ação" / "Voltar" toggle button at top-right of inspector header (hidden when key itself is incompatible with active modifier)
+        if (isModifierCompatible) {
             val btnLabel = if (isBindPickerOpen) {
                 Component.translatable("easykeybind.manager.back").string
             } else {
@@ -996,6 +1334,54 @@ class VisualKeybindManagerScreen(
         guiGraphics.drawString(font, RadialRenderUtils.ellipsize(font, statusComp.string, (innerW / 0.80f).toInt()), 0, 0, statusColor, false)
         guiGraphics.pose().popPose()
         curY += 11
+
+        val activeCustomMod = keyboardState.customModifierKey
+        val showSoloDeferNotice = if (activeCustomMod != null && !activeCustomMod.isUnknown) {
+            allBindings.count { b ->
+                !b.hasCustomModifier &&
+                    b.modifier == KeyModifierType.NONE &&
+                    !b.isIgnored &&
+                    !b.key.isUnknown &&
+                    b.key.type == activeCustomMod.type &&
+                    b.key.value == activeCustomMod.value
+            } == 1
+        } else {
+            !keyboardState.modifierFilter.isCustom &&
+                ConflictDetector.hasSoloActionWithBoundChord(keyCode, allBindings)
+        }
+
+        if (showSoloDeferNotice) {
+            val badgeH = 13
+            val badgeX = inspX + pad
+            val badgeHovered = mouseX >= badgeX && mouseX <= badgeX + innerW &&
+                mouseY >= curY && mouseY <= curY + badgeH
+            RadialRenderUtils.drawPanel(
+                guiGraphics,
+                badgeX,
+                curY,
+                innerW,
+                badgeH,
+                if (badgeHovered) 0xCC4C1D95.toInt() else 0xAA3B1554.toInt(),
+                if (badgeHovered) 0xFFFBBF24.toInt() else 0xFFA855F7.toInt()
+            )
+            val badgeText = RadialRenderUtils.ellipsize(
+                font,
+                "⚡ ${Component.translatable("easykeybind.manager.chord_solo_defer_badge").string}",
+                ((innerW - 8) / 0.72f).toInt().coerceAtLeast(40)
+            )
+            RadialRenderUtils.drawScaledCenteredText(
+                guiGraphics,
+                font,
+                badgeText,
+                badgeX + innerW * 0.5f,
+                curY + badgeH * 0.5f,
+                0.72f,
+                0xFFFDE68A.toInt(),
+                false
+            )
+            soloDeferBadgeRect = ClickRegion(badgeX, curY, innerW, badgeH) {}
+            curY += badgeH + 3
+        }
 
         guiGraphics.fill(inspX + pad, curY, inspX + inspW - pad, curY + 1, 0xFF243044.toInt())
         curY += 5
@@ -1363,8 +1749,8 @@ class VisualKeybindManagerScreen(
                 if (cell != null && cell.status == VirtualKeyStatus.CONFLICT) kr to cell else null
             }
 
-            val rowH = 22
-            val rowGap = 3
+            val rowH = 19
+            val rowGap = 2
             val headerOffset = if (conflictingCells.isEmpty()) 28 else 14
             val contentH = headerOffset + conflictingCells.size * (rowH + rowGap)
             inspectorMaxScroll = (contentH - (inspListBottom - inspListTop)).coerceAtLeast(0)
@@ -1420,12 +1806,56 @@ class VisualKeybindManagerScreen(
                             if (hovered) 0xCC7F1D1D.toInt() else 0xAA3F1519.toInt(),
                             if (hovered) 0xFFFB923C.toInt() else 0xFF991B1B.toInt()
                         )
-                        val title = RadialRenderUtils.ellipsize(
-                            font,
-                            "${keyboardState.modifierFilter.formatWithKey(kr.info.displayTitle)} (${cell.allBindingsForKeyAndModifier.size})",
-                            innerW - 10
+
+                        val countText = cell.allBindingsForKeyAndModifier.size.toString()
+                        val badgeW = max(14, (font.width(countText) * 0.68f).roundToInt() + 7)
+                        val badgeH = 9
+                        val badgeX = cardX + innerW - badgeW - 4
+                        val badgeY = y + 2
+                        RadialRenderUtils.drawPanel(
+                            guiGraphics,
+                            badgeX,
+                            badgeY,
+                            badgeW,
+                            badgeH,
+                            0xFF991B1B.toInt(),
+                            0xFFEF4444.toInt()
                         )
-                        guiGraphics.drawString(font, title, cardX + 5, y + 7, 0xFFFFF1F2.toInt(), false)
+                        RadialRenderUtils.drawScaledCenteredText(
+                            guiGraphics,
+                            font,
+                            countText,
+                            badgeX + badgeW * 0.5f,
+                            badgeY + badgeH * 0.5f + 0.5f,
+                            0.68f,
+                            0xFFFFE4E6.toInt(),
+                            false
+                        )
+
+                        val keyLabel = RadialRenderUtils.ellipsize(
+                            font,
+                            keyboardState.modifierFilter.formatWithKey(kr.info.displayTitle),
+                            ((innerW - badgeW - 12) / 0.82f).toInt().coerceAtLeast(16)
+                        )
+                        guiGraphics.pose().pushPose()
+                        guiGraphics.pose().translate((cardX + 5).toFloat(), (y + 2).toFloat(), 0f)
+                        guiGraphics.pose().scale(0.82f, 0.82f, 1f)
+                        guiGraphics.drawString(font, keyLabel, 0, 0, 0xFFFFF1F2.toInt(), false)
+                        guiGraphics.pose().popPose()
+
+                        val actionSummaryRaw = cell.allBindingsForKeyAndModifier
+                            .sortedBy { it.isIgnored }
+                            .joinToString(", ") { Component.translatable(it.id).string }
+                        val actionSummary = RadialRenderUtils.ellipsize(
+                            font,
+                            actionSummaryRaw,
+                            ((innerW - 10) / 0.68f).toInt().coerceAtLeast(24)
+                        )
+                        guiGraphics.pose().pushPose()
+                        guiGraphics.pose().translate((cardX + 5).toFloat(), (y + 11).toFloat(), 0f)
+                        guiGraphics.pose().scale(0.68f, 0.68f, 1f)
+                        guiGraphics.drawString(font, actionSummary, 0, 0, 0xFF94A3B8.toInt(), false)
+                        guiGraphics.pose().popPose()
 
                         registerScrollClippedClick(cardX, y, innerW, rowH) {
                             selectedInputId = kr.keyDef.inputId
@@ -1531,54 +1961,206 @@ class VisualKeybindManagerScreen(
         guiGraphics.pose().pushPose()
         guiGraphics.pose().translate(0f, 0f, 400f)
 
+        val x = menu.panelX
+        val y = menu.panelY
+        val w = menu.panelWidth
+        val h = menu.panelHeight
+
+        // Soft layered external drop shadow so the popup cleanly floats over the virtual keyboard
+        guiGraphics.fill(x + 3, y + 4, x + w + 4, y + h + 5, 0x48000000)
+        guiGraphics.fill(x + 5, y + 6, x + w + 6, y + h + 7, 0x2A000000)
+        guiGraphics.fill(x + 7, y + 8, x + w + 8, y + h + 9, 0x14000000)
+
+        // Nearly-opaque dark surface (0xF50B111E) with subtle blue border (0xFF2B4C7E)
         RadialRenderUtils.drawSoftCard(
             guiGraphics = guiGraphics,
-            x = menu.panelX,
-            y = menu.panelY,
-            width = menu.panelWidth,
-            height = menu.panelHeight,
-            fillColor = 0xF40F1624.toInt(),
-            borderColor = 0xFF38BDF8.toInt()
+            x = x,
+            y = y,
+            width = w,
+            height = h,
+            fillColor = 0xF50B111E.toInt(),
+            borderColor = 0xFF2B4C7E.toInt()
         )
 
-        val header = RadialRenderUtils.ellipsize(
-            font,
-            keyboardState.modifierFilter.formatWithKey(menu.keyRect.info.displayTitle),
-            menu.panelWidth - 14
-        )
-        guiGraphics.drawString(font, header, menu.panelX + 7, menu.panelY + 6, 0xFFF8FAFC.toInt(), true)
-        guiGraphics.fill(menu.panelX + 5, menu.panelY + 19, menu.panelX + menu.panelWidth - 5, menu.panelY + 20, 0xFF283244.toInt())
+        // Header: Mini-keycap badge on the left + discrete status indicator on the right
+        val padX = 8
+        val statusScale = 0.74f
+        val statusW = (font.width(menu.statusText) * statusScale).roundToInt()
+        val maxCapW = (w - padX * 2 - statusW - 10).coerceAtLeast(24)
+        val capScale = 0.84f
+        val capTitle = RadialRenderUtils.ellipsize(font, menu.title, ((maxCapW - 8) / capScale).toInt().coerceAtLeast(8))
+        val capW = max(18, (font.width(capTitle) * capScale).roundToInt() + 10).coerceAtMost(maxCapW)
+        val capH = 14
+        val capX = x + padX
+        val capY = y + 5
 
+        // Mini-keycap bevel (skirt + face + specular top edge + border)
+        guiGraphics.fill(capX + 1, capY, capX + capW - 1, capY + capH, 0xFF0A101C.toInt())
+        guiGraphics.fill(capX, capY + 1, capX + capW, capY + capH - 1, 0xFF0A101C.toInt())
+        guiGraphics.fill(capX + 1, capY + 1, capX + capW - 1, capY + capH - 2, 0xFF152238.toInt())
+        guiGraphics.fill(capX + 2, capY + 1, capX + capW - 2, capY + 2, 0x44FFFFFF)
+        guiGraphics.fill(capX + 1, capY, capX + capW - 1, capY + 1, 0xFF3B6199.toInt())
+        guiGraphics.fill(capX + 1, capY + capH - 1, capX + capW - 1, capY + capH, 0xFF28426B.toInt())
+        guiGraphics.fill(capX, capY + 1, capX + 1, capY + capH - 1, 0xFF3B6199.toInt())
+        guiGraphics.fill(capX + capW - 1, capY + 1, capX + capW, capY + capH - 1, 0xFF3B6199.toInt())
+
+        RadialRenderUtils.drawScaledCenteredComponent(
+            guiGraphics = guiGraphics,
+            font = font,
+            component = Component.literal(capTitle).withStyle(ChatFormatting.BOLD),
+            centerX = capX + capW * 0.5f,
+            centerY = capY + capH * 0.5f - 0.5f,
+            scale = capScale,
+            color = 0xFFF8FAFC.toInt(),
+            shadow = false
+        )
+
+        val statusX = (x + w - padX - statusW).toFloat()
+        val statusY = y + (menu.headerHeight - font.lineHeight * statusScale) * 0.5f
+        guiGraphics.pose().pushPose()
+        guiGraphics.pose().translate(statusX, statusY, 0f)
+        guiGraphics.pose().scale(statusScale, statusScale, 1f)
+        guiGraphics.drawString(font, menu.statusText, 0, 0, menu.statusColor, false)
+        guiGraphics.pose().popPose()
+
+        // Header bottom divider
+        val headerDivY = y + menu.headerHeight - 1
+        guiGraphics.fill(x + 6, headerDivY, x + w - 6, headerDivY + 1, 0x33FFFFFF)
+
+        // Logical group dividers
+        for (divY in menu.dividerYs) {
+            guiGraphics.fill(x + padX, divY, x + w - padX, divY + 1, 0x33FFFFFF)
+        }
+
+        // Menu items
+        val badgeScale = 0.72f
+        val pillH = 11
         for (item in menu.items) {
-            val hovered = mouseX >= menu.panelX + 4 && mouseX <= menu.panelX + menu.panelWidth - 4 &&
+            val hovered = mouseX >= x + 4 && mouseX <= x + w - 4 &&
                 mouseY >= item.y && mouseY < item.y + item.height
-            if (hovered && item.enabled) {
-                val hoverFill = if (item.isDanger) 0x60EF4444 else 0x6038BDF8
-                guiGraphics.fill(menu.panelX + 4, item.y, menu.panelX + menu.panelWidth - 4, item.y + item.height - 1, hoverFill)
-            }
-            val color = when {
-                !item.enabled -> 0xFF64748B.toInt()
-                item.isDanger -> if (hovered) 0xFFFCA5A5.toInt() else 0xFFF87171.toInt()
-                item.isAccent -> if (hovered) 0xFF7DD3FC.toInt() else 0xFF38BDF8.toInt()
-                else -> if (hovered) 0xFFFFFFFF.toInt() else 0xFFE2E8F0.toInt()
-            }
-            val badgeW = item.badge?.let { font.width(it) + 6 } ?: 0
-            val clipped = RadialRenderUtils.ellipsize(font, item.label, menu.panelWidth - 16 - badgeW)
-            guiGraphics.drawString(font, clipped, menu.panelX + 8, item.y + 5, color, false)
 
-            item.badge?.let { badge ->
-                val bw = font.width(badge)
-                guiGraphics.drawString(
-                    font,
-                    badge,
-                    menu.panelX + menu.panelWidth - bw - 8,
-                    item.y + 5,
-                    if (item.enabled) 0xFF94A3B8.toInt() else 0xFF475569.toInt(),
-                    false
+            if (hovered && item.enabled) {
+                val (hoverFill, hoverBorder, barColor) = when (item.tone) {
+                    KeyMenuTone.MODIFIER -> Triple(0x34A855F7, 0x66C49BFF.toInt(), 0xFFC49BFF.toInt())
+                    KeyMenuTone.DANGER -> Triple(0x34EF4444, 0x66FF6B6B.toInt(), 0xFFFF6B6B.toInt())
+                    KeyMenuTone.STANDARD -> Triple(0x3438BDF8, 0x6660A5FA.toInt(), 0xFF38BDF8.toInt())
+                }
+                val rx = x + 4
+                val ry = item.y
+                val rw = w - 8
+                val rh = item.height - 1
+                guiGraphics.fill(rx, ry, rx + rw, ry + rh, hoverFill)
+                guiGraphics.renderOutline(rx, ry, rw, rh, hoverBorder)
+                guiGraphics.fill(rx, ry + 1, rx + 2, ry + rh - 1, barColor)
+            }
+
+            val textColor = when {
+                !item.enabled -> 0xFF5A6577.toInt()
+                item.tone == KeyMenuTone.MODIFIER -> if (hovered) 0xFFDEC7FF.toInt() else 0xFFC49BFF.toInt()
+                item.tone == KeyMenuTone.DANGER -> if (hovered) 0xFFFF9494.toInt() else 0xFFFF6B6B.toInt()
+                else -> if (hovered) 0xFFFFFFFF.toInt() else 0xFFE6EDF3.toInt()
+            }
+
+            val pillW = item.badge?.let { max(16, (font.width(it) * badgeScale).roundToInt() + 10) }
+            val badgeReserve = pillW?.let { it + 10 } ?: 0
+            val maxLabelW = (w - padX * 2 - badgeReserve).coerceAtLeast(24)
+            val clipped = RadialRenderUtils.ellipsize(font, item.label, maxLabelW)
+            val textY = item.y + (item.height - font.lineHeight) / 2
+            guiGraphics.drawString(font, clipped, x + padX, textY, textColor, hovered && item.enabled)
+
+            if (item.badge != null && pillW != null) {
+                val pillX = x + w - padX - pillW
+                val pillY = item.y + (item.height - pillH) / 2
+                val (pillFill, pillBorder, pillTxt) = when {
+                    !item.enabled -> Triple(0xFF0E1524.toInt(), 0xFF233044.toInt(), 0xFF5A6577.toInt())
+                    item.tone == KeyMenuTone.MODIFIER -> Triple(0xCC1E1433.toInt(), 0x88C49BFF.toInt(), 0xFFDCC2FF.toInt())
+                    item.tone == KeyMenuTone.DANGER -> Triple(0xCC2C1116.toInt(), 0x88FF6B6B.toInt(), 0xFFFF9494.toInt())
+                    else -> Triple(0xCC0F192B.toInt(), 0x883B6199.toInt(), 0xFFBAE6FD.toInt())
+                }
+                // Chamfered dark pill badge
+                guiGraphics.fill(pillX + 1, pillY, pillX + pillW - 1, pillY + pillH, pillFill)
+                guiGraphics.fill(pillX, pillY + 1, pillX + pillW, pillY + pillH - 1, pillFill)
+                guiGraphics.fill(pillX + 1, pillY, pillX + pillW - 1, pillY + 1, pillBorder)
+                guiGraphics.fill(pillX + 1, pillY + pillH - 1, pillX + pillW - 1, pillY + pillH, pillBorder)
+                guiGraphics.fill(pillX, pillY + 1, pillX + 1, pillY + pillH - 1, pillBorder)
+                guiGraphics.fill(pillX + pillW - 1, pillY + 1, pillX + pillW, pillY + pillH - 1, pillBorder)
+
+                RadialRenderUtils.drawScaledCenteredText(
+                    guiGraphics = guiGraphics,
+                    font = font,
+                    text = item.badge,
+                    centerX = pillX + pillW * 0.5f,
+                    centerY = pillY + pillH * 0.5f + 0.5f,
+                    scale = badgeScale,
+                    color = pillTxt,
+                    shadow = false
                 )
             }
         }
 
+        guiGraphics.flush()
+        guiGraphics.pose().popPose()
+    }
+
+    private fun resolveTabFilterAndLabel(tab: FilterTabRect): Pair<ModifierFilter, String>? {
+        if (tab.isCustomPill) {
+            val custom = keyboardState.customModifierKey?.takeUnless { it.isUnknown } ?: return null
+            return ModifierFilter(KeyModifierType.NONE, custom) to custom.displayLabel
+        }
+        if (tab.modifier != KeyModifierType.NONE) {
+            return ModifierFilter(tab.modifier, null) to Component.translatable(tab.modifier.translationKey).string
+        }
+        return null
+    }
+
+    private fun renderModifierTabTooltip(
+        guiGraphics: GuiGraphics,
+        tabLabel: String,
+        modCount: Int,
+        mouseX: Int,
+        mouseY: Int
+    ) {
+        val lines = listOf(
+            Component.literal(tabLabel).withStyle(ChatFormatting.LIGHT_PURPLE, ChatFormatting.BOLD),
+            Component.translatable("easykeybind.manager.transfer.tooltip_tab_hint", tabLabel, modCount)
+                .withStyle(ChatFormatting.GRAY)
+        )
+        guiGraphics.flush()
+        guiGraphics.pose().pushPose()
+        guiGraphics.pose().translate(0f, 0f, 450f)
+        guiGraphics.renderComponentTooltip(font, lines, mouseX, mouseY)
+        guiGraphics.flush()
+        guiGraphics.pose().popPose()
+    }
+
+    private fun renderTransferTargetTooltip(
+        guiGraphics: GuiGraphics,
+        transfer: PendingModifierTransfer,
+        targetFilter: ModifierFilter,
+        targetLabel: String,
+        mouseX: Int,
+        mouseY: Int
+    ) {
+        val affectedCount = VirtualKeyboardState.planModifierBatchTransfer(
+            sourceModifier = transfer.sourceFilter,
+            targetModifier = targetFilter,
+            swap = transfer.swap,
+            allBindings = allBindings
+        ).size
+        val tooltipKey = if (transfer.swap) {
+            "easykeybind.manager.transfer.tooltip_swap"
+        } else {
+            "easykeybind.manager.transfer.tooltip_move"
+        }
+        val titleColor = if (transfer.swap) ChatFormatting.GOLD else ChatFormatting.AQUA
+        val lines = listOf(
+            Component.translatable(tooltipKey, affectedCount, transfer.sourceLabel, targetLabel)
+                .withStyle(titleColor, ChatFormatting.BOLD)
+        )
+        guiGraphics.flush()
+        guiGraphics.pose().pushPose()
+        guiGraphics.pose().translate(0f, 0f, 450f)
+        guiGraphics.renderComponentTooltip(font, lines, mouseX, mouseY)
         guiGraphics.flush()
         guiGraphics.pose().popPose()
     }
@@ -1590,70 +2172,253 @@ class VisualKeybindManagerScreen(
         mouseX: Int,
         mouseY: Int
     ) {
-        val lines = mutableListOf<Component>()
-        val title = keyboardState.modifierFilter.formatWithKey(kr.info.displayTitle)
-        lines += Component.literal(title).withStyle(ChatFormatting.WHITE, ChatFormatting.BOLD)
+        val sortedBindings = cell.allBindingsForKeyAndModifier.sortedBy { it.isIgnored }
+        val modBindings = cell.modifierUsedInBindings.sortedBy { Component.translatable(it.id).string.lowercase() }
+        if (sortedBindings.isEmpty() && modBindings.isEmpty()) return
 
-        val status = when (cell.status) {
-            VirtualKeyStatus.FREE -> Component.translatable("easykeybind.keyboard.status.free").withStyle(ChatFormatting.GRAY)
-            VirtualKeyStatus.IN_USE -> Component.translatable("easykeybind.keyboard.status.in_use").withStyle(ChatFormatting.AQUA)
-            VirtualKeyStatus.CONFLICT -> Component.translatable(
-                "easykeybind.keyboard.status.conflict",
-                cell.allBindingsForKeyAndModifier.size
-            ).withStyle(ChatFormatting.RED)
+        val pad = 6
+        val maxCardW = min(225, (width - 12).coerceAtLeast(120))
+        val textScale = 0.76f
+        val lineH = 9
+        val headerScale = 0.85f
+
+        val keyTitle = keyboardState.modifierFilter.formatWithKey(kr.info.displayTitle)
+        val statusText: String
+        val statusFill: Int
+        val statusBorder: Int
+        val statusTextColor: Int
+        when (cell.status) {
+            VirtualKeyStatus.CONFLICT -> {
+                statusText = "${sortedBindings.size}"
+                statusFill = 0xFF991B1B.toInt()
+                statusBorder = 0xFFEF4444.toInt()
+                statusTextColor = 0xFFFFE4E6.toInt()
+            }
+            VirtualKeyStatus.IN_USE -> {
+                statusText = "${sortedBindings.size}"
+                statusFill = 0xFF0E7490.toInt()
+                statusBorder = 0xFF22D3EE.toInt()
+                statusTextColor = 0xFFE0F2FE.toInt()
+            }
+            VirtualKeyStatus.FREE -> {
+                statusText = "MOD"
+                statusFill = 0xFF581C87.toInt()
+                statusBorder = 0xFFC084FC.toInt()
+                statusTextColor = 0xFFF3E8FF.toInt()
+            }
         }
-        lines += status
+
+        val maxActionEntries = 10
+        val maxModEntries = 6
+        val shownBindings = sortedBindings.take(maxActionEntries)
+        val hiddenBindings = (sortedBindings.size - shownBindings.size).coerceAtLeast(0)
+        val shownMods = modBindings.take(maxModEntries)
+        val hiddenMods = (modBindings.size - shownMods.size).coerceAtLeast(0)
 
         val ignoredTag = Component.translatable("easykeybind.tag.ignored").string
-        val sortedBindings = cell.allBindingsForKeyAndModifier.sortedBy { it.isIgnored }
-        for (b in sortedBindings) {
+        val rowStrings = mutableListOf<Triple<String, Int, String?>>()
+        for (b in shownBindings) {
             val actionName = Component.translatable(b.id).string
-            if (b.isIgnored) {
-                lines += Component.literal("• $actionName ")
-                    .withStyle(ChatFormatting.GRAY)
-                    .append(Component.literal("(${b.modDisplayName}) ").withStyle(ChatFormatting.DARK_GRAY))
-                    .append(Component.literal(ignoredTag).withStyle(ChatFormatting.GOLD))
-            } else {
-                lines += Component.literal("• $actionName ")
-                    .withStyle(ChatFormatting.GREEN)
-                    .append(Component.literal("(${b.modDisplayName})").withStyle(ChatFormatting.GRAY))
-            }
+            val color = if (b.isIgnored) 0xFF94A3B8.toInt() else 0xFF86EFAC.toInt()
+            val suffix = if (b.isIgnored) " (${b.modDisplayName}) $ignoredTag" else " (${b.modDisplayName})"
+            rowStrings += Triple("• $actionName", color, suffix)
+        }
+        if (hiddenBindings > 0) {
+            rowStrings += Triple(
+                Component.translatable("easykeybind.manager.tooltip.more", hiddenBindings).string,
+                0xFF64748B.toInt(),
+                null
+            )
         }
 
-        if (cell.modifierUsedInBindings.isNotEmpty()) {
-            lines += Component.empty()
-            lines += Component.translatable("easykeybind.keyboard.used_as_modifier_in")
-                .withStyle(ChatFormatting.LIGHT_PURPLE, ChatFormatting.BOLD)
-            val maxEntries = 10
-            val modBindings = cell.modifierUsedInBindings.sortedBy { Component.translatable(it.id).string.lowercase() }
-            for (b in modBindings.take(maxEntries)) {
-                val combo = b.formatCombo()
-                val actionName = Component.translatable(b.id).string
-                lines += Component.literal("• $combo ").withStyle(ChatFormatting.LIGHT_PURPLE)
-                    .append(Component.literal("($actionName)").withStyle(ChatFormatting.GRAY))
-            }
-            if (modBindings.size > maxEntries) {
-                lines += Component.literal("• +${modBindings.size - maxEntries}...").withStyle(ChatFormatting.DARK_GRAY)
-            }
+        val modRowStrings = mutableListOf<Pair<String, String>>()
+        for (b in shownMods) {
+            val combo = b.formatCombo()
+            val actionName = Component.translatable(b.id).string
+            modRowStrings += ("• $combo" to " ($actionName)")
         }
 
-        lines += Component.translatable("easykeybind.keyboard.right_click_mod", kr.info.keycapLabel)
-            .withStyle(ChatFormatting.LIGHT_PURPLE)
+        val badgeW = max(14, (font.width(statusText) * 0.68f).roundToInt() + 7)
+        val titleNeededW = (font.width(keyTitle) * headerScale).roundToInt() + badgeW + pad * 2 + 8
+        var maxRowW = titleNeededW
+        for ((main, _, suf) in rowStrings) {
+            val full = if (suf != null) "$main$suf" else main
+            maxRowW = max(maxRowW, (font.width(full) * textScale).roundToInt() + pad * 2)
+        }
+        if (modBindings.isNotEmpty()) {
+            val modHeader = Component.translatable("easykeybind.keyboard.used_as_modifier_in").string
+            maxRowW = max(maxRowW, (font.width(modHeader) * textScale).roundToInt() + pad * 2)
+            for ((combo, act) in modRowStrings) {
+                maxRowW = max(maxRowW, (font.width("$combo$act") * textScale).roundToInt() + pad * 2)
+            }
+        }
+        val cardW = maxRowW.coerceIn(min(130, maxCardW), maxCardW)
+
+        var contentH = pad + 11 + 4 // header + gap + divider
+        if (rowStrings.isNotEmpty()) {
+            contentH += rowStrings.size * lineH + 2
+        }
+        if (modBindings.isNotEmpty()) {
+            if (rowStrings.isNotEmpty()) contentH += 3
+            contentH += lineH // mod section header
+            contentH += modRowStrings.size * lineH
+            if (hiddenMods > 0) contentH += lineH
+        }
+        val cardH = contentH + pad - 1
+
+        var cx = mouseX + 12
+        var cy = mouseY + 12
+        if (cx + cardW > width - 6) cx = mouseX - cardW - 10
+        if (cy + cardH > height - 6) cy = mouseY - cardH - 10
+        cx = cx.coerceIn(6, (width - cardW - 6).coerceAtLeast(6))
+        cy = cy.coerceIn(6, (height - cardH - 6).coerceAtLeast(6))
+
+        val cardBorder = when (cell.status) {
+            VirtualKeyStatus.CONFLICT -> 0xFFEF4444.toInt()
+            VirtualKeyStatus.IN_USE -> 0xFF38BDF8.toInt()
+            VirtualKeyStatus.FREE -> 0xFFC084FC.toInt()
+        }
 
         guiGraphics.flush()
         guiGraphics.pose().pushPose()
         guiGraphics.pose().translate(0f, 0f, 450f)
-        guiGraphics.renderComponentTooltip(font, lines, mouseX, mouseY)
+
+        RadialRenderUtils.drawSoftCard(
+            guiGraphics = guiGraphics,
+            x = cx,
+            y = cy,
+            width = cardW,
+            height = cardH,
+            fillColor = 0xF20B111E.toInt(),
+            borderColor = cardBorder
+        )
+
+        val clippedTitle = RadialRenderUtils.ellipsize(
+            font,
+            keyTitle,
+            ((cardW - pad * 2 - badgeW - 6) / headerScale).toInt().coerceAtLeast(16)
+        )
+        guiGraphics.pose().pushPose()
+        guiGraphics.pose().translate((cx + pad).toFloat(), (cy + pad).toFloat(), 0f)
+        guiGraphics.pose().scale(headerScale, headerScale, 1f)
+        guiGraphics.drawString(font, clippedTitle, 0, 0, 0xFFF8FAFC.toInt(), false)
+        guiGraphics.pose().popPose()
+
+        val badgeX = cx + cardW - pad - badgeW
+        val badgeY = cy + pad - 1
+        RadialRenderUtils.drawPanel(guiGraphics, badgeX, badgeY, badgeW, 9, statusFill, statusBorder)
+        RadialRenderUtils.drawScaledCenteredText(
+            guiGraphics,
+            font,
+            statusText,
+            badgeX + badgeW * 0.5f,
+            badgeY + 5f,
+            0.66f,
+            statusTextColor,
+            false
+        )
+
+        var ry = cy + pad + 11
+        guiGraphics.fill(cx + pad, ry, cx + cardW - pad, ry + 1, 0xFF283548.toInt())
+        ry += 4
+
+        val maxUnscaledRowW = ((cardW - pad * 2) / textScale).toInt().coerceAtLeast(20)
+        for ((main, mainColor, suf) in rowStrings) {
+            if (suf == null) {
+                val clipped = RadialRenderUtils.ellipsize(font, main, maxUnscaledRowW)
+                guiGraphics.pose().pushPose()
+                guiGraphics.pose().translate((cx + pad).toFloat(), ry.toFloat(), 0f)
+                guiGraphics.pose().scale(textScale, textScale, 1f)
+                guiGraphics.drawString(font, clipped, 0, 0, mainColor, false)
+                guiGraphics.pose().popPose()
+            } else {
+                val mainW = font.width(main)
+                val full = "$main$suf"
+                if (font.width(full) <= maxUnscaledRowW) {
+                    guiGraphics.pose().pushPose()
+                    guiGraphics.pose().translate((cx + pad).toFloat(), ry.toFloat(), 0f)
+                    guiGraphics.pose().scale(textScale, textScale, 1f)
+                    guiGraphics.drawString(font, main, 0, 0, mainColor, false)
+                    guiGraphics.drawString(font, suf, mainW, 0, 0xFF64748B.toInt(), false)
+                    guiGraphics.pose().popPose()
+                } else {
+                    val clipped = RadialRenderUtils.ellipsize(font, full, maxUnscaledRowW)
+                    guiGraphics.pose().pushPose()
+                    guiGraphics.pose().translate((cx + pad).toFloat(), ry.toFloat(), 0f)
+                    guiGraphics.pose().scale(textScale, textScale, 1f)
+                    guiGraphics.drawString(font, clipped, 0, 0, mainColor, false)
+                    guiGraphics.pose().popPose()
+                }
+            }
+            ry += lineH
+        }
+
+        if (modBindings.isNotEmpty()) {
+            if (rowStrings.isNotEmpty()) ry += 3
+            val modHeader = RadialRenderUtils.ellipsize(
+                font,
+                Component.translatable("easykeybind.keyboard.used_as_modifier_in").string,
+                maxUnscaledRowW
+            )
+            guiGraphics.pose().pushPose()
+            guiGraphics.pose().translate((cx + pad).toFloat(), ry.toFloat(), 0f)
+            guiGraphics.pose().scale(textScale, textScale, 1f)
+            guiGraphics.drawString(font, modHeader, 0, 0, 0xFFD8B4FE.toInt(), false)
+            guiGraphics.pose().popPose()
+            ry += lineH
+
+            for ((combo, act) in modRowStrings) {
+                val full = "$combo$act"
+                guiGraphics.pose().pushPose()
+                guiGraphics.pose().translate((cx + pad).toFloat(), ry.toFloat(), 0f)
+                guiGraphics.pose().scale(textScale, textScale, 1f)
+                if (font.width(full) <= maxUnscaledRowW) {
+                    guiGraphics.drawString(font, combo, 0, 0, 0xFFE9D5FF.toInt(), false)
+                    guiGraphics.drawString(font, act, font.width(combo), 0, 0xFF94A3B8.toInt(), false)
+                } else {
+                    guiGraphics.drawString(font, RadialRenderUtils.ellipsize(font, full, maxUnscaledRowW), 0, 0, 0xFFE9D5FF.toInt(), false)
+                }
+                guiGraphics.pose().popPose()
+                ry += lineH
+            }
+            if (hiddenMods > 0) {
+                val moreText = Component.translatable("easykeybind.manager.tooltip.more", hiddenMods).string
+                guiGraphics.pose().pushPose()
+                guiGraphics.pose().translate((cx + pad).toFloat(), ry.toFloat(), 0f)
+                guiGraphics.pose().scale(textScale, textScale, 1f)
+                guiGraphics.drawString(font, moreText, 0, 0, 0xFF64748B.toInt(), false)
+                guiGraphics.pose().popPose()
+            }
+        }
+
+        guiGraphics.flush()
+        guiGraphics.pose().popPose()
+    }
+
+    private fun renderSoloDeferTooltip(guiGraphics: GuiGraphics, mouseX: Int, mouseY: Int) {
+        val title = Component.translatable("easykeybind.manager.chord_solo_defer_badge")
+            .withStyle(ChatFormatting.GOLD, ChatFormatting.BOLD)
+        val desc = Component.translatable("easykeybind.manager.chord_solo_defer_tooltip")
+            .withStyle(ChatFormatting.GRAY)
+        val maxTooltipW = min(230, (width - 20).coerceAtLeast(110))
+        val lines = font.split(title, maxTooltipW) + font.split(desc, maxTooltipW)
+        guiGraphics.flush()
+        guiGraphics.pose().pushPose()
+        guiGraphics.pose().translate(0f, 0f, 450f)
+        guiGraphics.renderTooltip(font, lines, mouseX, mouseY)
         guiGraphics.flush()
         guiGraphics.pose().popPose()
     }
 
     private fun renderGlobalResetTooltip(guiGraphics: GuiGraphics, mouseX: Int, mouseY: Int) {
+        val armed = isResetConfirmArmed()
         val lines = listOf(
-            Component.translatable("easykeybind.manager.reset_modal.title")
-                .withStyle(ChatFormatting.GOLD, ChatFormatting.BOLD),
-            Component.translatable("easykeybind.manager.reset_global.tooltip")
-                .withStyle(ChatFormatting.GRAY)
+            Component.translatable(
+                if (armed) "easykeybind.manager.btn.reset_confirm" else "easykeybind.manager.btn.reset_global"
+            ).withStyle(if (armed) ChatFormatting.RED else ChatFormatting.GOLD, ChatFormatting.BOLD),
+            Component.translatable(
+                if (armed) "easykeybind.manager.reset_confirm.tooltip" else "easykeybind.manager.reset_global.tooltip"
+            ).withStyle(if (armed) ChatFormatting.YELLOW else ChatFormatting.GRAY)
         )
         guiGraphics.flush()
         guiGraphics.pose().pushPose()
@@ -1678,165 +2443,13 @@ class VisualKeybindManagerScreen(
         guiGraphics.pose().popPose()
     }
 
-    private fun renderGlobalResetModal(guiGraphics: GuiGraphics, mouseX: Int, mouseY: Int) {
-        val cardW = min(310, (width - 24).coerceAtLeast(180))
-        val pad = 12
-        val textScale = 0.84f
-        val maxBodyW = ((cardW - pad * 2) / textScale).toInt().coerceAtLeast(80)
-        val bodyLines = font.split(Component.translatable("easykeybind.manager.reset_modal.body"), maxBodyW)
-        val bodyH = bodyLines.size * 10
-        val cardH = pad * 2 + 16 + 8 + bodyH + 14 + 20
-
-        modalCardW = cardW
-        modalCardH = cardH
-        modalCardX = (width - cardW) / 2
-        modalCardY = (height - cardH) / 2
-
-        guiGraphics.flush()
-        guiGraphics.pose().pushPose()
-        guiGraphics.pose().translate(0f, 0f, 460f)
-
-        // Full-screen dimmed backdrop
-        guiGraphics.fill(0, 0, width, height, 0xA8050810.toInt())
-
-        // Modal card
-        RadialRenderUtils.drawSoftCard(
-            guiGraphics = guiGraphics,
-            x = modalCardX,
-            y = modalCardY,
-            width = cardW,
-            height = cardH,
-            fillColor = 0xF5111827.toInt(),
-            borderColor = 0xFFF97316.toInt()
-        )
-
-        var cy = modalCardY + pad
-        val titleStr = RadialRenderUtils.ellipsize(
-            font,
-            Component.translatable("easykeybind.manager.reset_modal.title").string,
-            cardW - pad * 2
-        )
-        guiGraphics.drawString(
-            font,
-            Component.literal(titleStr).withStyle(ChatFormatting.BOLD),
-            modalCardX + pad,
-            cy,
-            0xFFFDBA74.toInt(),
-            true
-        )
-        cy += 14
-        guiGraphics.fill(modalCardX + pad, cy, modalCardX + cardW - pad, cy + 1, 0xFF334155.toInt())
-        cy += 8
-
-        for (line in bodyLines) {
-            guiGraphics.pose().pushPose()
-            guiGraphics.pose().translate((modalCardX + pad).toFloat(), cy.toFloat(), 0f)
-            guiGraphics.pose().scale(textScale, textScale, 1f)
-            guiGraphics.drawString(font, line, 0, 0, 0xFFCBD5E1.toInt(), false)
-            guiGraphics.pose().popPose()
-            cy += 10
-        }
-
-        val btnY = modalCardY + cardH - pad - 18
-        val btnH = 18
-        val btnGap = 8
-        val cancelW = ((cardW - pad * 2 - btnGap) * 0.42f).roundToInt().coerceAtLeast(64)
-        val confirmW = (cardW - pad * 2 - btnGap) - cancelW
-        val confirmX = modalCardX + pad
-        val cancelX = confirmX + confirmW + btnGap
-
-        val confirmHover = mouseX >= confirmX && mouseX <= confirmX + confirmW && mouseY >= btnY && mouseY <= btnY + btnH
-        RadialRenderUtils.drawPanel(
-            guiGraphics,
-            confirmX,
-            btnY,
-            confirmW,
-            btnH,
-            if (confirmHover) 0xFFDC2626.toInt() else 0xFF991B1B.toInt(),
-            if (confirmHover) 0xFFFCA5A5.toInt() else 0xFFEF4444.toInt()
-        )
-        RadialRenderUtils.drawScaledCenteredText(
-            guiGraphics,
-            font,
-            RadialRenderUtils.ellipsize(
-                font,
-                Component.translatable("easykeybind.manager.reset_modal.confirm").string,
-                ((confirmW - 8) / 0.80f).toInt()
-            ),
-            confirmX + confirmW * 0.5f,
-            btnY + btnH * 0.5f,
-            0.80f,
-            0xFFFFFFFF.toInt(),
-            true
-        )
-        modalConfirmBtnRect = ClickRegion(confirmX, btnY, confirmW, btnH) {
-            bridge.resetAllModSettings()
-            isGlobalResetModalOpen = false
-            refreshData()
-        }
-
-        val cancelHover = mouseX >= cancelX && mouseX <= cancelX + cancelW && mouseY >= btnY && mouseY <= btnY + btnH
-        RadialRenderUtils.drawPanel(
-            guiGraphics,
-            cancelX,
-            btnY,
-            cancelW,
-            btnH,
-            if (cancelHover) 0xFF334155.toInt() else 0xFF1E293B.toInt(),
-            if (cancelHover) 0xFF94A3B8.toInt() else 0xFF475569.toInt()
-        )
-        RadialRenderUtils.drawScaledCenteredText(
-            guiGraphics,
-            font,
-            RadialRenderUtils.ellipsize(
-                font,
-                Component.translatable("easykeybind.manager.reset_modal.cancel").string,
-                ((cancelW - 8) / 0.80f).toInt()
-            ),
-            cancelX + cancelW * 0.5f,
-            btnY + btnH * 0.5f,
-            0.80f,
-            0xFFE2E8F0.toInt(),
-            false
-        )
-        modalCancelBtnRect = ClickRegion(cancelX, btnY, cancelW, btnH) {
-            isGlobalResetModalOpen = false
-        }
-
-        guiGraphics.flush()
-        guiGraphics.pose().popPose()
-    }
-
     override fun mouseClicked(mouseX: Double, mouseY: Double, button: Int): Boolean {
-        if (isGlobalResetModalOpen) {
-            if (button == 0) {
-                modalConfirmBtnRect?.let {
-                    if (it.contains(mouseX, mouseY)) {
-                        it.onClick()
-                        return true
-                    }
-                }
-                modalCancelBtnRect?.let {
-                    if (it.contains(mouseX, mouseY)) {
-                        it.onClick()
-                        return true
-                    }
-                }
-                if (mouseX < modalCardX || mouseX > modalCardX + modalCardW ||
-                    mouseY < modalCardY || mouseY > modalCardY + modalCardH
-                ) {
-                    isGlobalResetModalOpen = false
-                }
-            }
-            return true
-        }
-
         val menu = keyContextMenu
         if (menu != null) {
             if (button == 0) {
                 val hit = menu.hitTest(mouseX, mouseY)
                 if (hit != null) {
-                    executeKeyContextAction(menu.keyRect, hit.action)
+                    executeKeyContextAction(menu, hit.action)
                     keyContextMenu = null
                     return true
                 }
@@ -1848,6 +2461,46 @@ class VisualKeybindManagerScreen(
             if (button == 0) {
                 return true
             }
+        }
+
+        val transfer = pendingModifierTransfer
+        if (transfer != null) {
+            if (button == 1) {
+                pendingModifierTransfer = null
+                searchBox?.visible = true
+                return true
+            }
+            if (button == 0) {
+                transferCancelBtnRect?.let {
+                    if (it.contains(mouseX, mouseY)) {
+                        it.onClick()
+                        return true
+                    }
+                }
+                for (tab in filterTabs) {
+                    if (tab.contains(mouseX, mouseY)) {
+                        val resolved = resolveTabFilterAndLabel(tab)
+                        if (resolved != null && !resolved.first.isSameModifier(transfer.sourceFilter)) {
+                            executeModifierBatchTransfer(transfer, resolved.first)
+                            return true
+                        }
+                    }
+                }
+                for (kr in keyRects) {
+                    if (kr.contains(mouseX, mouseY)) {
+                        val isEsc = kr.keyDef.inputType == KeyInputType.KEYBOARD &&
+                            kr.keyDef.glfwCode == GLFW.GLFW_KEY_ESCAPE
+                        val targetFilter = VirtualKeyboardState.modifierFilterForKey(
+                            KeyboardKeyInfoResolver.toKeyCode(kr.keyDef)
+                        )
+                        if (!isEsc && !targetFilter.isSameModifier(transfer.sourceFilter)) {
+                            executeModifierBatchTransfer(transfer, targetFilter)
+                            return true
+                        }
+                    }
+                }
+            }
+            return true
         }
 
         if (button == 0) {
@@ -1896,6 +2549,14 @@ class VisualKeybindManagerScreen(
                 }
             }
 
+            // Quick visual filter bar (All / Conflicts / Chords / Ignored)
+            for (qfTab in quickFilterTabs) {
+                if (qfTab.contains(mouseX, mouseY)) {
+                    quickFilter = qfTab.filter
+                    return true
+                }
+            }
+
             // Inspector clickable items
             for (region in inspectorClickRegions) {
                 if (region.contains(mouseX, mouseY)) {
@@ -1915,6 +2576,18 @@ class VisualKeybindManagerScreen(
                 }
             }
         } else if (button == 1) {
+            for (tab in filterTabs) {
+                if (tab.contains(mouseX, mouseY)) {
+                    val resolved = resolveTabFilterAndLabel(tab)
+                    if (resolved != null) {
+                        val modCount = allBindings.count { !it.key.isUnknown && it.matchesFilter(resolved.first) }
+                        if (modCount >= 1) {
+                            openTabContextMenu(resolved.first, resolved.second, modCount, mouseX.toInt(), mouseY.toInt())
+                            return true
+                        }
+                    }
+                }
+            }
             for (kr in keyRects) {
                 if (kr.contains(mouseX, mouseY)) {
                     openKeyContextMenu(kr, mouseX.toInt(), mouseY.toInt())
@@ -1927,7 +2600,7 @@ class VisualKeybindManagerScreen(
     }
 
     override fun mouseDragged(mouseX: Double, mouseY: Double, button: Int, dragX: Double, dragY: Double): Boolean {
-        if (isGlobalResetModalOpen) return true
+        if (pendingModifierTransfer != null) return true
         if (button == 0 && pendingDragKey != null && activeDragSource == null) {
             val source = pendingDragKey!!
             if (hypot(mouseX - dragStartX, mouseY - dragStartY) > 5.0) {
@@ -1941,7 +2614,7 @@ class VisualKeybindManagerScreen(
     }
 
     override fun mouseReleased(mouseX: Double, mouseY: Double, button: Int): Boolean {
-        if (isGlobalResetModalOpen) return true
+        if (pendingModifierTransfer != null) return true
         if (button == 0) {
             val dragSource = activeDragSource
             val pending = pendingDragKey
@@ -1953,7 +2626,7 @@ class VisualKeybindManagerScreen(
                 if (target != null && target.keyDef.inputId != dragSource.keyDef.inputId) {
                     val srcCode = KeyboardKeyInfoResolver.toKeyCode(dragSource.keyDef)
                     val dstCode = KeyboardKeyInfoResolver.toKeyCode(target.keyDef)
-                    if (!keyboardState.modifierFilter.matchesCustomKey(dstCode)) {
+                    if (VirtualKeyboardState.isKeyCompatibleWithModifier(dstCode, keyboardState.modifierFilter)) {
                         val customMod = keyboardState.customModifierKey
                         val stdMod = if (customMod != null && !customMod.isUnknown) {
                             KeyModifierType.NONE
@@ -1985,7 +2658,6 @@ class VisualKeybindManagerScreen(
     }
 
     override fun mouseScrolled(mouseX: Double, mouseY: Double, scrollX: Double, scrollY: Double): Boolean {
-        if (isGlobalResetModalOpen) return true
         if (mouseX >= inspX && mouseX <= inspX + inspW && mouseY >= inspY && mouseY <= inspY + inspH) {
             val delta = (-scrollY * 18).roundToInt()
             inspectorScrollOffset = (inspectorScrollOffset + delta).coerceIn(0, inspectorMaxScroll)
@@ -1995,13 +2667,18 @@ class VisualKeybindManagerScreen(
     }
 
     override fun keyPressed(keyCode: Int, scanCode: Int, modifiers: Int): Boolean {
-        if (isGlobalResetModalOpen) {
+        if (pendingModifierTransfer != null) {
             if (keyCode == GLFW.GLFW_KEY_ESCAPE) {
-                isGlobalResetModalOpen = false
+                pendingModifierTransfer = null
+                searchBox?.visible = true
             }
             return true
         }
         if (keyCode == GLFW.GLFW_KEY_ESCAPE) {
+            if (isResetConfirmArmed()) {
+                resetConfirmUntilMs = 0L
+                return true
+            }
             if (keyContextMenu != null) {
                 keyContextMenu = null
                 return true
@@ -2033,97 +2710,248 @@ class VisualKeybindManagerScreen(
         }
         val boundCount = cell.allBindingsForKeyAndModifier.size
         val isConflict = cell.status == VirtualKeyStatus.CONFLICT
-        val isCurrentCustomMod = keyboardState.modifierFilter.matchesCustomKey(keyCode)
+        val isCurrentMod = keyboardState.isModifierActiveForKey(keyCode)
 
-        val modOptionLabel = if (isCurrentCustomMod) {
+        val modOptionLabel = if (isCurrentMod) {
             Component.translatable("easykeybind.manager.ctx.clear_modifier", kr.info.keycapLabel).string
         } else {
             Component.translatable("easykeybind.manager.ctx.use_as_modifier", kr.info.keycapLabel).string
         }
 
-        val menuW = max(216, font.width(modOptionLabel) + 26).coerceAtMost(290)
-        val headerH = 22
-        val rowH = 18
-        val padV = 5
-        val itemCount = if (isConflict) 4 else 3
-        val menuH = headerH + itemCount * rowH + padV * 2
-        val px = (anchorX + 8).coerceIn(6, (width - menuW - 6).coerceAtLeast(6))
-        val py = (anchorY - 10).coerceIn(6, (height - menuH - 6).coerceAtLeast(6))
-
-        var iy = py + headerH + padV
-        val items = mutableListOf<KeyMenuItem>()
-
-        items += KeyMenuItem(
+        // Group 1: Modifier Actions
+        val group1 = mutableListOf<KeyMenuItem>()
+        group1 += KeyMenuItem(
             action = KeyMenuAction.USE_AS_MODIFIER,
             label = modOptionLabel,
             badge = null,
             enabled = true,
-            isAccent = true,
-            isDanger = false,
-            y = iy,
-            height = rowH
+            tone = KeyMenuTone.MODIFIER,
+            y = 0,
+            height = 17
         )
-        iy += rowH
+        val modBindCount = cell.modifierUsedInBindings.size
+        val sourceModFilter = if (modBindCount > 0) VirtualKeyboardState.modifierFilterForKey(keyCode) else null
+        if (sourceModFilter != null) {
+            group1 += KeyMenuItem(
+                action = KeyMenuAction.MOVE_MODIFIER_BINDS,
+                label = Component.translatable("easykeybind.manager.ctx.move_modifier_binds", kr.info.keycapLabel).string,
+                badge = "$modBindCount",
+                enabled = true,
+                tone = KeyMenuTone.MODIFIER,
+                y = 0,
+                height = 17
+            )
+            group1 += KeyMenuItem(
+                action = KeyMenuAction.SWAP_MODIFIER_BINDS,
+                label = Component.translatable("easykeybind.manager.ctx.swap_modifier_binds", kr.info.keycapLabel).string,
+                badge = "$modBindCount",
+                enabled = true,
+                tone = KeyMenuTone.MODIFIER,
+                y = 0,
+                height = 17
+            )
+        }
 
-        items += KeyMenuItem(
+        // Group 2: Key / Conflict Actions
+        val group2 = mutableListOf<KeyMenuItem>()
+        if (isConflict) {
+            group2 += KeyMenuItem(
+                action = KeyMenuAction.AUTO_RESOLVE,
+                label = Component.translatable("easykeybind.manager.ctx.auto_resolve").string,
+                badge = "$boundCount",
+                enabled = true,
+                tone = KeyMenuTone.STANDARD,
+                y = 0,
+                height = 17
+            )
+        }
+        group2 += KeyMenuItem(
             action = KeyMenuAction.RESTORE_DEFAULTS,
             label = Component.translatable("easykeybind.manager.ctx.restore_defaults").string,
             badge = if (defaultCount > 0) "$defaultCount" else null,
             enabled = defaultCount > 0,
-            isAccent = defaultCount > 0,
-            isDanger = false,
-            y = iy,
-            height = rowH
+            tone = KeyMenuTone.STANDARD,
+            y = 0,
+            height = 17
         )
-        iy += rowH
 
-        items += KeyMenuItem(
-            action = KeyMenuAction.UNBIND_ALL,
-            label = Component.translatable("easykeybind.manager.ctx.unbind_all").string,
-            badge = if (boundCount > 0) "$boundCount" else null,
-            enabled = boundCount > 0,
-            isAccent = false,
-            isDanger = true,
-            y = iy,
-            height = rowH
-        )
-        iy += rowH
-
-        if (isConflict) {
-            items += KeyMenuItem(
-                action = KeyMenuAction.AUTO_RESOLVE,
-                label = Component.translatable("easykeybind.manager.ctx.auto_resolve").string,
-                badge = null,
-                enabled = true,
-                isAccent = true,
-                isDanger = false,
-                y = iy,
-                height = rowH
+        // Group 3: Destructive Action (Always Last)
+        val group3 = listOf(
+            KeyMenuItem(
+                action = KeyMenuAction.UNBIND_ALL,
+                label = Component.translatable("easykeybind.manager.ctx.unbind_all").string,
+                badge = if (boundCount > 0) "$boundCount" else null,
+                enabled = boundCount > 0,
+                tone = KeyMenuTone.DANGER,
+                y = 0,
+                height = 17
             )
+        )
+
+        val menuTitle = keyboardState.modifierFilter.formatWithKey(kr.info.keycapLabel)
+        val (statusText, statusColor) = when {
+            isConflict -> Component.translatable("easykeybind.manager.ctx.status_conflicts", boundCount).string to 0xFFFF6B6B.toInt()
+            boundCount == 1 -> Component.translatable("easykeybind.manager.ctx.status_single").string to 0xFF7DD3FC.toInt()
+            boundCount > 1 -> Component.translatable("easykeybind.manager.ctx.status_multi", boundCount).string to 0xFF5EEAD4.toInt()
+            else -> Component.translatable("easykeybind.manager.ctx.status_free").string to 0xFF94A3B8.toInt()
         }
 
-        keyContextMenu = KeyContextMenu(kr, items, px, py, menuW, menuH)
+        keyContextMenu = buildGroupedKeyContextMenu(
+            title = menuTitle,
+            statusText = statusText,
+            statusColor = statusColor,
+            keyRect = kr,
+            sourceModifierFilter = sourceModFilter,
+            sourceModifierLabel = kr.info.keycapLabel,
+            groups = listOf(group1, group2, group3),
+            anchorX = anchorX,
+            anchorY = anchorY
+        )
     }
 
-    private fun executeKeyContextAction(kr: KeyRect, action: KeyMenuAction) {
-        val keyCode = KeyboardKeyInfoResolver.toKeyCode(kr.keyDef)
+    private fun openTabContextMenu(
+        tabFilter: ModifierFilter,
+        tabLabel: String,
+        modBindCount: Int,
+        anchorX: Int,
+        anchorY: Int
+    ) {
+        val group1 = listOf(
+            KeyMenuItem(
+                action = KeyMenuAction.MOVE_MODIFIER_BINDS,
+                label = Component.translatable("easykeybind.manager.ctx.move_modifier_binds", tabLabel).string,
+                badge = "$modBindCount",
+                enabled = true,
+                tone = KeyMenuTone.MODIFIER,
+                y = 0,
+                height = 17
+            ),
+            KeyMenuItem(
+                action = KeyMenuAction.SWAP_MODIFIER_BINDS,
+                label = Component.translatable("easykeybind.manager.ctx.swap_modifier_binds", tabLabel).string,
+                badge = "$modBindCount",
+                enabled = true,
+                tone = KeyMenuTone.MODIFIER,
+                y = 0,
+                height = 17
+            )
+        )
+
+        val statusText = if (modBindCount == 1) {
+            Component.translatable("easykeybind.manager.ctx.status_single").string
+        } else {
+            Component.translatable("easykeybind.manager.ctx.status_multi", modBindCount).string
+        }
+
+        keyContextMenu = buildGroupedKeyContextMenu(
+            title = tabLabel,
+            statusText = statusText,
+            statusColor = 0xFFC49BFF.toInt(),
+            keyRect = null,
+            sourceModifierFilter = tabFilter,
+            sourceModifierLabel = tabLabel,
+            groups = listOf(group1),
+            anchorX = anchorX,
+            anchorY = anchorY
+        )
+    }
+
+    private fun buildGroupedKeyContextMenu(
+        title: String,
+        statusText: String,
+        statusColor: Int,
+        keyRect: KeyRect?,
+        sourceModifierFilter: ModifierFilter?,
+        sourceModifierLabel: String?,
+        groups: List<List<KeyMenuItem>>,
+        anchorX: Int,
+        anchorY: Int
+    ): KeyContextMenu {
+        val nonEmptyGroups = groups.filter { it.isNotEmpty() }
+        val padX = 8
+        val headerH = 24
+        val rowH = 17
+        val padTop = 4
+        val padBottom = 5
+        val dividerGap = 7
+        val badgeScale = 0.72f
+        val capScale = 0.84f
+        val statusScale = 0.74f
+
+        val capW = max(18, (font.width(title) * capScale).roundToInt() + 10)
+        val statusW = (font.width(statusText) * statusScale).roundToInt()
+        val headerNeededW = padX * 2 + capW + 12 + statusW
+
+        val maxRowNeededW = nonEmptyGroups.flatten().maxOfOrNull { item ->
+            val pillReserve = item.badge?.let { badge ->
+                val pillW = max(16, (font.width(badge) * badgeScale).roundToInt() + 10)
+                10 + pillW
+            } ?: 0
+            padX * 2 + font.width(item.label) + pillReserve
+        } ?: 140
+
+        val maxAllowedW = min(310, (width - 12).coerceAtLeast(120))
+        val menuW = max(headerNeededW, maxRowNeededW).coerceIn(min(136, maxAllowedW), maxAllowedW)
+
+        val totalRows = nonEmptyGroups.sumOf { it.size }
+        val dividerCount = (nonEmptyGroups.size - 1).coerceAtLeast(0)
+        val menuH = headerH + padTop + (totalRows * rowH) + (dividerCount * dividerGap) + padBottom
+
+        val px = (anchorX + 8).coerceIn(6, (width - menuW - 6).coerceAtLeast(6))
+        val py = (anchorY - 10).coerceIn(6, (height - menuH - 6).coerceAtLeast(6))
+
+        var iy = py + headerH + padTop
+        val positionedItems = mutableListOf<KeyMenuItem>()
+        val dividerYs = mutableListOf<Int>()
+
+        nonEmptyGroups.forEachIndexed { groupIdx, group ->
+            if (groupIdx > 0) {
+                dividerYs += iy + (dividerGap / 2)
+                iy += dividerGap
+            }
+            for (item in group) {
+                positionedItems += item.copy(y = iy, height = rowH)
+                iy += rowH
+            }
+        }
+
+        return KeyContextMenu(
+            title = title,
+            statusText = statusText,
+            statusColor = statusColor,
+            keyRect = keyRect,
+            sourceModifierFilter = sourceModifierFilter,
+            sourceModifierLabel = sourceModifierLabel,
+            items = positionedItems,
+            dividerYs = dividerYs,
+            headerHeight = headerH,
+            panelX = px,
+            panelY = py,
+            panelWidth = menuW,
+            panelHeight = menuH
+        )
+    }
+
+    private fun executeKeyContextAction(menu: KeyContextMenu, action: KeyMenuAction) {
         when (action) {
             KeyMenuAction.USE_AS_MODIFIER -> {
-                if (keyboardState.modifierFilter.matchesCustomKey(keyCode)) {
-                    keyboardState.selectedModifier = KeyModifierType.NONE
-                } else {
-                    keyboardState.customModifierKey = keyCode
-                }
+                val kr = menu.keyRect ?: return
+                val keyCode = KeyboardKeyInfoResolver.toKeyCode(kr.keyDef)
+                keyboardState.toggleModifierForKey(keyCode)
                 isBindPickerOpen = false
                 inspectorScrollOffset = 0
                 refreshData()
             }
             KeyMenuAction.RESTORE_DEFAULTS -> {
+                val kr = menu.keyRect ?: return
+                val keyCode = KeyboardKeyInfoResolver.toKeyCode(kr.keyDef)
                 bridge.restoreDefaultsForKey(keyCode)
                 selectedInputId = kr.keyDef.inputId
                 refreshData()
             }
             KeyMenuAction.UNBIND_ALL -> {
+                val kr = menu.keyRect ?: return
+                val keyCode = KeyboardKeyInfoResolver.toKeyCode(kr.keyDef)
                 val customMod = keyboardState.customModifierKey
                 val stdMod = if (customMod != null && !customMod.isUnknown) {
                     KeyModifierType.NONE
@@ -2135,6 +2963,7 @@ class VisualKeybindManagerScreen(
                 refreshData()
             }
             KeyMenuAction.AUTO_RESOLVE -> {
+                val kr = menu.keyRect ?: return
                 val moves = VirtualKeyboardState.planConflictAutoResolution(
                     inputType = kr.keyDef.inputType,
                     code = kr.keyDef.glfwCode,
@@ -2168,7 +2997,48 @@ class VisualKeybindManagerScreen(
                     refreshData()
                 }
             }
+            KeyMenuAction.MOVE_MODIFIER_BINDS, KeyMenuAction.SWAP_MODIFIER_BINDS -> {
+                val srcFilter = menu.sourceModifierFilter ?: return
+                val srcLabel = menu.sourceModifierLabel ?: return
+                pendingModifierTransfer = PendingModifierTransfer(
+                    sourceFilter = srcFilter,
+                    sourceLabel = srcLabel,
+                    swap = action == KeyMenuAction.SWAP_MODIFIER_BINDS
+                )
+                keyContextMenu = null
+                activeDragSource = null
+                pendingDragKey = null
+                isBindPickerOpen = false
+                searchBox?.visible = false
+            }
         }
+    }
+
+    private fun executeModifierBatchTransfer(transfer: PendingModifierTransfer, targetFilter: ModifierFilter) {
+        val moves = VirtualKeyboardState.planModifierBatchTransfer(
+            sourceModifier = transfer.sourceFilter,
+            targetModifier = targetFilter,
+            swap = transfer.swap,
+            allBindings = allBindings
+        )
+        if (moves.isNotEmpty()) {
+            val specs = moves.map { move ->
+                RebindSpec(
+                    keyId = move.bindingId,
+                    key = move.key,
+                    modifier = move.newModifier,
+                    customModifier = move.newCustomModifier
+                )
+            }
+            bridge.applyBatchRebinds(specs)
+        }
+        pendingModifierTransfer = null
+        searchBox?.visible = true
+        keyboardState.modifierFilter = targetFilter
+        selectedInputId = null
+        isBindPickerOpen = false
+        inspectorScrollOffset = 0
+        refreshData()
     }
 
     private fun resolveKeyColors(

@@ -266,7 +266,7 @@ class VirtualKeyboardWidget(
                         nameKey = kr.nameKey,
                         displayLabel = kr.displayTitle
                     )
-                    if (state.modifierFilter.matchesCustomKey(chosenKey)) {
+                    if (!VirtualKeyboardState.isKeyCompatibleWithModifier(chosenKey, state.modifierFilter)) {
                         return true
                     }
                     bridge.rebind(
@@ -281,7 +281,7 @@ class VirtualKeyboardWidget(
                 }
             }
         } else {
-            // Right-click on any key/mouse cell toggles it as Custom Modifier (I + ...)
+            // Right-click on any key/mouse cell toggles it as Modifier (native tab or Custom Chord)
             for (kr in keyRects) {
                 if (kr.contains(mouseX, mouseY)) {
                     val chosenMod = KeyCode(
@@ -290,11 +290,7 @@ class VirtualKeyboardWidget(
                         nameKey = kr.nameKey,
                         displayLabel = kr.keycapLabel
                     )
-                    if (state.modifierFilter.matchesCustomKey(chosenMod)) {
-                        state.selectedModifier = KeyModifierType.NONE
-                    } else {
-                        state.customModifierKey = chosenMod
-                    }
+                    state.toggleModifierForKey(chosenMod)
                     refreshFromPlatform()
                     lastFont?.let { layout(lastPanelX, lastPanelY, lastMaxWidth, it, lastMaxHeight) }
                     return true
@@ -552,9 +548,9 @@ class VirtualKeyboardWidget(
         mouseY: Int
     ) {
         val lines = mutableListOf<Component>()
-        val isCustomModSource = state.modifierFilter.matchesCustomKey(
-            KeyCode(kr.keyDef.inputType, kr.keyDef.glfwCode, kr.nameKey, kr.displayTitle)
-        )
+        val hoveredCode = KeyCode(kr.keyDef.inputType, kr.keyDef.glfwCode, kr.nameKey, kr.displayTitle)
+        val isCustomModSource = state.modifierFilter.matchesCustomKey(hoveredCode)
+        val isBindCompatible = VirtualKeyboardState.isKeyCompatibleWithModifier(hoveredCode, state.modifierFilter)
         val comboTitle = if (isCustomModSource) {
             kr.displayTitle
         } else {
@@ -610,7 +606,7 @@ class VirtualKeyboardWidget(
         }
 
         lines += Component.empty()
-        if (!isCustomModSource) {
+        if (isBindCompatible) {
             lines += Component.translatable("easykeybind.keyboard.click_to_bind")
                 .withStyle(ChatFormatting.YELLOW, ChatFormatting.ITALIC)
         }

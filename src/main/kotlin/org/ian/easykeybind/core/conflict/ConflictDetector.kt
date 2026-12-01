@@ -208,6 +208,137 @@ object ConflictDetector {
         }
     }
 
+    /**
+     * Checks whether pressing [pressedKey] has:
+     * 1. No radial conflict (`detectRealConflict == null`) and is not completing another active custom chord (`X + pressedKey`),
+     * 2. Exactly 1 active (non-ignored, context-compatible) solo action in its winning non-custom group, AND
+     * 3. At least 1 active (non-ignored, context-compatible) custom key chord using [pressedKey] as its modifier (`pressedKey + K`).
+     *
+     * When non-null, the solo action should defer execution until key release (without timers/delays)
+     * so pressing `pressedKey + K` executes immediately without falsely firing the solo action.
+     */
+    fun findDeferrableSoloModifierTarget(
+        pressedKey: KeyCode,
+        activeModifiers: Set<KeyModifierType>,
+        allBindings: List<KeyBindingSnapshot>,
+        screenAllowsExecution: Boolean,
+        isScreenOpen: Boolean = false,
+        activeCustomModifiers: Set<KeyCode> = emptySet(),
+        hasActiveModifierBindings: Boolean = false
+    ): KeyBindingSnapshot? {
+        if (!screenAllowsExecution || isExcludedFromRadial(pressedKey)) return null
+
+        val compatibleOnPressed = allBindings.filter { binding ->
+            isCompatibleInContext(binding, isScreenOpen) &&
+                !binding.key.isUnknown &&
+                binding.key.type == pressedKey.type &&
+                binding.key.value == pressedKey.value
+        }
+        if (compatibleOnPressed.isEmpty()) return null
+
+        if (activeCustomModifiers.isNotEmpty()) {
+            val completingAnotherChord = compatibleOnPressed.any { binding ->
+                val cm = binding.customModifier
+                cm != null && !cm.isUnknown &&
+                    activeCustomModifiers.any { it.type == cm.type && it.value == cm.value }
+            }
+            if (completingAnotherChord) return null
+        }
+
+        val winningGroup: List<KeyBindingSnapshot> = run {
+            val orderedHeldModifiers = KeyModifierType.orderedActive(activeModifiers)
+            for (heldMod in orderedHeldModifiers) {
+                val specific = compatibleOnPressed.filter { !it.hasCustomModifier && it.modifier == heldMod }
+                if (specific.isNotEmpty()) {
+                    return@run specific
+                }
+            }
+            compatibleOnPressed.filter { !it.hasCustomModifier && it.modifier == KeyModifierType.NONE }
+        }
+
+        val activeSoloBindings = winningGroup.filter { !it.isIgnored }
+        if (activeSoloBindings.size != 1) return null
+
+        val hasActiveChordUsingPressedAsModifier = hasActiveModifierBindings || allBindings.any { binding ->
+            val cm = binding.customModifier
+            cm != null &&
+                !cm.isUnknown &&
+                cm.type == pressedKey.type &&
+                cm.value == pressedKey.value &&
+                !binding.key.isUnknown &&
+                !binding.isIgnored &&
+                isCompatibleInContext(binding, isScreenOpen)
+        }
+        if (!hasActiveChordUsingPressedAsModifier) return null
+
+        return activeSoloBindings.first()
+    }
+
+    /**
+     * Collects custom key chords whose custom modifier matches [modifierKey] for display in the
+     * Radial Menu's right-side Modifier Chords Satellite.
+     */
+    fun collectModifierChords(
+        modifierKey: KeyCode,
+        allBindings: List<KeyBindingSnapshot>,
+        isScreenOpen: Boolean,
+        includeIgnored: Boolean = false
+    ): List<KeyBindingSnapshot> {
+        if (modifierKey.isUnknown) return emptyList()
+        return allBindings.filter { binding ->
+            val cm = binding.customModifier
+            cm != null &&
+                !cm.isUnknown &&
+                cm.type == modifierKey.type &&
+                cm.value == modifierKey.value &&
+                !binding.key.isUnknown &&
+                (includeIgnored || !binding.isIgnored) &&
+                (includeIgnored || isContextCompatibleIgnoringActiveFlag(binding, isScreenOpen))
+        }
+    }
+
+    /**
+     * Returns true when [modifierKey] has a unique non-ignored solo binding (no custom modifier) AND
+     * at least one bound custom chord using [modifierKey] as modifier (used for manager UI warnings).
+     */
+    fun hasSoloActionWithBoundChord(
+        modifierKey: KeyCode,
+        allBindings: List<KeyBindingSnapshot>
+    ): Boolean {
+        if (modifierKey.isUnknown) return false
+        val soloNonIgnoredCount = allBindings.count { binding ->
+            !binding.hasCustomModifier &&
+                binding.modifier == KeyModifierType.NONE &&
+                !binding.isIgnored &&
+                !binding.key.isUnknown &&
+                binding.key.type == modifierKey.type &&
+                binding.key.value == modifierKey.value
+        }
+        if (soloNonIgnoredCount != 1) return false
+        return allBindings.any { binding ->
+            val cm = binding.customModifier
+            cm != null &&
+                !cm.isUnknown &&
+                cm.type == modifierKey.type &&
+                cm.value == modifierKey.value &&
+                !binding.key.isUnknown &&
+                !binding.isIgnored
+        }
+    }
+
+    fun isBindingCompatibleWithContext(binding: KeyBindingSnapshot, isScreenOpen: Boolean): Boolean {
+        return isCompatibleInContext(binding, isScreenOpen)
+    }
+
+    private fun isCompatibleInContext(binding: KeyBindingSnapshot, isScreenOpen: Boolean): Boolean {
+        return binding.isActiveInCurrentState && isContextCompatibleIgnoringActiveFlag(binding, isScreenOpen)
+    }
+
+    private fun isContextCompatibleIgnoringActiveFlag(binding: KeyBindingSnapshot, isScreenOpen: Boolean): Boolean {
+        return (isScreenOpen || binding.context != KeyContextType.GUI) &&
+            (!isScreenOpen || binding.context != KeyContextType.IN_GAME || binding.allowWhenScreenOpen)
+    }
+
     private fun filterMutuallyConflictingInContext(
         group: List<KeyBindingSnapshot>,
         isScreenOpen: Boolean

@@ -25,11 +25,13 @@ object KeyBindingIndex {
 
     @JvmStatic
     fun rebuild(allMappings: Collection<KeyMapping>) {
-        val grouped = HashMap<InputConstants.Key, MutableList<KeyMapping>>(allMappings.size)
-        val groupedDefault = HashMap<InputConstants.Key, MutableList<KeyMapping>>(allMappings.size)
-        val idLookup = HashMap<String, KeyMapping>(allMappings.size)
+        val unique = Collections.newSetFromMap(java.util.IdentityHashMap<KeyMapping, Boolean>())
+        unique.addAll(allMappings)
+        val grouped = HashMap<InputConstants.Key, MutableList<KeyMapping>>(unique.size)
+        val groupedDefault = HashMap<InputConstants.Key, MutableList<KeyMapping>>(unique.size)
+        val idLookup = HashMap<String, KeyMapping>(unique.size)
 
-        for (mapping in allMappings) {
+        for (mapping in unique) {
             idLookup[mapping.name] = mapping
 
             val key = mapping.key

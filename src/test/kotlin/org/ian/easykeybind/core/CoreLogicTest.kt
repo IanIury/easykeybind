@@ -3,6 +3,7 @@ package org.ian.easykeybind.core
 import org.ian.easykeybind.core.config.KeybindConfigStore
 import org.ian.easykeybind.core.conflict.ConflictDetector
 import org.ian.easykeybind.core.conflict.QuickBindPlanner
+import org.ian.easykeybind.core.conflict.RadialMouseHoldTracker
 import org.ian.easykeybind.core.conflict.RememberChoiceTracker
 import org.ian.easykeybind.core.keyboard.KeyboardLayout
 import org.ian.easykeybind.core.keyboard.VirtualKeyStatus
@@ -1277,6 +1278,488 @@ class CoreLogicTest {
         assertEquals(72, moved.newKeyCode)
         assertFalse(VirtualInputId(moved.newInputType, moved.newKeyCode) == scancode115Id)
         assertFalse(VirtualInputId(moved.newInputType, moved.newKeyCode) == world2Id)
+    }
+
+    @Test
+    fun `defers solo modifier action only when key has 1 active solo binding and at least 1 active chord`() {
+        val keyI = KeyCode(KeyInputType.KEYBOARD, 73, "key.keyboard.i", "I")
+
+        // 1. Key B has 1 solo IN_GAME binding (Open Backpack) and 1 active chord (B + R -> Reload) -> MUST defer
+        val soloPlusChord = listOf(
+            binding("key.backpack.open", key = keyB, context = KeyContextType.IN_GAME, active = true),
+            binding("key.tacz.reload", key = keyR, context = KeyContextType.IN_GAME, active = true).copy(customModifier = keyB)
+        )
+        val deferred = ConflictDetector.findDeferrableSoloModifierTarget(
+            pressedKey = keyB,
+            activeModifiers = emptySet(),
+            allBindings = soloPlusChord,
+            screenAllowsExecution = true,
+            isScreenOpen = false
+        )
+        assertNotNull(deferred)
+        assertEquals("key.backpack.open", deferred.id)
+        assertTrue(ConflictDetector.hasSoloActionWithBoundChord(keyB, soloPlusChord))
+
+        // 2. If chord is strictly GUI-only while in-game (isScreenOpen=false), do NOT defer solo IN_GAME key
+        val soloPlusGuiOnlyChord = listOf(
+            binding("key.backpack.open", key = keyB, context = KeyContextType.IN_GAME, active = true),
+            binding("key.jei.recipe", key = keyR, context = KeyContextType.GUI, active = false).copy(customModifier = keyB)
+        )
+        assertNull(
+            ConflictDetector.findDeferrableSoloModifierTarget(
+                pressedKey = keyB,
+                activeModifiers = emptySet(),
+                allBindings = soloPlusGuiOnlyChord,
+                screenAllowsExecution = true,
+                isScreenOpen = false
+            )
+        )
+
+        // 3. Key B has 2 active solo bindings (conflict opens radial) -> must NOT defer solo
+        val conflictPlusChord = soloPlusChord +
+            binding("key.other.b", key = keyB, context = KeyContextType.IN_GAME, active = true)
+        assertNull(
+            ConflictDetector.findDeferrableSoloModifierTarget(
+                pressedKey = keyB,
+                activeModifiers = emptySet(),
+                allBindings = conflictPlusChord,
+                screenAllowsExecution = true,
+                isScreenOpen = false
+            )
+        )
+        assertFalse(ConflictDetector.hasSoloActionWithBoundChord(keyB, conflictPlusChord))
+
+        // 4. Key B has 0 active solo bindings (or only ignored solo) -> must NOT defer
+        val ignoredSoloPlusChord = listOf(
+            binding("key.backpack.open", key = keyB, context = KeyContextType.IN_GAME, active = true, ignored = true),
+            binding("key.tacz.reload", key = keyR, context = KeyContextType.IN_GAME, active = true).copy(customModifier = keyB)
+        )
+        assertNull(
+            ConflictDetector.findDeferrableSoloModifierTarget(
+                pressedKey = keyB,
+                activeModifiers = emptySet(),
+                allBindings = ignoredSoloPlusChord,
+                screenAllowsExecution = true,
+                isScreenOpen = false
+            )
+        )
+
+        // 5. Key B completes another held chord (I + B) -> must NOT defer B as a modifier
+        val completingOtherChord = soloPlusChord +
+            binding("key.mod.ib", key = keyB, context = KeyContextType.IN_GAME, active = true).copy(customModifier = keyI)
+        assertNull(
+            ConflictDetector.findDeferrableSoloModifierTarget(
+                pressedKey = keyB,
+                activeModifiers = emptySet(),
+                allBindings = completingOtherChord,
+                screenAllowsExecution = true,
+                isScreenOpen = false,
+                activeCustomModifiers = setOf(keyI)
+            )
+        )
+    }
+
+    @Test
+    fun `collects modifier chords for satellite radial by context and cycles unified main plus satellite index`() {
+        val keyG = KeyCode(KeyInputType.KEYBOARD, 71, "key.keyboard.g", "G")
+        val all = listOf(
+            binding("key.solo.b", key = keyB, context = KeyContextType.IN_GAME, active = true),
+            binding("key.chord.br", key = keyR, context = KeyContextType.IN_GAME, active = false).copy(customModifier = keyB),
+            binding("key.chord.bg_gui", key = keyG, context = KeyContextType.GUI, active = true).copy(customModifier = keyB),
+            binding("key.chord.b_ignored", key = keyG, context = KeyContextType.UNIVERSAL, active = true, ignored = true).copy(customModifier = keyB)
+        )
+
+        // In-game normal: excludes GUI-only and ignored chords (even if active flag was stale because RadialScreen is open)
+        val inGameSatellite = ConflictDetector.collectModifierChords(
+            modifierKey = keyB,
+            allBindings = all,
+            isScreenOpen = false,
+            includeIgnored = false
+        )
+        assertEquals(listOf("key.chord.br"), inGameSatellite.map { it.id })
+
+        // GUI normal: excludes IN_GAME-only and ignored chords
+        val guiSatellite = ConflictDetector.collectModifierChords(
+            modifierKey = keyB,
+            allBindings = all,
+            isScreenOpen = true,
+            includeIgnored = false
+        )
+        assertEquals(listOf("key.chord.bg_gui"), guiSatellite.map { it.id })
+
+        // Forced Inspect mode includes ignored chords too
+        val forcedSatellite = ConflictDetector.collectModifierChords(
+            modifierKey = keyB,
+            allBindings = all,
+            isScreenOpen = false,
+            includeIgnored = true
+        )
+        assertEquals(listOf("key.chord.br", "key.chord.bg_gui", "key.chord.b_ignored"), forcedSatellite.map { it.id })
+
+        // Unified scroll stepping across 3 main slices + 2 satellite slices (total = 5)
+        assertEquals(1, RadialGeometry.stepUnifiedIndex(0, -1.0, mainCount = 3, satelliteCount = 2))
+        assertEquals(3, RadialGeometry.stepUnifiedIndex(2, -1.0, mainCount = 3, satelliteCount = 2)) // jumps into satellite
+        assertEquals(4, RadialGeometry.stepUnifiedIndex(3, -1.0, mainCount = 3, satelliteCount = 2))
+        assertEquals(0, RadialGeometry.stepUnifiedIndex(4, -1.0, mainCount = 3, satelliteCount = 2)) // wraps to main[0]
+        assertEquals(4, RadialGeometry.stepUnifiedIndex(0, 1.0, mainCount = 3, satelliteCount = 2)) // backward wraps to sat[1]
+        assertEquals(1, RadialGeometry.stepUnifiedIndex(0, -1.0, mainCount = 0, satelliteCount = 2)) // forced inspect 0 main slices
+    }
+
+    @Test
+    fun `resolves same-key retrigger with explicit selection regardless of Remember Choice and returns null when unconfirmed`() {
+        // 1. Remember Choice ON with saved index -> returns saved index (no time limit)
+        assertEquals(
+            2,
+            RememberChoiceTracker.resolveRetriggerSliceIndex(
+                rememberChoiceEnabled = true,
+                rememberedIndex = 2,
+                explicitlyHighlightedIndex = null,
+                sliceCount = 5
+            )
+        )
+        assertEquals(
+            2,
+            RememberChoiceTracker.resolveInitialRememberedIndex(
+                rememberChoiceEnabled = true,
+                rememberedIndex = 2,
+                sliceCount = 5
+            )
+        )
+
+        // 2. Remember Choice ON with explicit hover/scroll highlight -> prefers explicit index over saved index
+        assertEquals(
+            4,
+            RememberChoiceTracker.resolveRetriggerSliceIndex(
+                rememberChoiceEnabled = true,
+                rememberedIndex = 2,
+                explicitlyHighlightedIndex = 4,
+                sliceCount = 5
+            )
+        )
+
+        // 3. Remember Choice ON with no saved index and no explicit highlight -> null (closes without guessing 0)
+        assertNull(
+            RememberChoiceTracker.resolveRetriggerSliceIndex(
+                rememberChoiceEnabled = true,
+                rememberedIndex = null,
+                explicitlyHighlightedIndex = null,
+                sliceCount = 5
+            )
+        )
+        assertNull(
+            RememberChoiceTracker.resolveInitialRememberedIndex(
+                rememberChoiceEnabled = true,
+                rememberedIndex = null,
+                sliceCount = 5
+            )
+        )
+
+        // 4. Remember Choice OFF with explicit hover/scroll highlight -> executes explicitly selected slice
+        assertEquals(
+            4,
+            RememberChoiceTracker.resolveRetriggerSliceIndex(
+                rememberChoiceEnabled = false,
+                rememberedIndex = 2,
+                explicitlyHighlightedIndex = 4,
+                sliceCount = 5
+            )
+        )
+
+        // 5. Remember Choice OFF without explicit highlight -> null (closes radial without executing any action)
+        assertNull(
+            RememberChoiceTracker.resolveRetriggerSliceIndex(
+                rememberChoiceEnabled = false,
+                rememberedIndex = 2,
+                explicitlyHighlightedIndex = null,
+                sliceCount = 5
+            )
+        )
+        assertNull(
+            RememberChoiceTracker.resolveInitialRememberedIndex(
+                rememberChoiceEnabled = false,
+                rememberedIndex = 2,
+                sliceCount = 5
+            )
+        )
+
+        // 5. Context compatibility check for held-radial chords
+        val inGameChord = binding("key.chord.ingame", key = keyB, context = KeyContextType.IN_GAME, active = true)
+        val guiChord = binding("key.chord.gui", key = keyB, context = KeyContextType.GUI, active = true)
+        val universalChord = binding("key.chord.univ", key = keyB, context = KeyContextType.UNIVERSAL, active = true)
+        assertTrue(ConflictDetector.isBindingCompatibleWithContext(inGameChord, isScreenOpen = false))
+        assertFalse(ConflictDetector.isBindingCompatibleWithContext(inGameChord, isScreenOpen = true))
+        assertFalse(ConflictDetector.isBindingCompatibleWithContext(guiChord, isScreenOpen = false))
+        assertTrue(ConflictDetector.isBindingCompatibleWithContext(guiChord, isScreenOpen = true))
+        assertTrue(ConflictDetector.isBindingCompatibleWithContext(universalChord, isScreenOpen = false))
+        assertTrue(ConflictDetector.isBindingCompatibleWithContext(universalChord, isScreenOpen = true))
+    }
+
+    @Test
+    fun `preserves pre-held mouse buttons across radial open and close while requiring fresh press to interact`() {
+        // Player holds LMB (0) and RMB (1) when radial opens via Mouse 4 (3)
+        val tracker = RadialMouseHoldTracker(initialHeldButtons = setOf(0, 1, 3))
+
+        assertTrue(tracker.isPreHeld(0))
+        assertTrue(tracker.isPreHeld(1))
+        assertFalse(tracker.isPreHeld(2))
+
+        // Without a fresh press inside radial, mouseClicked / mouseReleased are blocked for pre-held & untouched buttons
+        assertFalse(tracker.shouldAllowMouseClicked(0))
+        assertFalse(tracker.shouldAllowMouseClicked(1))
+        assertFalse(tracker.shouldAllowMouseClicked(2))
+        assertFalse(tracker.consumeMouseReleased(0))
+        assertFalse(tracker.consumeMouseReleased(1))
+        assertFalse(tracker.consumeMouseReleased(2))
+
+        // Releasing pre-held LMB (0) inside radial clears pre-held status (so isDown becomes false)
+        // and STILL must NOT allow mouseReleased to trigger radial slice selection
+        assertTrue(tracker.onRawRelease(0))
+        assertFalse(tracker.isPreHeld(0))
+        assertFalse(tracker.onRawRelease(0))
+        assertFalse(tracker.consumeMouseReleased(0))
+
+        // Freshly clicking LMB (0) after opening IS allowed for slice/context interaction
+        tracker.onRawPress(0)
+        assertTrue(tracker.shouldAllowMouseClicked(0))
+
+        // Closing radial while RMB (1) and freshly-clicked LMB (0) + trigger M4 (3) are down:
+        // ONLY RMB (1) is preserved (excludes freshly-clicked LMB 0 and radial trigger M4 3)
+        assertEquals(
+            setOf(1),
+            tracker.getPreservedButtonsOnClose(
+                physicallyDownButtons = setOf(0, 1, 3),
+                excludedTriggerButton = 3
+            )
+        )
+
+        // Fresh release consumes pressedAfterOpen state once
+        assertTrue(tracker.consumeMouseReleased(0))
+        assertFalse(tracker.consumeMouseReleased(0))
+
+        // Polling prune removes pre-held buttons that were released silently (e.g. window unfocused)
+        tracker.pruneReleasedButtons(emptySet())
+        assertTrue(tracker.getPreHeldSnapshot().isEmpty())
+    }
+
+    @Test
+    fun `blocks UI-consumed mouse press from leaking to gameplay until GLFW_RELEASE is discarded while preserving other pre-held buttons`() {
+        // Player holds RMB (1) before opening radial with Free Look OFF, then clicks Free Look OFF -> ON with LMB (0)
+        val tracker = RadialMouseHoldTracker(initialHeldButtons = setOf(1))
+
+        assertTrue(tracker.isPreHeld(1))
+        assertFalse(tracker.isUiConsumedButton(0))
+
+        // LMB (0) is pressed after opening and handled by UI ("Free Look: OFF" pill)
+        tracker.onRawPress(0)
+        assertTrue(tracker.shouldAllowMouseClicked(0))
+        tracker.markUiConsumedPress(0)
+
+        assertTrue(tracker.isUiConsumedButton(0))
+        assertFalse(tracker.isPreHeld(0))
+        assertFalse(tracker.shouldAllowMouseClicked(0))
+        assertFalse(tracker.consumeMouseReleased(0))
+
+        // While LMB (0) is still held and RMB (1) is pre-held, pruning while window is active keeps 0 UI-consumed
+        tracker.pruneReleasedButtons(setOf(0, 1))
+        assertTrue(tracker.isUiConsumedButton(0))
+        assertTrue(tracker.isPreHeld(1))
+
+        // Closing radial preserves ONLY RMB (1), never UI-consumed LMB (0)
+        assertEquals(
+            setOf(1),
+            tracker.getPreservedButtonsOnClose(physicallyDownButtons = setOf(0, 1))
+        )
+
+        // Even if GLFW polling flips before onPress(RELEASE) arrives while RMB (1) is down,
+        // 0 stays UI-consumed until consumeUiConsumedRelease(0) explicitly discards the GLFW_RELEASE
+        tracker.pruneReleasedButtons(setOf(1))
+        assertTrue(tracker.isUiConsumedButton(0))
+
+        assertTrue(tracker.consumeUiConsumedRelease(0))
+        assertFalse(tracker.isUiConsumedButton(0))
+        assertFalse(tracker.hasPressedAfterOpen(0))
+        assertFalse(tracker.consumeUiConsumedRelease(0))
+
+        // Window focus loss (empty physicallyDownButtons) clears any remaining UI-consumed buttons
+        tracker.onRawPress(2)
+        tracker.markUiConsumedPress(2)
+        assertTrue(tracker.isUiConsumedButton(2))
+        tracker.pruneReleasedButtons(emptySet())
+        assertFalse(tracker.isUiConsumedButton(2))
+    }
+
+    @Test
+    fun `defers solo modifier action when hasActiveModifierBindings is true for native modifier keys`() {
+        val lAlt = KeyCode(KeyInputType.KEYBOARD, 342, "key.keyboard.left.alt", "Left Alt")
+        val keyT = KeyCode(KeyInputType.KEYBOARD, 84, "key.keyboard.t", "T")
+        val bindings = listOf(
+            binding("key.solo.alt_action", key = lAlt, modifier = KeyModifierType.NONE),
+            binding("key.combo.alt_t", key = keyT, modifier = KeyModifierType.ALT)
+        )
+
+        // Without custom chords and with hasActiveModifierBindings = false -> does NOT defer
+        assertNull(
+            ConflictDetector.findDeferrableSoloModifierTarget(
+                pressedKey = lAlt,
+                activeModifiers = emptySet(),
+                allBindings = bindings,
+                screenAllowsExecution = true,
+                isScreenOpen = false,
+                hasActiveModifierBindings = false
+            )
+        )
+
+        // With hasActiveModifierBindings = true (native Alt + T exists) -> defers solo action on press
+        val deferred = ConflictDetector.findDeferrableSoloModifierTarget(
+            pressedKey = lAlt,
+            activeModifiers = emptySet(),
+            allBindings = bindings,
+            screenAllowsExecution = true,
+            isScreenOpen = false,
+            hasActiveModifierBindings = true
+        )
+        assertNotNull(deferred)
+        assertEquals("key.solo.alt_action", deferred.id)
+    }
+
+    @Test
+    fun `unifies standard modifier keys with native top tabs and validates key compatibility`() {
+        val lShift = KeyCode(KeyInputType.KEYBOARD, 340, "key.keyboard.left.shift", "Left Shift")
+        val lCtrl = KeyCode(KeyInputType.KEYBOARD, 341, "key.keyboard.left.control", "Left Control")
+        val lAlt = KeyCode(KeyInputType.KEYBOARD, 342, "key.keyboard.left.alt", "Left Alt")
+        val rShift = KeyCode(KeyInputType.KEYBOARD, 344, "key.keyboard.right.shift", "Right Shift")
+        val rCtrl = KeyCode(KeyInputType.KEYBOARD, 345, "key.keyboard.right.control", "Right Control")
+        val rAlt = KeyCode(KeyInputType.KEYBOARD, 346, "key.keyboard.right.alt", "Right Alt")
+        val keyM = KeyCode(KeyInputType.KEYBOARD, 77, "key.keyboard.m", "M")
+
+        assertEquals(KeyModifierType.SHIFT, VirtualKeyboardState.standardModifierForKey(lShift))
+        assertEquals(KeyModifierType.RIGHT_SHIFT, VirtualKeyboardState.standardModifierForKey(rShift))
+        assertEquals(KeyModifierType.CONTROL, VirtualKeyboardState.standardModifierForKey(lCtrl))
+        assertEquals(KeyModifierType.RIGHT_CONTROL, VirtualKeyboardState.standardModifierForKey(rCtrl))
+        assertEquals(KeyModifierType.ALT, VirtualKeyboardState.standardModifierForKey(lAlt))
+        assertEquals(KeyModifierType.RIGHT_ALT, VirtualKeyboardState.standardModifierForKey(rAlt))
+        assertNull(VirtualKeyboardState.standardModifierForKey(keyM))
+
+        val state = VirtualKeyboardState("key.test")
+        // Assigning L.ALT as customModifierKey switches cleanly to native ALT tab (no custom pill)
+        state.customModifierKey = lAlt
+        assertEquals(KeyModifierType.ALT, state.selectedModifier)
+        assertNull(state.customModifierKey)
+        assertTrue(state.isModifierActiveForKey(lAlt))
+        assertFalse(state.isModifierActiveForKey(rAlt))
+
+        // Toggling L.ALT again clears back to NONE; toggling M activates custom pill
+        state.toggleModifierForKey(lAlt)
+        assertEquals(KeyModifierType.NONE, state.selectedModifier)
+        state.toggleModifierForKey(keyM)
+        assertEquals(keyM, state.customModifierKey)
+        assertTrue(state.isModifierActiveForKey(keyM))
+
+        // Key compatibility checks (NeoForge strips same modifier family on Shift/Ctrl/Alt keys)
+        assertTrue(VirtualKeyboardState.isKeyCompatibleWithModifier(lAlt, ModifierFilter(KeyModifierType.NONE)))
+        assertTrue(VirtualKeyboardState.isKeyCompatibleWithModifier(lAlt, ModifierFilter(KeyModifierType.SHIFT)))
+        assertFalse(VirtualKeyboardState.isKeyCompatibleWithModifier(lAlt, ModifierFilter(KeyModifierType.ALT)))
+        assertFalse(VirtualKeyboardState.isKeyCompatibleWithModifier(rAlt, ModifierFilter(KeyModifierType.ALT)))
+        assertFalse(VirtualKeyboardState.isKeyCompatibleWithModifier(lAlt, ModifierFilter(KeyModifierType.RIGHT_ALT)))
+        assertFalse(VirtualKeyboardState.isKeyCompatibleWithModifier(keyM, ModifierFilter(customKey = keyM)))
+        assertTrue(VirtualKeyboardState.isKeyCompatibleWithModifier(lAlt, ModifierFilter(customKey = keyM)))
+    }
+
+    @Test
+    fun `plans batch move and swap across native modifiers and custom chords while skipping incompatible keys`() {
+        val lAlt = KeyCode(KeyInputType.KEYBOARD, 342, "key.keyboard.left.alt", "Left Alt")
+        val keyM = KeyCode(KeyInputType.KEYBOARD, 77, "key.keyboard.m", "M")
+        val keyT = KeyCode(KeyInputType.KEYBOARD, 84, "key.keyboard.t", "T")
+        val keyG = KeyCode(KeyInputType.KEYBOARD, 71, "key.keyboard.g", "G")
+
+        val allBindings = listOf(
+            binding("key.alt.t", key = keyT, modifier = KeyModifierType.ALT),
+            binding("key.ralt.g", key = keyG, modifier = KeyModifierType.RIGHT_ALT),
+            binding("key.none.r", key = keyR, modifier = KeyModifierType.NONE),
+            KeyBindingSnapshot(
+                id = "key.m.r",
+                categoryId = "key.categories.misc",
+                modId = "testmod",
+                modDisplayName = "Test Mod",
+                key = keyR,
+                modifier = KeyModifierType.NONE,
+                context = KeyContextType.IN_GAME,
+                isActiveInCurrentState = true,
+                isIgnored = false,
+                isDefault = true,
+                customModifier = keyM
+            ),
+            KeyBindingSnapshot(
+                id = "key.m.lalt",
+                categoryId = "key.categories.misc",
+                modId = "testmod",
+                modDisplayName = "Test Mod",
+                key = lAlt,
+                modifier = KeyModifierType.NONE,
+                context = KeyContextType.IN_GAME,
+                isActiveInCurrentState = true,
+                isIgnored = false,
+                isDefault = true,
+                customModifier = keyM
+            )
+        )
+
+        // Move ALT -> RIGHT_ALT: moves only key.alt.t
+        val altToRAlt = VirtualKeyboardState.planModifierBatchTransfer(
+            sourceModifier = ModifierFilter(KeyModifierType.ALT),
+            targetModifier = ModifierFilter(KeyModifierType.RIGHT_ALT),
+            swap = false,
+            allBindings = allBindings
+        )
+        assertEquals(1, altToRAlt.size)
+        assertEquals("key.alt.t", altToRAlt[0].bindingId)
+        assertEquals(KeyModifierType.RIGHT_ALT, altToRAlt[0].newModifier)
+        assertNull(altToRAlt[0].newCustomModifier)
+
+        // Swap ALT <-> Custom M: swaps key.alt.t -> M+T and key.m.r -> ALT+R, skipping key.m.lalt (L.ALT incompatible with ALT) and NONE+R
+        val swapAltAndM = VirtualKeyboardState.planModifierBatchTransfer(
+            sourceModifier = ModifierFilter(KeyModifierType.ALT),
+            targetModifier = ModifierFilter(KeyModifierType.NONE, customKey = keyM),
+            swap = true,
+            allBindings = allBindings
+        )
+        assertEquals(2, swapAltAndM.size)
+        val movedAlt = swapAltAndM.first { it.bindingId == "key.alt.t" }
+        assertEquals(KeyModifierType.NONE, movedAlt.newModifier)
+        assertEquals(keyM, movedAlt.newCustomModifier)
+
+        val movedM = swapAltAndM.first { it.bindingId == "key.m.r" }
+        assertEquals(KeyModifierType.ALT, movedM.newModifier)
+        assertNull(movedM.newCustomModifier)
+    }
+
+    @Test
+    fun `countConflictingKeys counts only real context conflicts per modifier filter`() {
+        val keyT = KeyCode(KeyInputType.KEYBOARD, 84, "key.keyboard.t", "T")
+        val keyM = KeyCode(KeyInputType.KEYBOARD, 77, "key.keyboard.m", "M")
+        val allBindings = listOf(
+            // NONE + R: 2 IN_GAME bindings -> 1 conflict on R
+            binding("key.none.r1", key = keyR, modifier = KeyModifierType.NONE, context = KeyContextType.IN_GAME),
+            binding("key.none.r2", key = keyR, modifier = KeyModifierType.NONE, context = KeyContextType.UNIVERSAL),
+            // NONE + B: IN_GAME vs GUI -> NOT a conflict
+            binding("key.none.b1", key = keyB, modifier = KeyModifierType.NONE, context = KeyContextType.IN_GAME),
+            binding("key.none.b2", key = keyB, modifier = KeyModifierType.NONE, context = KeyContextType.GUI),
+            // ALT + T and ALT + R -> 2 conflicting keys on ALT
+            binding("key.alt.t1", key = keyT, modifier = KeyModifierType.ALT, context = KeyContextType.IN_GAME),
+            binding("key.alt.t2", key = keyT, modifier = KeyModifierType.ALT, context = KeyContextType.IN_GAME),
+            binding("key.alt.r1", key = keyR, modifier = KeyModifierType.ALT, context = KeyContextType.IN_GAME),
+            binding("key.alt.r2", key = keyR, modifier = KeyModifierType.ALT, context = KeyContextType.OTHER),
+            // Custom Chord M + B -> 1 conflict on M chord
+            binding("key.m.b1", key = keyB, modifier = KeyModifierType.NONE, context = KeyContextType.IN_GAME)
+                .copy(customModifier = keyM),
+            binding("key.m.b2", key = keyB, modifier = KeyModifierType.NONE, context = KeyContextType.IN_GAME)
+                .copy(customModifier = keyM)
+        )
+
+        assertEquals(1, VirtualKeyboardState.countConflictingKeys(ModifierFilter(KeyModifierType.NONE), allBindings))
+        assertEquals(2, VirtualKeyboardState.countConflictingKeys(ModifierFilter(KeyModifierType.ALT), allBindings))
+        assertEquals(0, VirtualKeyboardState.countConflictingKeys(ModifierFilter(KeyModifierType.SHIFT), allBindings))
+        assertEquals(1, VirtualKeyboardState.countConflictingKeys(ModifierFilter(KeyModifierType.NONE, customKey = keyM), allBindings))
     }
 }
 

@@ -12,4 +12,10 @@ public interface MouseHandlerAccessor {
 
     @Accessor("ypos")
     void easykeybind$setYpos(double ypos);
+
+    @Accessor("isLeftPressed")
+    void easykeybind$setLeftPressed(boolean isLeftPressed);
+
+    @Accessor("isRightPressed")
+    void easykeybind$setRightPressed(boolean isRightPressed);
 }

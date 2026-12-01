@@ -299,22 +299,20 @@ class NeoForgeKeyMappingBridge(
     }
 
     override fun toggleIgnored(keyId: String): Boolean {
-        DoubleTapGraceTracker.clear()
-        KeyConflictResolver.clearRememberedChoices()
-        return configStore.toggleIgnored(keyId)
+        val result = configStore.toggleIgnored(keyId)
+        KeyConflictResolver.invalidateBindingCaches(rebuildIndexAndMapping = true)
+        return result
     }
 
     override fun setIgnored(keyId: String, ignored: Boolean) {
-        DoubleTapGraceTracker.clear()
-        KeyConflictResolver.clearRememberedChoices()
         configStore.setIgnored(keyId, ignored)
+        KeyConflictResolver.invalidateBindingCaches(rebuildIndexAndMapping = true)
     }
 
     override fun unignoreAll(keyIds: List<String>) {
         if (keyIds.isEmpty()) return
-        DoubleTapGraceTracker.clear()
-        KeyConflictResolver.clearRememberedChoices()
         configStore.setIgnoredBatch(keyIds, false)
+        KeyConflictResolver.invalidateBindingCaches(rebuildIndexAndMapping = true)
     }
 
     override fun isIgnored(keyId: String): Boolean {
@@ -350,9 +348,14 @@ class NeoForgeKeyMappingBridge(
     }
 
     override fun resetAllModSettings() {
-        DoubleTapGraceTracker.clear()
-        KeyConflictResolver.clearRememberedChoices()
+        val mc = Minecraft.getInstance()
+        for (mapping in mc.options.keyMappings) {
+            mapping.setKeyModifierAndCode(mapping.defaultKeyModifier, mapping.defaultKey)
+        }
+        RightAltRegistry.invalidateCaches()
         configStore.resetAllToDefaults(snapshotAllBindings())
+        mc.options.save()
+        KeyConflictResolver.invalidateBindingCaches(rebuildIndexAndMapping = true)
     }
 
     override fun triggerSingleBinding(
@@ -363,7 +366,9 @@ class NeoForgeKeyMappingBridge(
         activeCustomModifier: KeyCode?,
         scanCode: Int,
         modifiers: Int,
-        recordGrace: Boolean
+        recordGrace: Boolean,
+        forceSinglePulse: Boolean,
+        holdPhysicalKey: KeyCode
     ) {
         val target = findKeyMapping(keyId) ?: return
         val conflictingMappings = conflictingKeyIds.mapNotNull { findKeyMapping(it) }
@@ -384,7 +389,9 @@ class NeoForgeKeyMappingBridge(
             allConflictingMappings = conflictingMappings,
             physicalKey = physicalKey,
             scanCode = scanCode,
-            modifiers = modifiers
+            modifiers = modifiers,
+            forceSinglePulse = forceSinglePulse,
+            holdPhysicalKey = holdPhysicalKey
         )
     }
 
@@ -411,9 +418,7 @@ class NeoForgeKeyMappingBridge(
     }
 
     fun commitOptionsChange() {
-        DoubleTapGraceTracker.clear()
-        KeyConflictResolver.clearRememberedChoices()
-        KeyMapping.resetMapping()
+        KeyConflictResolver.invalidateBindingCaches(rebuildIndexAndMapping = true)
         Minecraft.getInstance().options.save()
     }
 
@@ -465,15 +470,6 @@ class NeoForgeKeyMappingBridge(
                 }
             ) {
                 active += KeyModifierType.CONTROL
-            }
-        }
-        if (KeyModifierType.RIGHT_ALT in active && KeyModifierType.ALT !in active) {
-            if (mappings.none {
-                    RightAltRegistry.getRequiredRightSideModifier(it) == KeyModifierType.RIGHT_ALT &&
-                        RightAltRegistry.isCompatibleWithCurrentScreen(it)
-                }
-            ) {
-                active += KeyModifierType.ALT
             }
         }
         return active

@@ -43,4 +43,44 @@ object RememberChoiceTracker {
         if (elapsed < 0L || elapsed > DOUBLE_TAP_WINDOW_MS) return null
         return rememberedIndex
     }
+
+    /**
+     * Returns the saved slice index ONLY when Remember Choice is ON and [rememberedIndex] is valid;
+     * never falls back to 0 when no saved choice exists.
+     */
+    fun resolveInitialRememberedIndex(
+        rememberChoiceEnabled: Boolean,
+        rememberedIndex: Int?,
+        sliceCount: Int
+    ): Int? {
+        if (!rememberChoiceEnabled || sliceCount <= 0) return null
+        return if (rememberedIndex != null && rememberedIndex in 0 until sliceCount) {
+            rememberedIndex
+        } else {
+            null
+        }
+    }
+
+    /**
+     * Resolves which slice to execute when re-pressing the same trigger key while the Radial Menu
+     * is already open (without time-window expiry):
+     * - Prefers [explicitlyHighlightedIndex] (hovered/scrolled) even when Remember Choice is OFF.
+     * - Otherwise falls back to [rememberedIndex] ONLY when Remember Choice is ON and valid.
+     * - Returns null if neither exists (radial should simply close without executing).
+     */
+    fun resolveRetriggerSliceIndex(
+        rememberChoiceEnabled: Boolean,
+        rememberedIndex: Int?,
+        explicitlyHighlightedIndex: Int?,
+        sliceCount: Int
+    ): Int? {
+        if (sliceCount <= 0) return null
+        if (explicitlyHighlightedIndex != null && explicitlyHighlightedIndex in 0 until sliceCount) {
+            return explicitlyHighlightedIndex
+        }
+        if (rememberChoiceEnabled && rememberedIndex != null && rememberedIndex in 0 until sliceCount) {
+            return rememberedIndex
+        }
+        return null
+    }
 }

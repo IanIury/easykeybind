@@ -34,6 +34,13 @@ data class KeyAutoResolveMove(
     val newInputType: KeyInputType = KeyInputType.KEYBOARD
 )
 
+data class ModifierBatchTransferMove(
+    val bindingId: String,
+    val key: KeyCode,
+    val newModifier: KeyModifierType,
+    val newCustomModifier: KeyCode? = null
+)
+
 class VirtualKeyboardState(
     var targetBindingId: String,
     initialModifier: KeyModifierType = KeyModifierType.NONE,
@@ -54,12 +61,35 @@ class VirtualKeyboardState(
         get() = modifierFilter.customKey
         set(value) {
             val clean = value?.takeUnless { it.isUnknown }
-            modifierFilter = if (clean != null) {
-                ModifierFilter(standard = KeyModifierType.NONE, customKey = clean)
+            if (clean == null) {
+                modifierFilter = ModifierFilter(standard = modifierFilter.standard, customKey = null)
+                return
+            }
+            val std = standardModifierForKey(clean)
+            modifierFilter = if (std != null) {
+                ModifierFilter(standard = std, customKey = null)
             } else {
-                ModifierFilter(standard = modifierFilter.standard, customKey = null)
+                ModifierFilter(standard = KeyModifierType.NONE, customKey = clean)
             }
         }
+
+    fun isModifierActiveForKey(key: KeyCode): Boolean {
+        if (key.isUnknown) return false
+        val std = standardModifierForKey(key)
+        if (std != null) {
+            return !modifierFilter.isCustom && modifierFilter.standard == std
+        }
+        return modifierFilter.matchesCustomKey(key)
+    }
+
+    fun toggleModifierForKey(key: KeyCode) {
+        if (key.isUnknown) return
+        if (isModifierActiveForKey(key)) {
+            selectedModifier = KeyModifierType.NONE
+        } else {
+            modifierFilter = modifierFilterForKey(key)
+        }
+    }
 
     private var cellStates: Map<VirtualInputId, VirtualKeyCellState> = emptyMap()
 
@@ -148,16 +178,6 @@ class VirtualKeyboardState(
         cellStates = map
     }
 
-    private fun standardModifierInputId(modifier: KeyModifierType): VirtualInputId? = when (modifier) {
-        KeyModifierType.NONE -> null
-        KeyModifierType.SHIFT -> VirtualInputId(KeyInputType.KEYBOARD, 340)
-        KeyModifierType.RIGHT_SHIFT -> VirtualInputId(KeyInputType.KEYBOARD, 344)
-        KeyModifierType.CONTROL -> VirtualInputId(KeyInputType.KEYBOARD, 341)
-        KeyModifierType.RIGHT_CONTROL -> VirtualInputId(KeyInputType.KEYBOARD, 345)
-        KeyModifierType.ALT -> VirtualInputId(KeyInputType.KEYBOARD, 342)
-        KeyModifierType.RIGHT_ALT -> VirtualInputId(KeyInputType.KEYBOARD, 346)
-    }
-
     fun getCellState(glfwCode: Int): VirtualKeyCellState? =
         cellStates[VirtualInputId(KeyInputType.KEYBOARD, glfwCode)]
 
@@ -168,18 +188,139 @@ class VirtualKeyboardState(
 
     fun getAllCellStates(): Map<VirtualInputId, VirtualKeyCellState> = cellStates
 
-    private fun hasAnyConflictingPair(bindings: List<KeyBindingSnapshot>): Boolean {
-        for (i in bindings.indices) {
-            for (j in i + 1 until bindings.size) {
-                if (bindings[i].context.conflictsWith(bindings[j].context)) {
-                    return true
+    companion object {
+        fun hasAnyConflictingPair(bindings: List<KeyBindingSnapshot>): Boolean {
+            for (i in bindings.indices) {
+                for (j in i + 1 until bindings.size) {
+                    if (bindings[i].context.conflictsWith(bindings[j].context)) {
+                        return true
+                    }
                 }
             }
+            return false
         }
-        return false
-    }
 
-    companion object {
+        fun countConflictingKeys(
+            filter: ModifierFilter,
+            allBindings: List<KeyBindingSnapshot>,
+            extraMouseButtons: Set<Int> = emptySet()
+        ): Int {
+            val detectedExtraButtons = HashSet(extraMouseButtons)
+            val grouped = HashMap<VirtualInputId, MutableList<KeyBindingSnapshot>>()
+            for (binding in allBindings) {
+                if (binding.key.isUnknown) continue
+                if (binding.key.type == KeyInputType.MOUSE && binding.key.value in 5..7) {
+                    detectedExtraButtons.add(binding.key.value)
+                }
+                if (binding.matchesFilter(filter)) {
+                    val id = VirtualInputId(binding.key.type, binding.key.value)
+                    grouped.getOrPut(id) { mutableListOf() }.add(binding)
+                }
+            }
+            if (grouped.isEmpty()) return 0
+
+            val layoutIds = HashSet<VirtualInputId>(KeyboardLayout.allKeys.size + 8)
+            for (def in KeyboardLayout.allKeys) {
+                layoutIds.add(def.inputId)
+            }
+            for (def in KeyboardLayout.mouseKeys(detectedExtraButtons)) {
+                layoutIds.add(def.inputId)
+            }
+
+            var conflicts = 0
+            for ((id, list) in grouped) {
+                if (id in layoutIds && list.size >= 2 && hasAnyConflictingPair(list)) {
+                    conflicts++
+                }
+            }
+            return conflicts
+        }
+
+        fun standardModifierInputId(modifier: KeyModifierType): VirtualInputId? = when (modifier) {
+            KeyModifierType.NONE -> null
+            KeyModifierType.SHIFT -> VirtualInputId(KeyInputType.KEYBOARD, 340)
+            KeyModifierType.RIGHT_SHIFT -> VirtualInputId(KeyInputType.KEYBOARD, 344)
+            KeyModifierType.CONTROL -> VirtualInputId(KeyInputType.KEYBOARD, 341)
+            KeyModifierType.RIGHT_CONTROL -> VirtualInputId(KeyInputType.KEYBOARD, 345)
+            KeyModifierType.ALT -> VirtualInputId(KeyInputType.KEYBOARD, 342)
+            KeyModifierType.RIGHT_ALT -> VirtualInputId(KeyInputType.KEYBOARD, 346)
+        }
+
+        fun standardModifierForKey(key: KeyCode): KeyModifierType? {
+            if (key.isUnknown || key.type != KeyInputType.KEYBOARD) return null
+            return when (key.value) {
+                340 -> KeyModifierType.SHIFT
+                344 -> KeyModifierType.RIGHT_SHIFT
+                341 -> KeyModifierType.CONTROL
+                345 -> KeyModifierType.RIGHT_CONTROL
+                342 -> KeyModifierType.ALT
+                346 -> KeyModifierType.RIGHT_ALT
+                else -> null
+            }
+        }
+
+        fun modifierFilterForKey(key: KeyCode): ModifierFilter {
+            val std = standardModifierForKey(key)
+            return if (std != null) {
+                ModifierFilter(standard = std, customKey = null)
+            } else {
+                ModifierFilter(standard = KeyModifierType.NONE, customKey = key.takeUnless { it.isUnknown })
+            }
+        }
+
+        fun isKeyCompatibleWithModifier(key: KeyCode, targetModifier: ModifierFilter): Boolean {
+            if (key.isUnknown) return false
+            val custom = targetModifier.customKey?.takeUnless { it.isUnknown }
+            if (custom != null) {
+                return !(key.type == custom.type && key.value == custom.value)
+            }
+            if (key.type != KeyInputType.KEYBOARD) return true
+            return when (targetModifier.standard) {
+                KeyModifierType.NONE -> true
+                KeyModifierType.SHIFT, KeyModifierType.RIGHT_SHIFT -> key.value != 340 && key.value != 344
+                KeyModifierType.CONTROL, KeyModifierType.RIGHT_CONTROL -> key.value != 341 && key.value != 345
+                KeyModifierType.ALT, KeyModifierType.RIGHT_ALT -> key.value != 342 && key.value != 346
+            }
+        }
+
+        fun planModifierBatchTransfer(
+            sourceModifier: ModifierFilter,
+            targetModifier: ModifierFilter,
+            swap: Boolean,
+            allBindings: List<KeyBindingSnapshot>
+        ): List<ModifierBatchTransferMove> {
+            val srcIsNone = !sourceModifier.isCustom && sourceModifier.standard == KeyModifierType.NONE
+            val dstIsNone = !targetModifier.isCustom && targetModifier.standard == KeyModifierType.NONE
+            if (srcIsNone || dstIsNone || sourceModifier.isSameModifier(targetModifier)) {
+                return emptyList()
+            }
+
+            val dstCustom = targetModifier.customKey?.takeUnless { it.isUnknown }
+            val dstStd = if (dstCustom != null) KeyModifierType.NONE else targetModifier.standard
+            val srcCustom = sourceModifier.customKey?.takeUnless { it.isUnknown }
+            val srcStd = if (srcCustom != null) KeyModifierType.NONE else sourceModifier.standard
+
+            val moves = mutableListOf<ModifierBatchTransferMove>()
+            for (binding in allBindings) {
+                if (binding.key.isUnknown) continue
+                if (binding.matchesFilter(sourceModifier) && isKeyCompatibleWithModifier(binding.key, targetModifier)) {
+                    moves += ModifierBatchTransferMove(
+                        bindingId = binding.id,
+                        key = binding.key,
+                        newModifier = dstStd,
+                        newCustomModifier = dstCustom
+                    )
+                } else if (swap && binding.matchesFilter(targetModifier) && isKeyCompatibleWithModifier(binding.key, sourceModifier)) {
+                    moves += ModifierBatchTransferMove(
+                        bindingId = binding.id,
+                        key = binding.key,
+                        newModifier = srcStd,
+                        newCustomModifier = srcCustom
+                    )
+                }
+            }
+            return moves
+        }
         fun planConflictAutoResolution(
             glfwCode: Int,
             modifier: KeyModifierType,

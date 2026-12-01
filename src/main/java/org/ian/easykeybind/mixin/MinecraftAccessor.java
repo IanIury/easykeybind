@@ -5,6 +5,7 @@ import net.minecraft.client.gui.screens.Screen;
 import org.jetbrains.annotations.Nullable;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.gen.Accessor;
+import org.spongepowered.asm.mixin.gen.Invoker;
 
 @Mixin(Minecraft.class)
 public interface MinecraftAccessor {
@@ -14,4 +15,7 @@ public interface MinecraftAccessor {
 
     @Accessor("screen")
     void easykeybind$setScreenField(@Nullable Screen screen);
+
+    @Invoker("continueAttack")
+    void easykeybind$continueAttack(boolean leftClick);
 }

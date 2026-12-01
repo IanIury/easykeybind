@@ -45,13 +45,22 @@ object ClientEventBridge {
         }
 
         bus.addListener(EventPriority.HIGHEST, false, ClientTickEvent.Pre::class.java) { _ ->
-            KeyConflictResolver.onClientTickPre()
-            SimulatedKeyDispatcher.onClientTickPre()
+            if (!KeyConflictResolver.isScreenMaskedForRadial()) {
+                KeyConflictResolver.onClientTickPre()
+                SimulatedKeyDispatcher.onClientTickPre()
+            }
         }
 
         bus.addListener(EventPriority.NORMAL, false, ClientTickEvent.Post::class.java) { _ ->
-            KeyConflictResolver.consumeOpenManagerShortcutClicks()
-            SimulatedKeyDispatcher.onClientTickPost()
+            if (!KeyConflictResolver.isScreenMaskedForRadial()) {
+                KeyConflictResolver.consumeOpenManagerShortcutClicks()
+            }
+        }
+
+        bus.addListener(EventPriority.LOWEST, false, ClientTickEvent.Post::class.java) { _ ->
+            if (!KeyConflictResolver.isScreenMaskedForRadial()) {
+                SimulatedKeyDispatcher.onClientTickPost()
+            }
         }
 
         bus.addListener(EventPriority.NORMAL, false, ClientPlayerNetworkEvent.LoggingOut::class.java) { _ ->
@@ -67,7 +76,9 @@ object ClientEventBridge {
 
     private fun onMovementInputUpdate(event: MovementInputUpdateEvent) {
         val mc = Minecraft.getInstance()
-        val radial = mc.screen as? RadialKeybindScreen ?: return
+        val radial = (mc.screen as? RadialKeybindScreen)
+            ?: KeyConflictResolver.getMaskedRadialScreenOrNull()
+            ?: return
         val window = mc.window?.window ?: return
         if (window == 0L) return
 

@@ -28,11 +28,17 @@ object SimulatedKeyDispatcher {
         val physicalInputKey: InputConstants.Key,
         val physicalKeyCode: Int,
         val scanCode: Int,
+        val holdInputType: KeyInputType,
+        val holdInputKey: InputConstants.Key,
+        val holdKeyCode: Int,
         val modifiers: Int,
         val activeMapping: KeyMapping,
         val conflictingMappings: List<KeyMapping>,
-        val isHeldMode: Boolean,
+        var isHeldMode: Boolean,
         var remainingTapTicks: Int,
+        var seenTickPreCount: Int = 0,
+        var seenTickPostCount: Int = 0,
+        var pendingReleaseModifiers: Int? = null,
         var releaseEmitted: Boolean = false
     )
 
@@ -53,12 +59,17 @@ object SimulatedKeyDispatcher {
     @Volatile
     private var pendingGuiDispatch: PendingGuiKeyDispatch? = null
 
+    @Volatile
+    private var internalSetDownBypassMapping: KeyMapping? = null
+
     fun triggerImmediateIsolated(
         targetMapping: KeyMapping,
         allConflictingMappings: List<KeyMapping>,
         physicalKey: KeyCode,
         scanCode: Int = 0,
-        modifiers: Int = 0
+        modifiers: Int = 0,
+        forceSinglePulse: Boolean = false,
+        holdPhysicalKey: KeyCode = physicalKey
     ) {
         currentSession?.let { previous ->
             releaseSession(previous, emitEvent = true)
@@ -80,36 +91,54 @@ object SimulatedKeyDispatcher {
         // Clear screen-open missTime (10000) so Attack/Use execute immediately
         (mc as MinecraftAccessor).`easykeybind$setMissTime`(0)
 
-        val effectiveScanCode = when (physicalKey.type) {
-            KeyInputType.KEYBOARD -> if (scanCode != 0) scanCode else GLFW.glfwGetKeyScancode(physicalKey.value).coerceAtLeast(0)
-            KeyInputType.SCANCODE -> if (scanCode != 0) scanCode else physicalKey.value
+        val resolvedTargetKey = KeyConflictResolver.bridge.toKeyCode(targetMapping.key)
+        val dispatchKey = if (!resolvedTargetKey.isUnknown) resolvedTargetKey else physicalKey
+        val effectiveScanCode = when (dispatchKey.type) {
+            KeyInputType.KEYBOARD -> if (scanCode != 0 && dispatchKey == physicalKey) {
+                scanCode
+            } else {
+                GLFW.glfwGetKeyScancode(dispatchKey.value).coerceAtLeast(0)
+            }
+            KeyInputType.SCANCODE -> if (scanCode != 0 && dispatchKey == physicalKey) {
+                scanCode
+            } else {
+                dispatchKey.value
+            }
             KeyInputType.MOUSE -> 0
         }
+        val effectiveModifiers = resolveDispatchModifiers(targetMapping, modifiers)
 
-        val physicalInputKey = KeyConflictResolver.bridge.toInputKey(physicalKey)
-        val physicallyHeld = isPhysicallyPressed(physicalKey.type, physicalKey.value)
+        val physicalInputKey = KeyConflictResolver.bridge.toInputKey(dispatchKey)
+        val effectiveHoldKey = if (holdPhysicalKey.isUnknown) dispatchKey else holdPhysicalKey
+        val holdInputKey = KeyConflictResolver.bridge.toInputKey(effectiveHoldKey)
+        val physicallyHeld = !forceSinglePulse && isPhysicallyPressed(effectiveHoldKey.type, effectiveHoldKey.value)
         val session = DispatchSession(
-            inputType = physicalKey.type,
+            inputType = dispatchKey.type,
             physicalInputKey = physicalInputKey,
-            physicalKeyCode = physicalKey.value,
+            physicalKeyCode = dispatchKey.value,
             scanCode = effectiveScanCode,
-            modifiers = modifiers,
+            holdInputType = effectiveHoldKey.type,
+            holdInputKey = holdInputKey,
+            holdKeyCode = effectiveHoldKey.value,
+            modifiers = effectiveModifiers,
             activeMapping = targetMapping,
             conflictingMappings = siblings,
             isHeldMode = physicallyHeld,
-            remainingTapTicks = if (physicallyHeld) 0 else TAP_HOLD_TICKS
+            remainingTapTicks = TAP_HOLD_TICKS
         )
         currentSession = session
 
-        val targetAccessor = targetMapping as KeyMappingAccessor
-        targetAccessor.`easykeybind$setClickCount`(targetAccessor.`easykeybind$getClickCount`() + 1)
-        targetAccessor.`easykeybind$setIsDown`(true)
-        for (sibling in siblings) {
-            resetMappingState(sibling)
+        ExclusiveDispatchContext.runWithExclusive(targetMapping) {
+            setMappingDownInternal(targetMapping, true)
+            val targetAccessor = targetMapping as KeyMappingAccessor
+            targetAccessor.`easykeybind$setClickCount`(targetAccessor.`easykeybind$getClickCount`() + 1)
+            for (sibling in siblings) {
+                resetMappingState(sibling)
+            }
         }
 
-        if (!physicalKey.isUnknown && physicalKey.value >= 0) {
-            emitInputEvent(session, GLFW.GLFW_PRESS, modifiers)
+        if (!dispatchKey.isUnknown && dispatchKey.value >= 0) {
+            emitInputEvent(session, GLFW.GLFW_PRESS, effectiveModifiers)
         }
     }
 
@@ -239,11 +268,23 @@ object SimulatedKeyDispatcher {
         val session = currentSession ?: return false
         val mcWindow = Minecraft.getInstance().window?.window ?: 0L
         if (window != mcWindow || mcWindow == 0L) return false
-        if (session.inputType == KeyInputType.MOUSE) return false
+        if (session.holdInputType == KeyInputType.MOUSE) return false
 
         val releasedInputKey = KeyConflictResolver.resolveKeyboardInputKey(key, scanCode)
-        if (releasedInputKey == InputConstants.UNKNOWN || releasedInputKey != session.physicalInputKey) {
+        if (releasedInputKey == InputConstants.UNKNOWN || releasedInputKey != session.holdInputKey) {
             return false
+        }
+
+        if (!session.isHeldMode) {
+            KeyConflictResolver.clearNonTargetMappingsForKey(releasedInputKey, session.activeMapping)
+            return true
+        }
+
+        if (session.remainingTapTicks > 0) {
+            session.isHeldMode = false
+            session.pendingReleaseModifiers = modifiers
+            KeyConflictResolver.clearNonTargetMappingsForKey(releasedInputKey, session.activeMapping)
+            return true
         }
 
         releaseSession(session, emitEvent = true, overrideModifiers = modifiers)
@@ -255,8 +296,20 @@ object SimulatedKeyDispatcher {
         val session = currentSession ?: return false
         val mcWindow = Minecraft.getInstance().window?.window ?: 0L
         if (window != mcWindow || mcWindow == 0L) return false
-        if (session.inputType != KeyInputType.MOUSE || session.physicalKeyCode != button) {
+        if (session.holdInputType != KeyInputType.MOUSE || session.holdKeyCode != button) {
             return false
+        }
+
+        if (!session.isHeldMode) {
+            KeyConflictResolver.clearNonTargetMappingsForKey(session.holdInputKey, session.activeMapping)
+            return true
+        }
+
+        if (session.remainingTapTicks > 0) {
+            session.isHeldMode = false
+            session.pendingReleaseModifiers = modifiers
+            KeyConflictResolver.clearNonTargetMappingsForKey(session.holdInputKey, session.activeMapping)
+            return true
         }
 
         releaseSession(session, emitEvent = true, overrideModifiers = modifiers)
@@ -267,11 +320,11 @@ object SimulatedKeyDispatcher {
     fun shouldSuppressRepeat(window: Long, key: Int, scanCode: Int): Boolean {
         val session = currentSession ?: return false
         if (!session.isHeldMode || session.releaseEmitted) return false
-        if (session.inputType == KeyInputType.MOUSE) return false
+        if (session.holdInputType == KeyInputType.MOUSE) return false
         val mcWindow = Minecraft.getInstance().window?.window ?: 0L
         if (window != mcWindow || mcWindow == 0L) return false
         val repeatedInputKey = KeyConflictResolver.resolveKeyboardInputKey(key, scanCode)
-        return repeatedInputKey != InputConstants.UNKNOWN && repeatedInputKey == session.physicalInputKey
+        return repeatedInputKey != InputConstants.UNKNOWN && repeatedInputKey == session.holdInputKey
     }
 
     @JvmStatic
@@ -280,6 +333,15 @@ object SimulatedKeyDispatcher {
         if (session.releaseEmitted) return false
         if (!session.isHeldMode && session.remainingTapTicks <= 0) return false
         return session.activeMapping === keyMapping
+    }
+
+    @JvmStatic
+    fun isManagedSessionInputKey(inputKey: InputConstants.Key): Boolean {
+        if (inputKey == InputConstants.UNKNOWN) return false
+        val session = currentSession ?: return false
+        if (session.releaseEmitted) return false
+        if (!session.isHeldMode && session.remainingTapTicks <= 0) return false
+        return session.holdInputKey == inputKey || session.physicalInputKey == inputKey
     }
 
     @JvmStatic
@@ -292,9 +354,16 @@ object SimulatedKeyDispatcher {
     @JvmStatic
     fun isForcedTargetKeyMatch(keyMapping: KeyMapping, keyCode: InputConstants.Key): Boolean {
         val session = currentSession ?: return false
+        if (session.releaseEmitted) return false
+        if (!session.isHeldMode && session.remainingTapTicks <= 0) return false
         if (session.activeMapping !== keyMapping) return false
         if (keyCode == InputConstants.UNKNOWN) return false
-        return keyMapping.key == keyCode && keyMapping.keyConflictContext.isActive
+        return keyMapping.key == keyCode && (session.isHeldMode || keyMapping.keyConflictContext.isActive)
+    }
+
+    @JvmStatic
+    fun isInternalSetDownBypassActive(keyMapping: KeyMapping): Boolean {
+        return internalSetDownBypassMapping === keyMapping
     }
 
     @JvmStatic
@@ -323,15 +392,26 @@ object SimulatedKeyDispatcher {
         val session = currentSession ?: return
         val mc = Minecraft.getInstance()
 
-        if (!mc.isWindowActive || mc.screen != null) {
+        val currentScreen = mc.screen
+        val isOwnModScreen = currentScreen is org.ian.easykeybind.client.ui.RadialKeybindScreen ||
+            currentScreen is org.ian.easykeybind.client.ui.VisualKeybindManagerScreen
+        if (!mc.isWindowActive || isOwnModScreen) {
+            releaseSession(session, emitEvent = true)
+            return
+        }
+        if (!session.isHeldMode && currentScreen != null) {
             releaseSession(session, emitEvent = true)
             return
         }
 
+        session.seenTickPreCount++
         if (session.isHeldMode) {
-            if (!isPhysicallyPressed(session.inputType, session.physicalKeyCode)) {
-                releaseSession(session, emitEvent = true)
-                return
+            if (!isPhysicallyPressed(session.holdInputType, session.holdKeyCode)) {
+                if (session.remainingTapTicks <= 0) {
+                    releaseSession(session, emitEvent = true)
+                    return
+                }
+                session.isHeldMode = false
             }
             applySessionDownState(session)
         } else if (session.remainingTapTicks > 0) {
@@ -341,11 +421,19 @@ object SimulatedKeyDispatcher {
 
     fun onClientTickPost() {
         val session = currentSession ?: return
+        if (session.seenTickPreCount <= session.seenTickPostCount) return
+        session.seenTickPostCount++
+        if (session.remainingTapTicks > 0) {
+            session.remainingTapTicks--
+        }
         if (session.isHeldMode) return
 
-        session.remainingTapTicks--
         if (session.remainingTapTicks <= 0) {
-            releaseSession(session, emitEvent = true)
+            releaseSession(
+                session,
+                emitEvent = true,
+                overrideModifiers = session.pendingReleaseModifiers ?: session.modifiers
+            )
         }
     }
 
@@ -385,7 +473,10 @@ object SimulatedKeyDispatcher {
     }
 
     private fun applySessionDownState(session: DispatchSession) {
-        (session.activeMapping as KeyMappingAccessor).`easykeybind$setIsDown`(true)
+        ExclusiveDispatchContext.runWithExclusive(session.activeMapping) {
+            setMappingDownInternal(session.activeMapping, true)
+            (session.activeMapping as KeyMappingAccessor).`easykeybind$setIsDown`(true)
+        }
         for (sibling in session.conflictingMappings) {
             resetMappingState(sibling)
         }
@@ -394,6 +485,38 @@ object SimulatedKeyDispatcher {
     private fun emitInputEvent(session: DispatchSession, action: Int, modifiers: Int) {
         KeyConflictResolver.runWithoutInterception {
             ExclusiveDispatchContext.runWithExclusive(session.activeMapping) {
+                val activeScreen = Minecraft.getInstance().screen
+                if (action == GLFW.GLFW_RELEASE &&
+                    activeScreen != null &&
+                    activeScreen !is org.ian.easykeybind.client.ui.RadialKeybindScreen &&
+                    activeScreen !is org.ian.easykeybind.client.ui.VisualKeybindManagerScreen &&
+                    session.inputType != KeyInputType.MOUSE
+                ) {
+                    val keyCode = if (session.inputType == KeyInputType.KEYBOARD) {
+                        session.physicalKeyCode
+                    } else {
+                        GLFW.GLFW_KEY_UNKNOWN
+                    }
+                    Screen.wrapScreenError({
+                        var handled = ClientHooks.onScreenKeyReleasedPre(
+                            activeScreen,
+                            keyCode,
+                            session.scanCode,
+                            modifiers
+                        )
+                        if (!handled) {
+                            handled = activeScreen.keyReleased(keyCode, session.scanCode, modifiers)
+                        }
+                        if (!handled) {
+                            ClientHooks.onScreenKeyReleasedPost(
+                                activeScreen,
+                                keyCode,
+                                session.scanCode,
+                                modifiers
+                            )
+                        }
+                    }, "keyReleased event handler", activeScreen.javaClass.canonicalName)
+                }
                 when (session.inputType) {
                     KeyInputType.KEYBOARD -> {
                         ClientHooks.onKeyInput(session.physicalKeyCode, session.scanCode, action, modifiers)
@@ -411,10 +534,40 @@ object SimulatedKeyDispatcher {
         }
     }
 
+    fun resetMappingDownState(mapping: KeyMapping) {
+        resetMappingState(mapping)
+    }
+
     private fun resetMappingState(mapping: KeyMapping) {
+        setMappingDownInternal(mapping, false)
         val accessor = mapping as KeyMappingAccessor
         accessor.`easykeybind$setIsDown`(false)
         accessor.`easykeybind$setClickCount`(0)
+    }
+
+    private fun resolveDispatchModifiers(targetMapping: KeyMapping, fallbackModifiers: Int): Int {
+        return when (targetMapping.keyModifier) {
+            net.neoforged.neoforge.client.settings.KeyModifier.SHIFT -> GLFW.GLFW_MOD_SHIFT
+            net.neoforged.neoforge.client.settings.KeyModifier.CONTROL -> GLFW.GLFW_MOD_CONTROL
+            net.neoforged.neoforge.client.settings.KeyModifier.ALT -> GLFW.GLFW_MOD_ALT
+            else -> {
+                if (RightAltRegistry.getRequiredRightSideModifier(targetMapping) != null) {
+                    fallbackModifiers
+                } else {
+                    0
+                }
+            }
+        }
+    }
+
+    private fun setMappingDownInternal(mapping: KeyMapping, down: Boolean) {
+        val previous = internalSetDownBypassMapping
+        internalSetDownBypassMapping = mapping
+        try {
+            mapping.setDown(down)
+        } finally {
+            internalSetDownBypassMapping = previous
+        }
     }
 
     private fun isPhysicallyPressed(type: KeyInputType, code: Int): Boolean {

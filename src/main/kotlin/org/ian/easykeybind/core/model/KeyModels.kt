@@ -94,6 +94,19 @@ data class ModifierFilter(
         if (custom.isUnknown || key == null || key.isUnknown) return false
         return custom.type == key.type && custom.value == key.value
     }
+
+    fun isSameModifier(other: ModifierFilter): Boolean {
+        val thisCustom = customKey?.takeUnless { it.isUnknown }
+        val otherCustom = other.customKey?.takeUnless { it.isUnknown }
+        return if (thisCustom != null || otherCustom != null) {
+            thisCustom != null &&
+                otherCustom != null &&
+                thisCustom.type == otherCustom.type &&
+                thisCustom.value == otherCustom.value
+        } else {
+            standard == other.standard
+        }
+    }
 }
 
 enum class KeyContextType {

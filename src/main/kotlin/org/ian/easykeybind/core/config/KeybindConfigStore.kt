@@ -301,6 +301,14 @@ class KeybindConfigStore(private val configDir: Path) {
         else -> null
     }
 
+    fun getRightSideModifiersSnapshot(): Map<String, KeyModifierType> {
+        val result = HashMap<String, KeyModifierType>(rightAltIds.size + rightShiftIds.size + rightCtrlIds.size)
+        for (id in rightAltIds) result[id] = KeyModifierType.RIGHT_ALT
+        for (id in rightShiftIds) result[id] = KeyModifierType.RIGHT_SHIFT
+        for (id in rightCtrlIds) result[id] = KeyModifierType.RIGHT_CONTROL
+        return result
+    }
+
     @Synchronized
     fun setRightAlt(keyMappingId: String, enabled: Boolean) {
         if ((keyMappingId in rightAltIds) == enabled) return
@@ -347,6 +355,22 @@ class KeybindConfigStore(private val configDir: Path) {
     fun getCustomModifier(keyMappingId: String): KeyCode? = customChords[keyMappingId]
 
     fun getAllCustomChordsSnapshot(): Map<String, KeyCode> = customChords.toMap()
+
+    fun hasCustomChordsForModifier(modifierKey: KeyCode): Boolean {
+        if (modifierKey.isUnknown) return false
+        val current = customChords
+        if (current.isEmpty()) return false
+        return current.values.any { !it.isUnknown && it.type == modifierKey.type && it.value == modifierKey.value }
+    }
+
+    fun getBindingIdsUsingCustomModifier(modifierKey: KeyCode): List<String> {
+        if (modifierKey.isUnknown) return emptyList()
+        val current = customChords
+        if (current.isEmpty()) return emptyList()
+        return current.entries
+            .filter { (_, modKey) -> !modKey.isUnknown && modKey.type == modifierKey.type && modKey.value == modifierKey.value }
+            .map { it.key }
+    }
 
     @Synchronized
     fun setCustomModifier(keyMappingId: String, modifierKey: KeyCode?) {
