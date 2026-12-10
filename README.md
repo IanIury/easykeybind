@@ -89,6 +89,8 @@ Customize the entire look of Easy Keybind with zero FPS drop and zero per-frame 
 - **Live Appearance Modal (`Appearance & Themes`):** Adjust panel & radial opacity (`15%–100%`), Accent and Background Tint colors (`#RRGGBB` with `Ctrl+A` / `C` / `V`), **Border Style** (`Thin`, `Medium`, `Glow`), **Particle Density** (`Off`, `Low (10)`, `Normal (20)`), Ring Pulse animation, **Reset Default**, and **Save as Custom Theme**—all reflected instantly in an interactive **Live Mini Radial Preview**.
 - **Custom PNG Templates & Resource Packs:** Ready-to-edit PNG templates (`radial_overlay_template.png`, `center_frame_template.png`, `particle_template.png`, plus `theme_example.json`) are generated automatically in `config/easykeybind/themes/_template/`. Drop your own themes into `config/easykeybind/themes/<id>/` or load them via Resource Packs (`assets/easykeybind/themes/<id>/`).
 
+![Appearance & Themes](images/appearance-themes.png)
+
 ---
 
 ### 7. Zero-Config Smart Auto-Ignore & Clean Config Layout
