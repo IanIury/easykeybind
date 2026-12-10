@@ -12,6 +12,7 @@ import org.apache.logging.log4j.LogManager
 import org.apache.logging.log4j.Logger
 import org.ian.easykeybind.core.config.KeybindConfigStore
 import org.ian.easykeybind.platform.ClientEventBridge
+import org.ian.easykeybind.platform.ClientPlatformAdapter
 import org.ian.easykeybind.platform.KeyConflictResolver
 import thedarkcolour.kotlinforforge.neoforge.forge.MOD_BUS
 import thedarkcolour.kotlinforforge.neoforge.forge.runForDist
@@ -38,14 +39,13 @@ object EasyKeybind {
             clientTarget = {
                 MOD_BUS.addListener(::onRegisterKeyMappings)
                 MOD_BUS.addListener(::onClientSetup)
+                ClientPlatformAdapter.registerModConfigScreen()
             },
             serverTarget = {
                 LOGGER.log(Level.INFO, "EasyKeybind is a client-side mod and remains inactive on dedicated servers.")
             }
         )
     }
-
-    fun simpleGreeting(target: String = ID): String = "Hello from $target!"
 
     private fun onRegisterKeyMappings(event: RegisterKeyMappingsEvent) {
         event.register(OPEN_MANAGER_KEY)

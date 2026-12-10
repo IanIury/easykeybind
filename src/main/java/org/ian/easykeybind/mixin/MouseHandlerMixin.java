@@ -197,12 +197,18 @@ public abstract class MouseHandlerMixin implements CombatMouseAccess {
         CallbackInfo ci
     ) {
         if (action == GLFW.GLFW_RELEASE) {
+            SimulatedKeyDispatcher.handlePhysicalMouseReleaseForIgnored(window, button, modifiers);
             KeyConflictResolver.INSTANCE.onPhysicalMouseRelease(window, button);
             KeyConflictResolver.INSTANCE.onModShortcutMouseReleased(window, button);
             if (window == this.minecraft.getWindow().getWindow()
                 && this.minecraft.screen instanceof RadialKeybindScreen radialScreen) {
                 if (radialScreen.isTriggeredByMouseButton(button)) {
                     radialScreen.markTriggerKeyReleased();
+                    if (radialScreen.onTriggerMouseReleased(button)) {
+                        KeyConflictResolver.INSTANCE.clearKeyMappingDownState(InputConstants.Type.MOUSE.getOrCreate(button));
+                        ci.cancel();
+                        return;
+                    }
                 }
                 if (radialScreen.consumeUiConsumedMouseRelease(button)) {
                     if (button == GLFW.GLFW_MOUSE_BUTTON_LEFT) {
@@ -222,6 +228,12 @@ public abstract class MouseHandlerMixin implements CombatMouseAccess {
                     && !radialScreen.isTriggeredByMouseButton(button)
                     && (radialScreen.isCombatGameplayMouseButton(button) || wasPreHeld)) {
                     this.easykeybind$forwardCombatGameplayMouse(radialScreen, button, action, modifiers);
+                    ci.cancel();
+                    return;
+                }
+                if (button >= 2
+                    && !radialScreen.isTriggeredByMouseButton(button)
+                    && KeyConflictResolver.INSTANCE.onRadialSecondaryMouseReleased(window, radialScreen, button, modifiers)) {
                     ci.cancel();
                     return;
                 }
@@ -248,7 +260,7 @@ public abstract class MouseHandlerMixin implements CombatMouseAccess {
             if (window == this.minecraft.getWindow().getWindow()
                 && this.minecraft.screen instanceof RadialKeybindScreen radialScreen) {
                 if (radialScreen.isTriggeredByMouseTrigger(button)) {
-                    radialScreen.tryHandleSameKeyRetrigger();
+                    KeyConflictResolver.INSTANCE.handleRadialSameMouseRetriggerWithAlwaysOnPress(window, radialScreen, button, modifiers);
                     ci.cancel();
                     return;
                 }
@@ -267,11 +279,30 @@ public abstract class MouseHandlerMixin implements CombatMouseAccess {
                     ci.cancel();
                     return;
                 }
-                if (button >= 3 && KeyConflictResolver.INSTANCE.tryHandleHeldRadialChordMousePress(window, radialScreen, button, modifiers)) {
+                boolean handleSecondaryMouse = button >= 3
+                    || (button == GLFW.GLFW_MOUSE_BUTTON_MIDDLE
+                        && !radialScreen.isModalTextInputActive()
+                        && !radialScreen.isMouseOverBlockingOverlayAtCurrentPos()
+                        && !radialScreen.willMiddleClickConfirmSlice());
+                if (handleSecondaryMouse && KeyConflictResolver.INSTANCE.tryHandleHeldRadialChordMousePress(window, radialScreen, button, modifiers)) {
+                    ci.cancel();
+                    return;
+                }
+                if (handleSecondaryMouse && !radialScreen.isModalTextInputActive()) {
+                    KeyConflictResolver.INSTANCE.tryHandleRadialSecondaryMousePress(window, radialScreen, button, modifiers);
                     ci.cancel();
                     return;
                 }
                 radialScreen.onRawMouseButtonPress(button);
+            }
+
+            if (!KeyConflictResolver.INSTANCE.isInWorldGameplayContext(this.minecraft, this.minecraft.screen)) {
+                if (KeyConflictResolver.INSTANCE.tryHandleOpenManagerMouseOutsideWorld(window, button)) {
+                    ci.cancel();
+                    return;
+                }
+                KeyConflictResolver.INSTANCE.cancelModShortcutTap();
+                return;
             }
 
             if (this.minecraft.screen == null && KeyConflictResolver.INSTANCE.tryHandleModShortcutMouseForceOpen(window, button, modifiers)) {

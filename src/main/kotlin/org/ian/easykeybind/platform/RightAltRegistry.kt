@@ -3,14 +3,16 @@ package org.ian.easykeybind.platform
 import com.mojang.blaze3d.platform.InputConstants
 import net.minecraft.client.KeyMapping
 import net.minecraft.client.Minecraft
-import net.minecraft.client.gui.components.EditBox
 import net.minecraft.client.gui.screens.Screen
 import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen
 import net.minecraft.network.chat.Component
 import net.neoforged.neoforge.client.settings.KeyConflictContext
 import net.neoforged.neoforge.client.settings.KeyModifier
 import org.ian.easykeybind.core.config.KeybindConfigStore
+import org.ian.easykeybind.core.conflict.QuickBindPlanner
+import org.ian.easykeybind.core.model.ContextOverrideMode
 import org.ian.easykeybind.core.model.KeyCode
+import org.ian.easykeybind.core.model.KeyContextType
 import org.ian.easykeybind.core.model.KeyInputType
 import org.ian.easykeybind.core.model.KeyModifierType
 import org.lwjgl.glfw.GLFW
@@ -32,6 +34,9 @@ object RightAltRegistry {
     @Volatile
     private var cachedModifierBindings: List<KeyMapping> = emptyList()
 
+    @Volatile
+    private var cachedModifierExternalEntries: List<ExternalBindEntry> = emptyList()
+
     fun attachStore(configStore: KeybindConfigStore) {
         store = configStore
         rebuildCaches()
@@ -51,9 +56,11 @@ object RightAltRegistry {
             cachedRightSideById = emptyMap()
             cachedCustomChordsById = emptyMap()
             cachedModifierBindings = emptyList()
+            cachedModifierExternalEntries = emptyList()
             return
         }
         val indexPopulated = KeyBindingIndex.isPopulated()
+        val extPopulated = ExternalBindRegistry.isPopulated()
         val rawRightSide = currentStore.getRightSideModifiersSnapshot()
         val cleanRightSide = HashMap<String, KeyModifierType>(rawRightSide.size)
         for ((id, stored) in rawRightSide) {
@@ -69,14 +76,35 @@ object RightAltRegistry {
                     currentStore.setRightSideModifier(id, null)
                     continue
                 }
+                cleanRightSide[id] = stored
+                continue
             }
-            cleanRightSide[id] = stored
+            val ext = if (extPopulated) ExternalBindRegistry.getById(id) else null
+            if (ext != null) {
+                val expectedStd = when (stored) {
+                    KeyModifierType.RIGHT_ALT -> KeyModifierType.ALT
+                    KeyModifierType.RIGHT_SHIFT -> KeyModifierType.SHIFT
+                    KeyModifierType.RIGHT_CONTROL -> KeyModifierType.CONTROL
+                    else -> null
+                }
+                if (ext.isUnbound || expectedStd == null || ext.standardModifier != expectedStd) {
+                    currentStore.setRightSideModifier(id, null)
+                    continue
+                }
+                cleanRightSide[id] = stored
+                continue
+            }
+            // If indices are populated and ID does not belong to any active mod, omit from runtime cache
+            // while keeping the saved configuration intact on disk.
+            if (!indexPopulated && !extPopulated) {
+                cleanRightSide[id] = stored
+            }
         }
 
         val rawChords = currentStore.getAllCustomChordsSnapshot()
         val cleanChords = HashMap<String, KeyCode>(rawChords.size)
         for ((id, custom) in rawChords) {
-            if (custom.isUnknown) {
+            if (custom.isUnknown || QuickBindPlanner.isSystemSuperOrPrintScreenKey(custom)) {
                 currentStore.setCustomModifier(id, null)
                 continue
             }
@@ -95,8 +123,30 @@ object RightAltRegistry {
                     currentStore.setCustomModifier(id, null)
                     continue
                 }
+                cleanChords[id] = custom
+                continue
             }
-            cleanChords[id] = custom
+            val ext = if (extPopulated) ExternalBindRegistry.getById(id) else null
+            if (ext != null) {
+                if (ext.isUnbound) {
+                    currentStore.setCustomModifier(id, null)
+                    continue
+                }
+                val mainType = when (ext.key.type) {
+                    InputConstants.Type.KEYSYM -> KeyInputType.KEYBOARD
+                    InputConstants.Type.SCANCODE -> KeyInputType.SCANCODE
+                    InputConstants.Type.MOUSE -> KeyInputType.MOUSE
+                }
+                if (custom.type == mainType && custom.value == ext.key.value) {
+                    currentStore.setCustomModifier(id, null)
+                    continue
+                }
+                cleanChords[id] = custom
+                continue
+            }
+            if (!indexPopulated && !extPopulated) {
+                cleanChords[id] = custom
+            }
         }
 
         cachedRightSideById = cleanRightSide
@@ -120,6 +170,36 @@ object RightAltRegistry {
             }
         }
         cachedModifierBindings = modBindings
+
+        val modExternal = ArrayList<ExternalBindEntry>()
+        for (ext in ExternalBindRegistry.getAll()) {
+            if (ext.isUnbound) continue
+            if (ext.standardModifier != KeyModifierType.NONE ||
+                cleanRightSide.containsKey(ext.id) ||
+                cleanChords.containsKey(ext.id)
+            ) {
+                modExternal.add(ext)
+            }
+        }
+        cachedModifierExternalEntries = modExternal
+    }
+
+    @JvmStatic
+    fun hasActiveCustomChordsForModifier(modifierKey: KeyCode): Boolean {
+        if (modifierKey.isUnknown || QuickBindPlanner.isSystemSuperOrPrintScreenKey(modifierKey)) return false
+        val current = cachedCustomChordsById
+        if (current.isEmpty()) return false
+        return current.values.any { !it.isUnknown && it.type == modifierKey.type && it.value == modifierKey.value }
+    }
+
+    @JvmStatic
+    fun getActiveBindingIdsUsingCustomModifier(modifierKey: KeyCode): List<String> {
+        if (modifierKey.isUnknown || QuickBindPlanner.isSystemSuperOrPrintScreenKey(modifierKey)) return emptyList()
+        val current = cachedCustomChordsById
+        if (current.isEmpty()) return emptyList()
+        return current.entries
+            .filter { (_, modKey) -> !modKey.isUnknown && modKey.type == modifierKey.type && modKey.value == modifierKey.value }
+            .map { it.key }
     }
 
     @JvmStatic
@@ -148,13 +228,32 @@ object RightAltRegistry {
         return stored
     }
 
+    fun getRequiredRightSideModifier(entry: ExternalBindEntry): KeyModifierType? {
+        val currentStore = store ?: return null
+        val stored = cachedRightSideById[entry.id]
+            ?: currentStore.getRightSideModifier(entry.id)
+            ?: return null
+        val expectedStd = when (stored) {
+            KeyModifierType.RIGHT_ALT -> KeyModifierType.ALT
+            KeyModifierType.RIGHT_SHIFT -> KeyModifierType.SHIFT
+            KeyModifierType.RIGHT_CONTROL -> KeyModifierType.CONTROL
+            else -> null
+        }
+        if (entry.isUnbound || expectedStd == null || entry.standardModifier != expectedStd) {
+            currentStore.setRightSideModifier(entry.id, null)
+            rebuildCaches()
+            return null
+        }
+        return stored
+    }
+
     @JvmStatic
     fun getCustomModifier(keyMapping: KeyMapping): KeyCode? {
         val currentStore = store ?: return null
         val custom = cachedCustomChordsById[keyMapping.name]
             ?: currentStore.getCustomModifier(keyMapping.name)
             ?: return null
-        if (custom.isUnknown || keyMapping.isUnbound) {
+        if (custom.isUnknown || QuickBindPlanner.isSystemSuperOrPrintScreenKey(custom) || keyMapping.isUnbound) {
             currentStore.setCustomModifier(keyMapping.name, null)
             rebuildCaches()
             return null
@@ -172,6 +271,29 @@ object RightAltRegistry {
         return custom
     }
 
+    fun getCustomModifier(entry: ExternalBindEntry): KeyCode? {
+        val currentStore = store ?: return null
+        val custom = cachedCustomChordsById[entry.id]
+            ?: currentStore.getCustomModifier(entry.id)
+            ?: return null
+        if (custom.isUnknown || QuickBindPlanner.isSystemSuperOrPrintScreenKey(custom) || entry.isUnbound) {
+            currentStore.setCustomModifier(entry.id, null)
+            rebuildCaches()
+            return null
+        }
+        val mainType = when (entry.key.type) {
+            InputConstants.Type.KEYSYM -> KeyInputType.KEYBOARD
+            InputConstants.Type.SCANCODE -> KeyInputType.SCANCODE
+            InputConstants.Type.MOUSE -> KeyInputType.MOUSE
+        }
+        if (custom.type == mainType && custom.value == entry.key.value) {
+            currentStore.setCustomModifier(entry.id, null)
+            rebuildCaches()
+            return null
+        }
+        return custom
+    }
+
     fun setRightAlt(keyId: String, enabled: Boolean) {
         store?.setRightAlt(keyId, enabled)
         rebuildCaches()
@@ -183,7 +305,8 @@ object RightAltRegistry {
     }
 
     fun setCustomModifier(keyId: String, modifierKey: KeyCode?) {
-        store?.setCustomModifier(keyId, modifierKey)
+        val clean = modifierKey?.takeUnless { QuickBindPlanner.isSystemSuperOrPrintScreenKey(it) }
+        store?.setCustomModifier(keyId, clean)
         rebuildCaches()
     }
 
@@ -208,15 +331,19 @@ object RightAltRegistry {
 
     @JvmStatic
     fun isGlfwKeyDown(glfwKey: Int): Boolean {
-        val window = Minecraft.getInstance().window?.window ?: return false
+        val mc = Minecraft.getInstance()
+        if (!KeyConflictResolver.isWindowActiveAndFocused(mc)) return false
+        val window = mc.window?.window ?: return false
         if (window == 0L) return false
         return InputConstants.isKeyDown(window, glfwKey)
     }
 
     @JvmStatic
     fun isKeyCodeDown(keyCode: KeyCode): Boolean {
-        if (keyCode.isUnknown) return false
-        val window = Minecraft.getInstance().window?.window ?: return false
+        if (keyCode.isUnknown || QuickBindPlanner.isSystemSuperOrPrintScreenKey(keyCode)) return false
+        val mc = Minecraft.getInstance()
+        if (!KeyConflictResolver.isWindowActiveAndFocused(mc)) return false
+        val window = mc.window?.window ?: return false
         if (window == 0L) return false
         return when (keyCode.type) {
             KeyInputType.KEYBOARD -> {
@@ -232,13 +359,23 @@ object RightAltRegistry {
     }
 
     fun getActiveCustomModifiersForKey(inputKey: InputConstants.Key): Set<KeyCode> {
-        if (inputKey == InputConstants.UNKNOWN) return emptySet()
+        if (inputKey == InputConstants.UNKNOWN || KeyConflictResolver.isSystemSuperOrPrintScreenInputKey(inputKey)) {
+            return emptySet()
+        }
+        if (!KeyConflictResolver.isWindowActiveAndFocused()) return emptySet()
         val mappings = KeyBindingIndex.getByKey(inputKey)
-        if (mappings.isEmpty()) return emptySet()
+        val externalEntries = ExternalBindRegistry.getByKey(inputKey)
+        if (mappings.isEmpty() && externalEntries.isEmpty()) return emptySet()
         val active = HashSet<KeyCode>()
         for (mapping in mappings) {
             val cm = getCustomModifier(mapping) ?: continue
             if (isKeyCodeDown(cm) && isCompatibleWithCurrentScreen(mapping)) {
+                active.add(cm)
+            }
+        }
+        for (entry in externalEntries) {
+            val cm = getCustomModifier(entry) ?: continue
+            if (isKeyCodeDown(cm) && isCompatibleWithCurrentScreen(entry)) {
                 active.add(cm)
             }
         }
@@ -263,6 +400,28 @@ object RightAltRegistry {
         return when (keyMapping.keyModifier) {
             KeyModifier.ALT -> isLeftAltDown()
             KeyModifier.CONTROL -> isLeftCtrlDown() || isRightCtrlDown()
+            else -> true
+        }
+    }
+
+    fun isModifierAndChordSatisfied(entry: ExternalBindEntry): Boolean {
+        val custom = getCustomModifier(entry)
+        if (custom != null) {
+            return isKeyCodeDown(custom)
+        }
+        val reqRight = getRequiredRightSideModifier(entry)
+        if (reqRight != null) {
+            return when (reqRight) {
+                KeyModifierType.RIGHT_ALT -> isRightAltDown()
+                KeyModifierType.RIGHT_SHIFT -> isRightShiftDown()
+                KeyModifierType.RIGHT_CONTROL -> isRightCtrlDown()
+                else -> true
+            }
+        }
+        return when (entry.standardModifier) {
+            KeyModifierType.ALT -> isLeftAltDown()
+            KeyModifierType.CONTROL -> isLeftCtrlDown() || isRightCtrlDown()
+            KeyModifierType.SHIFT -> isLeftShiftDown() || isRightShiftDown()
             else -> true
         }
     }
@@ -371,10 +530,9 @@ object RightAltRegistry {
         releasing: Boolean,
         matches: List<KeyMapping>
     ): List<KeyMapping> {
-        val activeExclusive = ExclusiveDispatchContext.activeMapping
-        if (activeExclusive != null) {
+        if (ExclusiveDispatchContext.isAnyActive()) {
             if (matches.isEmpty()) return matches
-            return matches.filter { it === activeExclusive }
+            return matches.filter { ExclusiveDispatchContext.isExplicitlyTargetedMapping(it) }
         }
         if (releasing || matches.isEmpty()) return matches
 
@@ -503,16 +661,46 @@ object RightAltRegistry {
         }
     }
 
+    fun externalEntryMatchesPhysicalModifier(entry: ExternalBindEntry, physicalModKey: InputConstants.Key): Boolean {
+        if (entry.isUnbound || entry.key == InputConstants.UNKNOWN || entry.key == physicalModKey) {
+            return false
+        }
+        val custom = getCustomModifier(entry)
+        if (custom != null) {
+            return when (physicalModKey.type) {
+                InputConstants.Type.KEYSYM -> custom.type == KeyInputType.KEYBOARD && custom.value == physicalModKey.value
+                InputConstants.Type.MOUSE -> custom.type == KeyInputType.MOUSE && custom.value == physicalModKey.value
+                InputConstants.Type.SCANCODE -> custom.type == KeyInputType.SCANCODE && custom.value == physicalModKey.value
+            }
+        }
+        if (physicalModKey.type != InputConstants.Type.KEYSYM) return false
+        val reqRight = getRequiredRightSideModifier(entry)
+        return when (physicalModKey.value) {
+            GLFW.GLFW_KEY_LEFT_ALT -> reqRight == null && entry.standardModifier == KeyModifierType.ALT
+            GLFW.GLFW_KEY_RIGHT_ALT -> reqRight == KeyModifierType.RIGHT_ALT
+            GLFW.GLFW_KEY_LEFT_SHIFT -> reqRight == null && entry.standardModifier == KeyModifierType.SHIFT
+            GLFW.GLFW_KEY_RIGHT_SHIFT -> reqRight == KeyModifierType.RIGHT_SHIFT ||
+                (reqRight == null && entry.standardModifier == KeyModifierType.SHIFT)
+            GLFW.GLFW_KEY_LEFT_CONTROL -> reqRight == null && entry.standardModifier == KeyModifierType.CONTROL
+            GLFW.GLFW_KEY_RIGHT_CONTROL -> reqRight == KeyModifierType.RIGHT_CONTROL ||
+                (reqRight == null && entry.standardModifier == KeyModifierType.CONTROL)
+            else -> false
+        }
+    }
+
     @JvmStatic
     fun hasActiveBindingsUsingPhysicalModifier(physicalModKey: InputConstants.Key, screen: Screen?): Boolean {
         if (physicalModKey == InputConstants.UNKNOWN) return false
         val currentStore = store ?: return false
-        val candidates = cachedModifierBindings
-        if (candidates.isEmpty()) return false
-        for (mapping in candidates) {
+        for (mapping in cachedModifierBindings) {
             if (currentStore.isIgnored(mapping.name)) continue
             if (!mappingMatchesPhysicalModifier(mapping, physicalModKey)) continue
             if (isCompatibleWithScreen(mapping, screen)) return true
+        }
+        for (entry in cachedModifierExternalEntries) {
+            if (currentStore.isIgnored(entry.id)) continue
+            if (!externalEntryMatchesPhysicalModifier(entry, physicalModKey)) continue
+            if (isCompatibleWithScreen(entry, screen)) return true
         }
         return false
     }
@@ -521,17 +709,38 @@ object RightAltRegistry {
         return isCompatibleWithScreen(mapping, Minecraft.getInstance().screen)
     }
 
+    fun isCompatibleWithCurrentScreen(entry: ExternalBindEntry): Boolean {
+        return isCompatibleWithScreen(entry, Minecraft.getInstance().screen)
+    }
+
     fun isCompatibleWithScreen(mapping: KeyMapping, screen: Screen?): Boolean {
         val mc = Minecraft.getInstance()
         return if (screen == null) {
             mapping.keyConflictContext != KeyConflictContext.GUI
         } else {
-            val isContainerCloseException = screen is AbstractContainerScreen<*> &&
-                screen.focused !is EditBox &&
+            val isExplicitInGameOverride = store?.getContextOverride(mapping.name) == ContextOverrideMode.IN_GAME
+            val isContainerCloseException = !isExplicitInGameOverride &&
+                screen is AbstractContainerScreen<*> &&
+                !ScreenTextFocusDetector.isTextInputFocused(screen) &&
                 mapping === mc.options.keyInventory
             isContainerCloseException ||
                 mapping.keyConflictContext != KeyConflictContext.IN_GAME ||
                 mapping.keyConflictContext.isActive
+        }
+    }
+
+    fun isCompatibleWithScreen(entry: ExternalBindEntry, screen: Screen?): Boolean {
+        val override = store?.getContextOverride(entry.id) ?: ContextOverrideMode.DEFAULT
+        val effectiveCtx = when (override) {
+            ContextOverrideMode.DEFAULT -> entry.defaultContext
+            ContextOverrideMode.UNIVERSAL -> KeyContextType.UNIVERSAL
+            ContextOverrideMode.IN_GAME -> KeyContextType.IN_GAME
+            ContextOverrideMode.GUI -> KeyContextType.GUI
+        }
+        return if (screen == null) {
+            effectiveCtx != KeyContextType.GUI
+        } else {
+            effectiveCtx != KeyContextType.IN_GAME
         }
     }
 }

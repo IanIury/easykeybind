@@ -18,4 +18,10 @@ public interface MinecraftAccessor {
 
     @Invoker("continueAttack")
     void easykeybind$continueAttack(boolean leftClick);
+
+    @Invoker("pickBlock")
+    void easykeybind$pickBlock();
+
+    @Invoker("handleKeybinds")
+    void easykeybind$handleKeybinds();
 }

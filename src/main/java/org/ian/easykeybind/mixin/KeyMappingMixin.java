@@ -6,6 +6,8 @@ import com.mojang.blaze3d.platform.InputConstants;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
 import net.minecraft.network.chat.Component;
+import net.neoforged.neoforge.client.settings.IKeyConflictContext;
+import net.neoforged.neoforge.client.settings.KeyConflictContext;
 import org.ian.easykeybind.client.ui.RadialKeybindScreen;
 import org.ian.easykeybind.platform.ExclusiveDispatchContext;
 import org.ian.easykeybind.platform.KeyBindingIndex;
@@ -35,12 +37,17 @@ public abstract class KeyMappingMixin {
         if (SimulatedKeyDispatcher.isInternalSetDownBypassActive(self)) {
             return false;
         }
+        if (SimulatedKeyDispatcher.isActiveIgnoredMapping(self)) {
+            return !value;
+        }
+        if (ExclusiveDispatchContext.isAnyActive()) {
+            return !ExclusiveDispatchContext.isMappingAllowed(self);
+        }
         if (value) {
-            KeyMapping activeExclusive = ExclusiveDispatchContext.getActiveMapping();
-            if (activeExclusive != null && self != activeExclusive) {
+            if (SimulatedKeyDispatcher.isSuppressedConflicting(self)) {
                 return true;
             }
-            if (SimulatedKeyDispatcher.isSuppressedConflicting(self)) {
+            if (KeyConflictResolver.INSTANCE.isMappingSuppressedUntilPhysicalRelease(self)) {
                 return true;
             }
             RadialKeybindScreen radial = KeyConflictResolver.INSTANCE.getActiveOrOpeningRadialScreen();
@@ -58,12 +65,37 @@ public abstract class KeyMappingMixin {
         if (SimulatedKeyDispatcher.isForcedDown(self)) {
             return true;
         }
+        if (KeyConflictResolver.INSTANCE.isSecondaryRadialHoldMapping(self)) {
+            return true;
+        }
         if (KeyConflictResolver.INSTANCE.isPendingSoloHoldMapping(self)) {
             return true;
         }
         RadialKeybindScreen radial = KeyConflictResolver.INSTANCE.getActiveOrOpeningRadialScreen();
         return (radial != null && radial.shouldPreserveHeldMouseMapping(self))
             || KeyConflictResolver.INSTANCE.shouldPreservePostCloseHeldMouseMapping(self);
+    }
+
+    @Inject(
+        method = "getKeyConflictContext()Lnet/neoforged/neoforge/client/settings/IKeyConflictContext;",
+        at = @At("HEAD"),
+        cancellable = true,
+        remap = false
+    )
+    private void easykeybind$onGetKeyConflictContext(CallbackInfoReturnable<IKeyConflictContext> cir) {
+        KeyMapping self = (KeyMapping) (Object) this;
+        IKeyConflictContext overridden = KeyConflictResolver.INSTANCE.getOverriddenConflictContext(self);
+        RadialKeybindScreen radial = KeyConflictResolver.INSTANCE.getActiveOrOpeningRadialScreen();
+        if (radial != null
+            && radial.getParentScreenOrNull() == null
+            && overridden != KeyConflictContext.GUI
+            && SimulatedKeyDispatcher.isActiveWorldIgnoredMapping(self)) {
+            cir.setReturnValue(KeyConflictContext.UNIVERSAL);
+            return;
+        }
+        if (overridden != null) {
+            cir.setReturnValue(overridden);
+        }
     }
 
     @WrapOperation(
@@ -85,6 +117,44 @@ public abstract class KeyMappingMixin {
             return;
         }
         original.call(instance, value);
+    }
+
+    @WrapOperation(
+        method = "releaseAll()V",
+        at = @At(
+            value = "INVOKE",
+            target = "Lnet/minecraft/client/KeyMapping;release()V"
+        )
+    )
+    private static void easykeybind$wrapReleaseAllRelease(
+        KeyMapping instance,
+        Operation<Void> original
+    ) {
+        if (KeyConflictResolver.INSTANCE.getActiveOrOpeningRadialScreen() != null
+            && SimulatedKeyDispatcher.shouldPreserveInReleaseAll(instance)) {
+            return;
+        }
+        original.call(instance);
+    }
+
+    @Inject(method = "release()V", at = @At("HEAD"), cancellable = true)
+    private void easykeybind$onReleaseHead(CallbackInfo ci) {
+        KeyMapping self = (KeyMapping) (Object) this;
+        if (SimulatedKeyDispatcher.isInternalSetDownBypassActive(self)) {
+            return;
+        }
+        if (SimulatedKeyDispatcher.isActiveIgnoredMapping(self)
+            || SimulatedKeyDispatcher.isForcedDown(self)
+            || KeyConflictResolver.INSTANCE.isSecondaryRadialHoldMapping(self)
+            || KeyConflictResolver.INSTANCE.isPendingSoloHoldMapping(self)
+            || KeyConflictResolver.INSTANCE.shouldPreservePostCloseHeldMouseMapping(self)) {
+            ci.cancel();
+            return;
+        }
+        RadialKeybindScreen radial = KeyConflictResolver.INSTANCE.getActiveOrOpeningRadialScreen();
+        if (radial != null && radial.shouldPreserveHeldMouseMapping(self)) {
+            ci.cancel();
+        }
     }
 
     @WrapOperation(
@@ -111,6 +181,9 @@ public abstract class KeyMappingMixin {
         cancellable = true
     )
     private static void easykeybind$onSetHead(InputConstants.Key key, boolean held, CallbackInfo ci) {
+        if (ExclusiveDispatchContext.isAnyActive()) {
+            return;
+        }
         if (held && KeyConflictResolver.INSTANCE.isKeySuppressedDuringCloseTransition(key)) {
             ci.cancel();
             return;
@@ -127,10 +200,14 @@ public abstract class KeyMappingMixin {
             return;
         }
         if (radial != null) {
-            if ((!KeyConflictResolver.INSTANCE.isAllowedMovementInputKey(key)
+            if (radial.isTriggeredByInputKey(key)) {
+                ci.cancel();
+                return;
+            }
+            if (!radial.allowsSecondaryKeyPassThrough()
+                && !KeyConflictResolver.INSTANCE.isAllowedMovementInputKey(key)
                 && !radial.isCombatGameplayMouseKey(key)
-                && !radial.shouldPreserveHeldMouseButton(key))
-                || radial.isTriggeredByInputKey(key)) {
+                && !radial.shouldPreserveHeldMouseButton(key)) {
                 ci.cancel();
             }
         }
@@ -147,9 +224,30 @@ public abstract class KeyMappingMixin {
     @Inject(method = "isDown()Z", at = @At("HEAD"), cancellable = true)
     private void easykeybind$onIsDown(CallbackInfoReturnable<Boolean> cir) {
         KeyMapping self = (KeyMapping) (Object) this;
-        KeyMapping activeExclusive = ExclusiveDispatchContext.getActiveMapping();
-        if (activeExclusive != null && self != activeExclusive) {
+        if (KeyConflictResolver.INSTANCE.isMappingSuppressedUntilPhysicalRelease(self)) {
             cir.setReturnValue(false);
+            return;
+        }
+        if (SimulatedKeyDispatcher.isActiveWorldIgnoredMapping(self)
+            && !ExclusiveDispatchContext.isStrictExclusive()) {
+            cir.setReturnValue(true);
+            return;
+        }
+        if (ExclusiveDispatchContext.isAnyActive()) {
+            if (!ExclusiveDispatchContext.isMappingAllowed(self)) {
+                if (!ExclusiveDispatchContext.isStrictExclusive()
+                    && !ExclusiveDispatchContext.sharesPhysicalKeyWithAnyActive(self)
+                    && (SimulatedKeyDispatcher.isActiveIgnoredMapping(self)
+                        || KeyConflictResolver.INSTANCE.isSecondaryRadialHoldMapping(self))) {
+                    cir.setReturnValue(true);
+                    return;
+                }
+                cir.setReturnValue(false);
+                return;
+            }
+        }
+        if (SimulatedKeyDispatcher.isActiveIgnoredMapping(self)) {
+            cir.setReturnValue(true);
             return;
         }
         if (KeyConflictResolver.INSTANCE.isKeySuppressedDuringCloseTransition(self.getKey())) {
@@ -176,7 +274,8 @@ public abstract class KeyMappingMixin {
         }
         if ((radial != null && radial.shouldPreserveHeldMouseMapping(self))
             || KeyConflictResolver.INSTANCE.shouldPreservePostCloseHeldMouseMapping(self)
-            || KeyConflictResolver.INSTANCE.isPendingSoloHoldMapping(self)) {
+            || KeyConflictResolver.INSTANCE.isPendingSoloHoldMapping(self)
+            || KeyConflictResolver.INSTANCE.isSecondaryRadialHoldMapping(self)) {
             cir.setReturnValue(true);
         }
     }
@@ -184,9 +283,17 @@ public abstract class KeyMappingMixin {
     @Inject(method = "consumeClick()Z", at = @At("HEAD"), cancellable = true)
     private void easykeybind$onConsumeClick(CallbackInfoReturnable<Boolean> cir) {
         KeyMapping self = (KeyMapping) (Object) this;
-        KeyMapping activeExclusive = ExclusiveDispatchContext.getActiveMapping();
-        if (activeExclusive != null && self != activeExclusive) {
+        if (KeyConflictResolver.INSTANCE.isMappingSuppressedUntilPhysicalRelease(self)) {
             cir.setReturnValue(false);
+            return;
+        }
+        boolean exclusiveActive = ExclusiveDispatchContext.isAnyActive();
+        boolean exclusiveAllowed = exclusiveActive && ExclusiveDispatchContext.isMappingAllowed(self);
+        if (exclusiveActive && !exclusiveAllowed) {
+            cir.setReturnValue(false);
+            return;
+        }
+        if (SimulatedKeyDispatcher.isActiveIgnoredMapping(self)) {
             return;
         }
         if (KeyConflictResolver.INSTANCE.isKeySuppressedDuringCloseTransition(self.getKey())) {
@@ -202,7 +309,7 @@ public abstract class KeyMappingMixin {
             cir.setReturnValue(false);
             return;
         }
-        if (self == activeExclusive || SimulatedKeyDispatcher.isForcedDown(self)) {
+        if (exclusiveAllowed || SimulatedKeyDispatcher.isForcedDown(self)) {
             return;
         }
         if (KeyConflictResolver.INSTANCE.isPendingSoloReleaseKey(self.getKey())) {
@@ -218,12 +325,12 @@ public abstract class KeyMappingMixin {
     @Inject(method = "matches(II)Z", at = @At("HEAD"), cancellable = true)
     private void easykeybind$onMatches(int keysym, int scancode, CallbackInfoReturnable<Boolean> cir) {
         KeyMapping self = (KeyMapping) (Object) this;
-        KeyMapping activeExclusive = ExclusiveDispatchContext.getActiveMapping();
-        if (activeExclusive != null && self != activeExclusive) {
+        if (ExclusiveDispatchContext.isAnyActive() && !ExclusiveDispatchContext.isMappingAllowed(self)) {
             cir.setReturnValue(false);
             return;
         }
-        if (SimulatedKeyDispatcher.isSuppressedConflicting(self)) {
+        if (SimulatedKeyDispatcher.isSuppressedConflicting(self)
+            || KeyConflictResolver.INSTANCE.isMappingSuppressedUntilPhysicalRelease(self)) {
             cir.setReturnValue(false);
         }
     }
@@ -231,12 +338,12 @@ public abstract class KeyMappingMixin {
     @Inject(method = "matchesMouse(I)Z", at = @At("HEAD"), cancellable = true)
     private void easykeybind$onMatchesMouse(int button, CallbackInfoReturnable<Boolean> cir) {
         KeyMapping self = (KeyMapping) (Object) this;
-        KeyMapping activeExclusive = ExclusiveDispatchContext.getActiveMapping();
-        if (activeExclusive != null && self != activeExclusive) {
+        if (ExclusiveDispatchContext.isAnyActive() && !ExclusiveDispatchContext.isMappingAllowed(self)) {
             cir.setReturnValue(false);
             return;
         }
-        if (SimulatedKeyDispatcher.isSuppressedConflicting(self)) {
+        if (SimulatedKeyDispatcher.isSuppressedConflicting(self)
+            || KeyConflictResolver.INSTANCE.isMappingSuppressedUntilPhysicalRelease(self)) {
             cir.setReturnValue(false);
         }
     }
@@ -255,6 +362,8 @@ public abstract class KeyMappingMixin {
         SimulatedKeyDispatcher.reapplyOnSetAll();
         RadialKeybindScreen radial = KeyConflictResolver.INSTANCE.getActiveOrOpeningRadialScreen();
         if (radial != null) {
+            KeyConflictResolver.INSTANCE.resyncMovementKeys();
+            KeyConflictResolver.INSTANCE.resyncSecondaryHeldKeysIfRadialOpen();
             radial.restorePreHeldMouseMappings();
         } else {
             KeyConflictResolver.INSTANCE.restorePostCloseHeldMouseButtonsIfAny();
@@ -267,6 +376,8 @@ public abstract class KeyMappingMixin {
         SimulatedKeyDispatcher.reapplyOnSetAll();
         RadialKeybindScreen radial = KeyConflictResolver.INSTANCE.getActiveOrOpeningRadialScreen();
         if (radial != null) {
+            KeyConflictResolver.INSTANCE.resyncMovementKeys();
+            KeyConflictResolver.INSTANCE.resyncSecondaryHeldKeysIfRadialOpen();
             radial.restorePreHeldMouseMappings();
         } else {
             KeyConflictResolver.INSTANCE.restorePostCloseHeldMouseButtonsIfAny();

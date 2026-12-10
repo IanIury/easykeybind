@@ -5,17 +5,56 @@ import org.ian.easykeybind.core.conflict.ConflictDetector
 import org.ian.easykeybind.core.conflict.QuickBindPlanner
 import org.ian.easykeybind.core.conflict.RadialMouseHoldTracker
 import org.ian.easykeybind.core.conflict.RememberChoiceTracker
+import org.ian.easykeybind.core.conflict.SmartRuleEvaluator
+import org.ian.easykeybind.core.conflict.SuppressedModScreenMatcher
+import org.ian.easykeybind.core.conflict.TargetMatcher
 import org.ian.easykeybind.core.keyboard.KeyboardLayout
 import org.ian.easykeybind.core.keyboard.VirtualKeyStatus
 import org.ian.easykeybind.core.keyboard.VirtualKeyboardState
+import org.ian.easykeybind.core.model.ActionGroupDefinition
+import org.ian.easykeybind.core.model.BlockCheckMode
+import org.ian.easykeybind.core.model.BlockDescriptor
+import org.ian.easykeybind.core.model.ConditionType
+import org.ian.easykeybind.core.model.ContextOverrideMode
+import org.ian.easykeybind.core.model.EffectDescriptor
+import org.ian.easykeybind.core.model.EntityCheckMode
+import org.ian.easykeybind.core.model.EntityDescriptor
+import org.ian.easykeybind.core.model.FirstRunPresetChoice
+import org.ian.easykeybind.core.model.HandFilter
+import org.ian.easykeybind.core.model.IgnoreExecutionTiming
+import org.ian.easykeybind.core.model.InventoryScope
+import org.ian.easykeybind.core.model.ItemDescriptor
 import org.ian.easykeybind.core.model.KeyBindingSnapshot
 import org.ian.easykeybind.core.model.KeyCode
 import org.ian.easykeybind.core.model.KeyContextType
 import org.ian.easykeybind.core.model.KeyInputType
 import org.ian.easykeybind.core.model.KeyModifierType
 import org.ian.easykeybind.core.model.ModifierFilter
+import org.ian.easykeybind.core.model.PlayerRuleContext
+import org.ian.easykeybind.core.model.PlayerStateSnapshot
+import org.ian.easykeybind.core.model.RadialEntry
+import org.ian.easykeybind.core.model.RuleGroup
+import org.ian.easykeybind.core.model.RuleScope
+import org.ian.easykeybind.core.model.ScreenDescriptor
+import org.ian.easykeybind.core.model.SmartRuleCondition
 import org.ian.easykeybind.core.model.VirtualInputId
+import org.ian.easykeybind.core.model.VisibilityCondition
+import org.ian.easykeybind.core.radial.ActionGroupResolver
 import org.ian.easykeybind.core.radial.RadialGeometry
+import org.ian.easykeybind.core.radial.RadialScrollTarget
+import org.ian.easykeybind.core.radial.RadialScrollTargetKind
+import org.ian.easykeybind.core.radial.RadialSliceOrderHelper
+import org.ian.easykeybind.core.theme.BuiltInThemes
+import org.ian.easykeybind.core.theme.ThemeBorderStyle
+import org.ian.easykeybind.core.theme.ThemeColorUtils
+import org.ian.easykeybind.core.theme.ThemeCustomizationState
+import org.ian.easykeybind.core.theme.ThemeParticleDensity
+import org.ian.easykeybind.core.theme.ThemeParticleEffect
+import org.ian.easykeybind.core.theme.ThemeRepository
+import org.ian.easykeybind.core.theme.ThemeTemplateGenerator
+import org.ian.easykeybind.core.theme.UiThemeDto
+import org.ian.easykeybind.core.theme.UiThemeProfile
+import java.nio.ByteBuffer
 import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -792,12 +831,15 @@ class CoreLogicTest {
     }
 
     @Test
-    fun `auto-ignores combinations between core vanilla keys while keeping non-vanilla combos active`() {
+    fun `auto-ignores combinations exclusively for essential movement keys while keeping non-movement and toolbar binds active`() {
         val tempDir = Files.createTempDirectory("easykeybind-vanilla-combo-test")
         try {
             val lShift = KeyCode(KeyInputType.KEYBOARD, 340, "key.keyboard.left.shift", "Left Shift")
             val lCtrl = KeyCode(KeyInputType.KEYBOARD, 341, "key.keyboard.left.control", "Left Control")
             val keyW = KeyCode(KeyInputType.KEYBOARD, 87, "key.keyboard.w", "W")
+            val keySpace = KeyCode(KeyInputType.KEYBOARD, 32, "key.keyboard.space", "Space")
+            val keyC = KeyCode(KeyInputType.KEYBOARD, 67, "key.keyboard.c", "C")
+            val keyX = KeyCode(KeyInputType.KEYBOARD, 88, "key.keyboard.x", "X")
             val lmb = KeyCode(KeyInputType.MOUSE, 0, "key.mouse.left", "Left Button")
             val keyJ = KeyCode(KeyInputType.KEYBOARD, 74, "key.keyboard.j", "J")
 
@@ -805,14 +847,21 @@ class CoreLogicTest {
                 binding("key.sneak", key = lShift, modifier = KeyModifierType.NONE),
                 binding("key.sprint", key = lCtrl, modifier = KeyModifierType.NONE),
                 binding("key.forward", key = keyW, modifier = KeyModifierType.NONE),
+                binding("key.jump", key = keySpace, modifier = KeyModifierType.NONE),
                 binding("key.attack", key = lmb, modifier = KeyModifierType.NONE),
-                // Combinations between two core vanilla keys -> auto-ignored
+                binding("key.saveToolbarActivator", key = keyC, modifier = KeyModifierType.NONE),
+                binding("key.loadToolbarActivator", key = keyX, modifier = KeyModifierType.NONE),
+                // Combinations between two essential movement keys -> auto-ignored with ALWAYS_ON_PRESS
+                binding("key.mod.shift_w", key = keyW, modifier = KeyModifierType.SHIFT),
+                binding("key.mod.ctrl_w", key = keyW, modifier = KeyModifierType.CONTROL),
+                binding("key.mod.space_w_chord", key = keyW, modifier = KeyModifierType.NONE).copy(customModifier = keySpace),
+                // Non-movement vanilla keys (LMB, C, X) -> NOT propagated to mod binds
                 binding("key.mod.shift_lmb", key = lmb, modifier = KeyModifierType.SHIFT),
-                binding("key.mod.ctrl_lmb", key = lmb, modifier = KeyModifierType.CONTROL),
-                binding("key.mod.w_lmb_chord", key = lmb, modifier = KeyModifierType.NONE).copy(customModifier = keyW),
-                // Alt is NOT bound to any CORE_VANILLA_TRIGGER -> NOT auto-ignored
-                binding("key.mod.alt_lmb", key = lmb, modifier = KeyModifierType.ALT),
-                // Shift + J: J is NOT a core vanilla key -> NOT auto-ignored
+                binding("key.mod.c_action", key = keyC, modifier = KeyModifierType.NONE),
+                binding("key.mod.x_action", key = keyX, modifier = KeyModifierType.NONE),
+                // Alt is NOT bound to any movement trigger -> NOT auto-ignored
+                binding("key.mod.alt_w", key = keyW, modifier = KeyModifierType.ALT),
+                // Shift + J: J is NOT a movement key -> NOT auto-ignored
                 binding("key.mod.shift_j", key = keyJ, modifier = KeyModifierType.SHIFT)
             )
 
@@ -821,13 +870,16 @@ class CoreLogicTest {
             store.applyAutoIgnoreRules(bindings)
 
             assertFalse(store.isIgnored(KeybindConfigStore.MOD_OPEN_MANAGER_KEY_ID))
-            assertTrue(store.isIgnored("key.mod.shift_lmb"))
-            assertTrue(store.isIgnored("key.mod.ctrl_lmb"))
-            assertTrue(store.isIgnored("key.mod.w_lmb_chord"))
-            assertFalse(store.isIgnored("key.mod.alt_lmb"))
+            assertTrue(store.isIgnored("key.mod.shift_w"))
+            assertTrue(store.isIgnored("key.mod.ctrl_w"))
+            assertTrue(store.isIgnored("key.mod.space_w_chord"))
+            assertFalse(store.isIgnored("key.mod.shift_lmb"))
+            assertFalse(store.isIgnored("key.mod.c_action"))
+            assertFalse(store.isIgnored("key.mod.x_action"))
+            assertFalse(store.isIgnored("key.mod.alt_w"))
             assertFalse(store.isIgnored("key.mod.shift_j"))
 
-            // Even if Open Keybind Manager shares a key with a CORE_VANILLA_TRIGGER (e.g. W), it is never auto-ignored
+            // Even if Open Keybind Manager shares a key with a movement trigger (e.g. W), it is never auto-ignored
             val openManagerOnW = listOf(
                 binding("key.forward", key = keyW, modifier = KeyModifierType.NONE),
                 binding(KeybindConfigStore.MOD_OPEN_MANAGER_KEY_ID, key = keyW, modifier = KeyModifierType.NONE)
@@ -852,13 +904,13 @@ class CoreLogicTest {
                 commandConflict.conflictingBindings.map { it.id }.toSet()
             )
 
-            // Manual unignore on Shift + LMB is honored across future reloads
-            store.setIgnored("key.mod.shift_lmb", false)
+            // Manual unignore on Shift + W is honored across future reloads
+            store.setIgnored("key.mod.shift_w", false)
             val reloaded = KeybindConfigStore(tempDir)
             reloaded.load()
             reloaded.applyAutoIgnoreRules(bindings)
-            assertFalse(reloaded.isIgnored("key.mod.shift_lmb"))
-            assertTrue(reloaded.isIgnored("key.mod.ctrl_lmb"))
+            assertFalse(reloaded.isIgnored("key.mod.shift_w"))
+            assertTrue(reloaded.isIgnored("key.mod.ctrl_w"))
         } finally {
             tempDir.toFile().deleteRecursively()
         }
@@ -1006,22 +1058,22 @@ class CoreLogicTest {
     }
 
     @Test
-    fun `remember choice pre-selects saved slice, executes on double-tap within 280ms, and disables both when OFF`() {
+    fun `remember choice defaults ON, pre-selects saved slice or center, executes on double-tap within 280ms, and disables both when OFF`() {
         val tempDir = Files.createTempDirectory("easykeybind-remember-choice-test")
         try {
             val store = KeybindConfigStore(tempDir)
             store.load()
-            assertFalse(store.isRememberChoice())
-
-            assertTrue(store.toggleRememberChoice())
             assertTrue(store.isRememberChoice())
+
+            assertFalse(store.toggleRememberChoice())
+            assertFalse(store.isRememberChoice())
 
             val reloaded = KeybindConfigStore(tempDir)
             reloaded.load()
-            assertTrue(reloaded.isRememberChoice())
+            assertFalse(reloaded.isRememberChoice())
 
             reloaded.resetAllToDefaults(emptyList())
-            assertFalse(reloaded.isRememberChoice())
+            assertTrue(reloaded.isRememberChoice())
 
             // Pre-selection ON vs OFF
             assertEquals(
@@ -1090,6 +1142,71 @@ class CoreLogicTest {
                     sliceCount = 3,
                     openTimestampMs = 1000L,
                     nowMs = 1050L
+                )
+            )
+
+            // Unified targets with Main Center (__CENTER_IGNORED__) and Satellite Center (__SATELLITE_CENTER_IGNORED__)
+            val targets = RadialGeometry.buildUnifiedScrollTargets(
+                mainCount = 3,
+                includeMainCenter = true,
+                satelliteCount = 2,
+                includeSatelliteCenter = true
+            )
+            // Index 3 = MAIN_CENTER, Index 6 = SATELLITE_CENTER
+            assertEquals(
+                3,
+                RememberChoiceTracker.resolveRememberedTargetIndex(
+                    rememberChoiceEnabled = true,
+                    rememberedChoiceId = RememberChoiceTracker.CENTER_IGNORED_CHOICE_ID,
+                    targets = targets
+                )
+            )
+            assertEquals(
+                6,
+                RememberChoiceTracker.resolveRememberedTargetIndex(
+                    rememberChoiceEnabled = true,
+                    rememberedChoiceId = RememberChoiceTracker.SATELLITE_CENTER_IGNORED_CHOICE_ID,
+                    targets = targets
+                )
+            )
+            assertEquals(
+                RadialScrollTarget(RadialScrollTargetKind.MAIN_CENTER),
+                RememberChoiceTracker.resolveDoubleTapTarget(
+                    rememberChoiceEnabled = true,
+                    rememberedChoiceId = RememberChoiceTracker.CENTER_IGNORED_CHOICE_ID,
+                    targets = targets,
+                    openTimestampMs = 1000L,
+                    nowMs = 1200L
+                )
+            )
+            assertEquals(
+                RadialScrollTarget(RadialScrollTargetKind.SATELLITE_CENTER),
+                RememberChoiceTracker.resolveRetriggerTarget(
+                    rememberChoiceEnabled = true,
+                    rememberedChoiceId = RememberChoiceTracker.SATELLITE_CENTER_IGNORED_CHOICE_ID,
+                    explicitTarget = null,
+                    targets = targets
+                )
+            )
+            // Disabled or no center target available -> null
+            assertNull(
+                RememberChoiceTracker.resolveRememberedTargetIndex(
+                    rememberChoiceEnabled = false,
+                    rememberedChoiceId = RememberChoiceTracker.CENTER_IGNORED_CHOICE_ID,
+                    targets = targets
+                )
+            )
+            val targetsNoCenter = RadialGeometry.buildUnifiedScrollTargets(
+                mainCount = 3,
+                includeMainCenter = false,
+                satelliteCount = 2,
+                includeSatelliteCenter = false
+            )
+            assertNull(
+                RememberChoiceTracker.resolveRememberedTargetIndex(
+                    rememberChoiceEnabled = true,
+                    rememberedChoiceId = RememberChoiceTracker.CENTER_IGNORED_CHOICE_ID,
+                    targets = targetsNoCenter
                 )
             )
         } finally {
@@ -1761,5 +1878,2676 @@ class CoreLogicTest {
         assertEquals(0, VirtualKeyboardState.countConflictingKeys(ModifierFilter(KeyModifierType.SHIFT), allBindings))
         assertEquals(1, VirtualKeyboardState.countConflictingKeys(ModifierFilter(KeyModifierType.NONE, customKey = keyM), allBindings))
     }
+
+    @Test
+    fun `prioritizes custom key chord R+L over ignored or solo actions on L and collects ignored triggers`() {
+        val keyL = KeyCode(KeyInputType.KEYBOARD, 76, "key.keyboard.l", "L")
+        val allBindings = listOf(
+            // L has an ignored solo action + a regular solo action
+            binding("key.solo.l_ignored", key = keyL, modifier = KeyModifierType.NONE, ignored = true)
+                .copy(ignoreTiming = IgnoreExecutionTiming.ON_OPEN),
+            binding("key.solo.l_active", key = keyL, modifier = KeyModifierType.NONE, ignored = false),
+            // R + L has 1 active custom chord
+            binding("key.chord.rl_action", key = keyL, modifier = KeyModifierType.NONE, ignored = false)
+                .copy(customModifier = keyR),
+            // Plus a GUI-only R + L chord (incompatible in-game)
+            binding("key.chord.rl_gui", key = keyL, modifier = KeyModifierType.NONE, context = KeyContextType.GUI, ignored = false)
+                .copy(customModifier = keyR)
+        )
+
+        val match = ConflictDetector.findCustomChordPriorityMatch(
+            pressedKey = keyL,
+            allBindings = allBindings,
+            screenAllowsExecution = true,
+            isScreenOpen = false,
+            activeCustomModifiers = setOf(keyR)
+        )
+        assertNotNull(match)
+        assertEquals(keyR, match.customModifier)
+        assertEquals(listOf("key.chord.rl_action"), match.nonIgnoredBindings.map { it.id })
+        assertTrue(match.ignoredBindings.isEmpty())
+
+        // If R + L also has 2 conflicting chords + 1 ignored chord on R+L, both non-ignored and ignored are partitioned accurately
+        val multiChordBindings = allBindings + listOf(
+            binding("key.chord.rl_action2", key = keyL, modifier = KeyModifierType.NONE, ignored = false)
+                .copy(customModifier = keyR),
+            binding("key.chord.rl_ignored", key = keyL, modifier = KeyModifierType.NONE, ignored = true)
+                .copy(customModifier = keyR, ignoreTiming = IgnoreExecutionTiming.ON_CLOSE)
+        )
+        val multiMatch = ConflictDetector.findCustomChordPriorityMatch(
+            pressedKey = keyL,
+            allBindings = multiChordBindings,
+            screenAllowsExecution = true,
+            isScreenOpen = false,
+            activeCustomModifiers = setOf(keyR)
+        )
+        assertNotNull(multiMatch)
+        assertEquals(listOf("key.chord.rl_action", "key.chord.rl_action2"), multiMatch.nonIgnoredBindings.map { it.id })
+        assertEquals(listOf("key.chord.rl_ignored"), multiMatch.ignoredBindings.map { it.id })
+
+        // collectEligibleIgnoredBindings on plain L collects ONLY plain ignored bindings, never chorded ones
+        val eligiblePlain = ConflictDetector.collectEligibleIgnoredBindings(
+            pressedKey = keyL,
+            activeModifier = KeyModifierType.NONE,
+            allBindings = multiChordBindings,
+            isScreenOpen = false,
+            activeCustomModifier = null
+        )
+        assertEquals(listOf("key.solo.l_ignored"), eligiblePlain.map { it.id })
+
+        // collectEligibleIgnoredBindings on R + L collects ONLY R+L ignored bindings
+        val eligibleChord = ConflictDetector.collectEligibleIgnoredBindings(
+            pressedKey = keyL,
+            activeModifier = KeyModifierType.NONE,
+            allBindings = multiChordBindings,
+            isScreenOpen = false,
+            activeCustomModifier = keyR
+        )
+        assertEquals(listOf("key.chord.rl_ignored"), eligibleChord.map { it.id })
+    }
+
+    @Test
+    fun `persists ignore timings, context overrides, selected preset profile, and preset files safely`() {
+        val tempDir = Files.createTempDirectory("easykeybind-presets-test")
+        try {
+            val store = KeybindConfigStore(tempDir)
+            store.load()
+
+            // Default state checks
+            assertEquals(FirstRunPresetChoice.NONE, store.getSelectedPresetProfile())
+            assertEquals(IgnoreExecutionTiming.BEFORE_OPEN, store.getIgnoreTiming("key.mod.test"))
+            assertEquals(ContextOverrideMode.DEFAULT, store.getContextOverride("key.mod.test"))
+
+            // Ignore timings & context overrides & first-run choice
+            store.setIgnoredWithTiming("key.mod.test", ignored = true, timing = IgnoreExecutionTiming.ON_OPEN)
+            store.setContextOverride("key.mod.test", ContextOverrideMode.IN_GAME)
+            store.setSelectedPresetProfile(FirstRunPresetChoice.RECOMMENDED)
+
+            val reloaded = KeybindConfigStore(tempDir)
+            reloaded.load()
+            assertTrue(reloaded.isIgnored("key.mod.test"))
+            assertEquals(IgnoreExecutionTiming.ON_OPEN, reloaded.getIgnoreTiming("key.mod.test"))
+            assertEquals(ContextOverrideMode.IN_GAME, reloaded.getContextOverride("key.mod.test"))
+            assertEquals(FirstRunPresetChoice.RECOMMENDED, reloaded.getSelectedPresetProfile())
+
+            // Save, list, export, parse, and delete preset files
+            val snapshotList = listOf(
+                binding("key.mod.test", key = keyR, modifier = KeyModifierType.NONE, ignored = true)
+                    .copy(contextOverride = ContextOverrideMode.IN_GAME, ignoreTiming = IgnoreExecutionTiming.ON_OPEN)
+            )
+            val doc = reloaded.buildPresetDocument("My Combat Setup", snapshotList, "Test preset")
+            val savedName = reloaded.savePresetFile("My Combat Setup", doc)
+            assertTrue(savedName in reloaded.listPresetNames())
+
+            val loadedDoc = reloaded.loadPresetFile(savedName)
+            assertNotNull(loadedDoc)
+            assertEquals("My Combat Setup", loadedDoc.name)
+            assertEquals("IN_GAME", loadedDoc.contextOverrides["key.mod.test"])
+            assertEquals("ON_OPEN", loadedDoc.ignoreTimings["key.mod.test"])
+
+            val json = reloaded.exportPresetToJson(loadedDoc)
+            val parsedJson = reloaded.parsePresetFromJson(json)
+            assertNotNull(parsedJson)
+            assertEquals(loadedDoc.contextOverrides, parsedJson.contextOverrides)
+
+            assertTrue(reloaded.deletePresetFile(savedName))
+            assertFalse(savedName in reloaded.listPresetNames())
+
+            // Unknown mod IDs in preset contextOverrides / ignores are safely skipped when knownIds is provided
+            reloaded.applyContextOverridesBatch(
+                overrides = mapOf(
+                    "key.known.one" to ContextOverrideMode.GUI,
+                    "key.uninstalled_mod.missing" to ContextOverrideMode.UNIVERSAL
+                ),
+                replaceExisting = false,
+                knownIds = setOf("key.known.one")
+            )
+            assertEquals(ContextOverrideMode.GUI, reloaded.getContextOverride("key.known.one"))
+            assertEquals(ContextOverrideMode.DEFAULT, reloaded.getContextOverride("key.uninstalled_mod.missing"))
+
+            // Built-in recommended_preset.json parses cleanly
+            val recStream = KeybindConfigStore::class.java.getResourceAsStream("/assets/easykeybind/presets/recommended_preset.json")
+            assertNotNull(recStream, "recommended_preset.json resource must exist on classpath")
+            val recDoc = recStream.bufferedReader().use { reloaded.parsePresetFromJson(it.readText()) }
+            assertNotNull(recDoc)
+            assertEquals("Recommended Preset", recDoc.name)
+            assertFalse(recDoc.replaceBinds)
+            assertTrue(recDoc.replaceContextOverrides)
+            assertTrue(recDoc.replaceIgnored)
+            assertTrue(recDoc.replaceSmartRules)
+            assertEquals(true, recDoc.autoGroupSameModDefaultKey)
+            assertTrue(recDoc.contextOverrides.isNotEmpty())
+            assertTrue(recDoc.modContextOverrides.isEmpty())
+            assertEquals("IN_GAME", recDoc.contextOverrides["key.punchy.inspect"])
+            assertEquals("IN_GAME", recDoc.contextOverrides["keybinds.combat_roll.roll"])
+            assertEquals("IN_GAME", recDoc.contextOverrides["iris.keybind.toggleShaders"])
+            assertEquals("GUI", recDoc.contextOverrides["key.emi.view_recipes"])
+            assertTrue("key.tacz.reload.desc" in recDoc.smartRules)
+            assertTrue("group:AUTO:MAIN:NONE:KEYBOARD:86|tacz|KEYBOARD:86:NONE" in recDoc.smartRules)
+            assertTrue("key.toms_storage.open_terminal" in recDoc.smartRules)
+
+            val dismountRule = recDoc.smartRules["key.immersive_aircraft.dismount"]?.toCondition()
+            assertNotNull(dismountRule)
+            assertEquals(1, dismountRule.groups.size)
+            assertEquals(RuleScope.IN_GAME, dismountRule.groups[0].scope)
+            assertEquals(ConditionType.RIDING_ENTITY, dismountRule.groups[0].conditions[0].type)
+            assertEquals(listOf("#immersive_aircraft"), dismountRule.groups[0].conditions[0].targets)
+
+            val backpackRule = recDoc.smartRules["key.sophisticatedbackpacks.open_backpack"]?.toCondition()
+            assertNotNull(backpackRule)
+            assertEquals(3, backpackRule.groups.size)
+            // Group 1 (IN_GAME): player has backpack in inventory or Curios
+            assertTrue(
+                SmartRuleEvaluator.evaluate(
+                    backpackRule,
+                    PlayerRuleContext(
+                        isScreenOpen = false,
+                        curiosItems = listOf(ItemDescriptor("sophisticatedbackpacks:backpack", "sophisticatedbackpacks"))
+                    )
+                )
+            )
+            assertFalse(
+                SmartRuleEvaluator.evaluate(
+                    backpackRule,
+                    PlayerRuleContext(isScreenOpen = false)
+                )
+            )
+            // Group 2 (GUI): inside a Sophisticated Backpacks GUI screen
+            assertTrue(
+                SmartRuleEvaluator.evaluate(
+                    backpackRule,
+                    PlayerRuleContext(
+                        isScreenOpen = true,
+                        currentScreen = ScreenDescriptor(
+                            "net.p3pp3rf1y.sophisticatedbackpacks.client.gui.BackpackScreen",
+                            "BackpackScreen",
+                            "sophisticatedbackpacks"
+                        )
+                    )
+                )
+            )
+            // Group 3 (GUI): hovering a Sophisticated Backpacks item in another inventory GUI
+            assertTrue(
+                SmartRuleEvaluator.evaluate(
+                    backpackRule,
+                    PlayerRuleContext(
+                        isScreenOpen = true,
+                        currentScreen = ScreenDescriptor(
+                            "net.minecraft.client.gui.screens.inventory.InventoryScreen",
+                            "InventoryScreen",
+                            "minecraft"
+                        ),
+                        hoveredSlotItem = ItemDescriptor("sophisticatedbackpacks:iron_backpack", "sophisticatedbackpacks")
+                    )
+                )
+            )
+            // GUI without backpack screen and not hovering a backpack item -> hidden
+            assertFalse(
+                SmartRuleEvaluator.evaluate(
+                    backpackRule,
+                    PlayerRuleContext(
+                        isScreenOpen = true,
+                        currentScreen = ScreenDescriptor(
+                            "net.minecraft.client.gui.screens.inventory.InventoryScreen",
+                            "InventoryScreen",
+                            "minecraft"
+                        ),
+                        hoveredSlotItem = ItemDescriptor("minecraft:stone", "minecraft")
+                    )
+                )
+            )
+        } finally {
+            tempDir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `target matcher supports vanilla, modid, tags, exact ids, and screen classes`() {
+        val vanillaSword = ItemDescriptor("minecraft:diamond_sword", "minecraft", setOf("minecraft:swords", "c:tools"))
+        val taczGun = ItemDescriptor("tacz:modern_kinetic_gun", "tacz", setOf("tacz:guns"))
+
+        assertTrue(TargetMatcher.matchesItemToken(vanillaSword, "#vanilla"))
+        assertFalse(TargetMatcher.matchesItemToken(taczGun, "#vanilla"))
+        assertTrue(TargetMatcher.matchesItemToken(taczGun, "#tacz"))
+        assertTrue(TargetMatcher.matchesItemToken(vanillaSword, "#minecraft:swords"))
+        assertTrue(TargetMatcher.matchesItemToken(vanillaSword, "minecraft:diamond_sword"))
+        assertTrue(TargetMatcher.matchesItemToken(vanillaSword, "diamond_sword"))
+        assertFalse(TargetMatcher.matchesItemToken(vanillaSword, "#tacz"))
+
+        val aircraft = EntityDescriptor("immersive_aircraft:biplane", "immersive_aircraft", setOf("c:vehicles"), distance = 3.5)
+        assertTrue(TargetMatcher.matchesEntityToken(aircraft, "#immersive_aircraft"))
+        assertTrue(TargetMatcher.matchesEntityToken(aircraft, "#c:vehicles"))
+        assertTrue(TargetMatcher.matchesEntityToken(aircraft, "immersive_aircraft:biplane"))
+        assertFalse(TargetMatcher.matchesEntityToken(aircraft, "#vanilla"))
+
+        val effect = EffectDescriptor("minecraft:speed", "minecraft")
+        assertTrue(TargetMatcher.matchesEffectToken(effect, "#vanilla"))
+        assertTrue(TargetMatcher.matchesEffectToken(effect, "minecraft:speed"))
+        assertTrue(TargetMatcher.matchesEffectToken(effect, "speed"))
+        assertFalse(TargetMatcher.matchesEffectToken(effect, "#irons_spellbooks"))
+
+        val screen = ScreenDescriptor(
+            "net.minecraft.client.gui.screens.inventory.InventoryScreen",
+            "InventoryScreen",
+            "minecraft"
+        )
+        assertTrue(TargetMatcher.matchesScreenToken(screen, "#vanilla"))
+        assertTrue(TargetMatcher.matchesScreenToken(screen, "InventoryScreen"))
+        assertTrue(TargetMatcher.matchesScreenToken(screen, "net.minecraft.client.gui.screens.inventory.InventoryScreen"))
+        assertFalse(TargetMatcher.matchesScreenToken(screen, "CraftingScreen"))
+    }
+
+    @Test
+    fun `smart rule evaluator handles all 6 condition types, scopes, AND-OR groups, and inverted toggle`() {
+        assertTrue(SmartRuleEvaluator.evaluate(null, PlayerRuleContext()))
+        assertTrue(SmartRuleEvaluator.evaluate(SmartRuleCondition(), PlayerRuleContext()))
+
+        val sword = ItemDescriptor("minecraft:diamond_sword", "minecraft", setOf("minecraft:swords"))
+        val shield = ItemDescriptor("minecraft:shield", "minecraft", setOf("c:tools/shield"))
+        val backpack = ItemDescriptor("sophisticatedbackpacks:backpack", "sophisticatedbackpacks")
+        val gun = ItemDescriptor("tacz:modern_kinetic_gun", "tacz")
+
+        // 1. HOLDING_ITEM (MAIN_HAND, OFF_HAND, EITHER_HAND)
+        val mainSwordRule = SmartRuleCondition(
+            listOf(
+                RuleGroup(
+                    scope = RuleScope.IN_GAME,
+                    conditions = listOf(
+                        VisibilityCondition(
+                            type = ConditionType.HOLDING_ITEM,
+                            targets = listOf("#minecraft:swords"),
+                            handFilter = HandFilter.MAIN_HAND
+                        )
+                    )
+                )
+            )
+        )
+        assertTrue(SmartRuleEvaluator.evaluate(mainSwordRule, PlayerRuleContext(mainHandItem = sword)))
+        assertFalse(SmartRuleEvaluator.evaluate(mainSwordRule, PlayerRuleContext(offHandItem = sword)))
+        assertFalse(SmartRuleEvaluator.evaluate(mainSwordRule, PlayerRuleContext(isScreenOpen = true, mainHandItem = sword)))
+
+        val offShieldRule = SmartRuleCondition(
+            listOf(
+                RuleGroup(
+                    scope = RuleScope.ANY,
+                    conditions = listOf(
+                        VisibilityCondition(
+                            type = ConditionType.HOLDING_ITEM,
+                            targets = listOf("minecraft:shield"),
+                            handFilter = HandFilter.OFF_HAND
+                        )
+                    )
+                )
+            )
+        )
+        assertTrue(SmartRuleEvaluator.evaluate(offShieldRule, PlayerRuleContext(offHandItem = shield)))
+        assertFalse(SmartRuleEvaluator.evaluate(offShieldRule, PlayerRuleContext(mainHandItem = shield)))
+
+        // 2. INVENTORY_CURIOS (ANY_INVENTORY, CURIOS_EQUIPPED, INVENTORY_AND_CURIOS, HOVERED_SLOT_GUI)
+        val curiosOnlyRule = SmartRuleCondition(
+            listOf(
+                RuleGroup(
+                    scope = RuleScope.ANY,
+                    conditions = listOf(
+                        VisibilityCondition(
+                            type = ConditionType.INVENTORY_CURIOS,
+                            targets = listOf("#sophisticatedbackpacks"),
+                            inventoryScope = InventoryScope.CURIOS_EQUIPPED
+                        )
+                    )
+                )
+            )
+        )
+        assertTrue(SmartRuleEvaluator.evaluate(curiosOnlyRule, PlayerRuleContext(curiosItems = listOf(backpack))))
+        assertFalse(SmartRuleEvaluator.evaluate(curiosOnlyRule, PlayerRuleContext(inventoryItems = listOf(backpack))))
+
+        val hoveredRule = SmartRuleCondition(
+            listOf(
+                RuleGroup(
+                    scope = RuleScope.GUI,
+                    conditions = listOf(
+                        VisibilityCondition(
+                            type = ConditionType.INVENTORY_CURIOS,
+                            targets = listOf("#sophisticatedbackpacks"),
+                            inventoryScope = InventoryScope.HOVERED_SLOT_GUI
+                        )
+                    )
+                )
+            )
+        )
+        assertTrue(SmartRuleEvaluator.evaluate(hoveredRule, PlayerRuleContext(isScreenOpen = true, hoveredSlotItem = backpack)))
+        assertFalse(SmartRuleEvaluator.evaluate(hoveredRule, PlayerRuleContext(isScreenOpen = false, hoveredSlotItem = backpack)))
+
+        // 3. RIDING_ENTITY
+        val mountRule = SmartRuleCondition(
+            listOf(
+                RuleGroup(
+                    scope = RuleScope.IN_GAME,
+                    conditions = listOf(
+                        VisibilityCondition(
+                            type = ConditionType.RIDING_ENTITY,
+                            targets = listOf("#immersive_aircraft")
+                        )
+                    )
+                )
+            )
+        )
+        assertTrue(
+            SmartRuleEvaluator.evaluate(
+                mountRule,
+                PlayerRuleContext(ridingEntity = EntityDescriptor("immersive_aircraft:airship", "immersive_aircraft"))
+            )
+        )
+        assertFalse(
+            SmartRuleEvaluator.evaluate(
+                mountRule,
+                PlayerRuleContext(ridingEntity = EntityDescriptor("minecraft:horse", "minecraft"))
+            )
+        )
+
+        // 4. GUI_SCREEN with inverted = true (BLOCK / HIDE)
+        val hideInCrafting = SmartRuleCondition(
+            listOf(
+                RuleGroup(
+                    scope = RuleScope.ANY,
+                    conditions = listOf(
+                        VisibilityCondition(
+                            type = ConditionType.GUI_SCREEN,
+                            targets = listOf("CraftingScreen"),
+                            inverted = true
+                        )
+                    )
+                )
+            )
+        )
+        assertTrue(SmartRuleEvaluator.evaluate(hideInCrafting, PlayerRuleContext(isScreenOpen = false)))
+        assertFalse(
+            SmartRuleEvaluator.evaluate(
+                hideInCrafting,
+                PlayerRuleContext(
+                    isScreenOpen = true,
+                    currentScreen = ScreenDescriptor(
+                        "net.minecraft.client.gui.screens.inventory.CraftingScreen",
+                        "CraftingScreen",
+                        "minecraft"
+                    )
+                )
+            )
+        )
+        assertTrue(
+            SmartRuleEvaluator.evaluate(
+                hideInCrafting,
+                PlayerRuleContext(
+                    isScreenOpen = true,
+                    currentScreen = ScreenDescriptor(
+                        "net.minecraft.client.gui.screens.inventory.InventoryScreen",
+                        "InventoryScreen",
+                        "minecraft"
+                    )
+                )
+            )
+        )
+
+        // 5. EFFECTS
+        val effectRule = SmartRuleCondition(
+            listOf(
+                RuleGroup(
+                    scope = RuleScope.ANY,
+                    conditions = listOf(
+                        VisibilityCondition(
+                            type = ConditionType.EFFECTS,
+                            targets = listOf("minecraft:invisibility")
+                        )
+                    )
+                )
+            )
+        )
+        assertTrue(
+            SmartRuleEvaluator.evaluate(
+                effectRule,
+                PlayerRuleContext(activeEffects = listOf(EffectDescriptor("minecraft:invisibility", "minecraft")))
+            )
+        )
+        assertFalse(SmartRuleEvaluator.evaluate(effectRule, PlayerRuleContext()))
+
+        // 6. ENTITY_TARGET_NEARBY (LOOKING_AT & NEARBY with radius)
+        val lookingRule = SmartRuleCondition(
+            listOf(
+                RuleGroup(
+                    scope = RuleScope.IN_GAME,
+                    conditions = listOf(
+                        VisibilityCondition(
+                            type = ConditionType.ENTITY_TARGET_NEARBY,
+                            targets = listOf("minecraft:villager"),
+                            entityMode = EntityCheckMode.LOOKING_AT
+                        )
+                    )
+                )
+            )
+        )
+        assertTrue(
+            SmartRuleEvaluator.evaluate(
+                lookingRule,
+                PlayerRuleContext(lookedAtEntity = EntityDescriptor("minecraft:villager", "minecraft", distance = 3.0))
+            )
+        )
+        assertFalse(
+            SmartRuleEvaluator.evaluate(
+                lookingRule,
+                PlayerRuleContext(lookedAtEntity = EntityDescriptor("minecraft:zombie", "minecraft", distance = 3.0))
+            )
+        )
+
+        val nearbyRule = SmartRuleCondition(
+            listOf(
+                RuleGroup(
+                    scope = RuleScope.IN_GAME,
+                    conditions = listOf(
+                        VisibilityCondition(
+                            type = ConditionType.ENTITY_TARGET_NEARBY,
+                            targets = listOf("minecraft:creeper"),
+                            entityMode = EntityCheckMode.NEARBY,
+                            nearbyRadius = 8.0
+                        )
+                    )
+                )
+            )
+        )
+        assertTrue(
+            SmartRuleEvaluator.evaluate(
+                nearbyRule,
+                PlayerRuleContext(nearbyEntities = listOf(EntityDescriptor("minecraft:creeper", "minecraft", distance = 7.5)))
+            )
+        )
+        assertFalse(
+            SmartRuleEvaluator.evaluate(
+                nearbyRule,
+                PlayerRuleContext(nearbyEntities = listOf(EntityDescriptor("minecraft:creeper", "minecraft", distance = 12.0)))
+            )
+        )
+
+        // Multi-group OR + intra-group AND:
+        // Group 1 (IN_GAME): holding #tacz AND NOT affected by minecraft:blindness
+        // OR Group 2 (GUI): inside InventoryScreen
+        val comboRule = SmartRuleCondition(
+            listOf(
+                RuleGroup(
+                    scope = RuleScope.IN_GAME,
+                    conditions = listOf(
+                        VisibilityCondition(ConditionType.HOLDING_ITEM, listOf("#tacz"), handFilter = HandFilter.EITHER_HAND),
+                        VisibilityCondition(ConditionType.EFFECTS, listOf("minecraft:blindness"), inverted = true)
+                    )
+                ),
+                RuleGroup(
+                    scope = RuleScope.GUI,
+                    conditions = listOf(
+                        VisibilityCondition(ConditionType.GUI_SCREEN, listOf("InventoryScreen"))
+                    )
+                )
+            )
+        )
+        assertTrue(SmartRuleEvaluator.evaluate(comboRule, PlayerRuleContext(isScreenOpen = false, mainHandItem = gun)))
+        assertFalse(
+            SmartRuleEvaluator.evaluate(
+                comboRule,
+                PlayerRuleContext(
+                    isScreenOpen = false,
+                    mainHandItem = gun,
+                    activeEffects = listOf(EffectDescriptor("minecraft:blindness", "minecraft"))
+                )
+            )
+        )
+        assertTrue(
+            SmartRuleEvaluator.evaluate(
+                comboRule,
+                PlayerRuleContext(
+                    isScreenOpen = true,
+                    currentScreen = ScreenDescriptor("net.minecraft.client.gui.screens.inventory.InventoryScreen", "InventoryScreen", "minecraft")
+                )
+            )
+        )
+    }
+
+    @Test
+    fun `smart rules resolve conflicts cleanly by isolating single survivor or suppressing when none match`() {
+        val dismountRule = SmartRuleCondition(
+            listOf(RuleGroup(RuleScope.IN_GAME, listOf(VisibilityCondition(ConditionType.RIDING_ENTITY, listOf("#immersive_aircraft")))))
+        )
+        val reloadRule = SmartRuleCondition(
+            listOf(RuleGroup(RuleScope.IN_GAME, listOf(VisibilityCondition(ConditionType.HOLDING_ITEM, listOf("#tacz")))))
+        )
+
+        // Case 1: Only "key.tacz.reload" satisfies its Smart Rule -> no conflict, 1 survivor isolated
+        val oneSurvivor = listOf(
+            binding("key.immersive_aircraft.dismount", key = keyR, context = KeyContextType.IN_GAME, active = true)
+                .copy(smartRule = dismountRule, matchesSmartRuleInCurrentState = false),
+            binding("key.tacz.reload", key = keyR, context = KeyContextType.IN_GAME, active = true)
+                .copy(smartRule = reloadRule, matchesSmartRuleInCurrentState = true)
+        )
+        assertNull(
+            ConflictDetector.detectRealConflict(
+                pressedKey = keyR,
+                activeModifiers = emptySet(),
+                allBindings = oneSurvivor,
+                screenAllowsExecution = true
+            )
+        )
+        val singleOutcome = ConflictDetector.findSmartRuleFilterOutcome(
+            pressedKey = keyR,
+            activeModifiers = emptySet(),
+            allBindings = oneSurvivor,
+            screenAllowsExecution = true
+        )
+        assertNotNull(singleOutcome)
+        assertTrue(singleOutcome.hadSmartRuleExclusions)
+        assertEquals("key.tacz.reload", singleOutcome.survivingBinding?.id)
+        assertEquals(
+            setOf("key.immersive_aircraft.dismount", "key.tacz.reload"),
+            singleOutcome.allGroupBindingIds.toSet()
+        )
+
+        // Case 2: Both bindings fail their Smart Rules -> 0 survivors -> suppress all
+        val zeroSurvivors = oneSurvivor.map { it.copy(matchesSmartRuleInCurrentState = false) }
+        val suppressOutcome = ConflictDetector.findSmartRuleFilterOutcome(
+            pressedKey = keyR,
+            activeModifiers = emptySet(),
+            allBindings = zeroSurvivors,
+            screenAllowsExecution = true
+        )
+        assertNotNull(suppressOutcome)
+        assertTrue(suppressOutcome.hadSmartRuleExclusions)
+        assertNull(suppressOutcome.survivingBinding)
+
+        // Case 3: Both bindings match -> real conflict -> Radial opens normally & smart outcome is null
+        val bothMatch = oneSurvivor.map { it.copy(matchesSmartRuleInCurrentState = true) }
+        val realConflict = ConflictDetector.detectRealConflict(
+            pressedKey = keyR,
+            activeModifiers = emptySet(),
+            allBindings = bothMatch,
+            screenAllowsExecution = true
+        )
+        assertNotNull(realConflict)
+        assertEquals(2, realConflict.conflictingBindings.size)
+        assertNull(
+            ConflictDetector.findSmartRuleFilterOutcome(
+                pressedKey = keyR,
+                activeModifiers = emptySet(),
+                allBindings = bothMatch,
+                screenAllowsExecution = true
+            )
+        )
+    }
+
+    @Test
+    fun `config store persists multi-group smart rules, roundtrips presets, and migrates legacy v1 json`() {
+        val tempDir = Files.createTempDirectory("easykeybind-smart-rules-test")
+        try {
+            val store = KeybindConfigStore(tempDir)
+            store.load()
+
+            val backpackRule = SmartRuleCondition(
+                listOf(
+                    RuleGroup(
+                        scope = RuleScope.IN_GAME,
+                        conditions = listOf(
+                            VisibilityCondition(
+                                type = ConditionType.INVENTORY_CURIOS,
+                                targets = listOf("#sophisticatedbackpacks"),
+                                inventoryScope = InventoryScope.INVENTORY_AND_CURIOS
+                            )
+                        )
+                    ),
+                    RuleGroup(
+                        scope = RuleScope.GUI,
+                        conditions = listOf(
+                            VisibilityCondition(
+                                type = ConditionType.INVENTORY_CURIOS,
+                                targets = listOf("#sophisticatedbackpacks"),
+                                inventoryScope = InventoryScope.HOVERED_SLOT_GUI
+                            )
+                        )
+                    )
+                )
+            )
+            val combatRule = SmartRuleCondition(
+                listOf(
+                    RuleGroup(
+                        scope = RuleScope.IN_GAME,
+                        conditions = listOf(
+                            VisibilityCondition(
+                                type = ConditionType.HOLDING_ITEM,
+                                targets = listOf("#minecraft:swords"),
+                                handFilter = HandFilter.MAIN_HAND
+                            ),
+                            VisibilityCondition(
+                                type = ConditionType.ENTITY_TARGET_NEARBY,
+                                targets = listOf("minecraft:zombie"),
+                                entityMode = EntityCheckMode.NEARBY,
+                                nearbyRadius = 10.0
+                            )
+                        )
+                    )
+                )
+            )
+            store.setSmartRule("key.sophisticatedbackpacks.open_backpack", backpackRule)
+            store.setSmartRule("key.combat.parry", combatRule)
+
+            assertTrue(Files.exists(tempDir.resolve("easykeybind-smart-rules.json")))
+
+            val reloaded = KeybindConfigStore(tempDir)
+            reloaded.load()
+            assertEquals(backpackRule.normalized(), reloaded.getSmartRule("key.sophisticatedbackpacks.open_backpack"))
+            assertEquals(combatRule.normalized(), reloaded.getSmartRule("key.combat.parry"))
+
+            val doc = reloaded.buildPresetDocument(
+                name = "Smart Rule Test",
+                allBindings = listOf(
+                    binding("key.sophisticatedbackpacks.open_backpack", key = keyB)
+                        .copy(smartRule = reloaded.getSmartRule("key.sophisticatedbackpacks.open_backpack")),
+                    binding("key.combat.parry", key = keyR)
+                        .copy(smartRule = reloaded.getSmartRule("key.combat.parry"))
+                ),
+                description = "Roundtrip test"
+            )
+            val json = reloaded.exportPresetToJson(doc)
+            val parsed = reloaded.parsePresetFromJson(json)
+            assertNotNull(parsed)
+            assertEquals(2, parsed.smartRules.size)
+            assertEquals(backpackRule.normalized(), parsed.smartRules["key.sophisticatedbackpacks.open_backpack"]?.toCondition())
+            assertEquals(combatRule.normalized(), parsed.smartRules["key.combat.parry"]?.toCondition())
+
+            // Legacy v1 flat SmartRuleDto JSON automatically migrates to multi-group format on load
+            val legacyJson = """
+                {
+                  "rules": {
+                    "key.legacy.hover": {
+                      "guiVisibilityMode": "ONLY_WHEN_HOVERING_MOD_ITEM",
+                      "hoverItemMod": "sophisticatedbackpacks"
+                    },
+                    "key.legacy.held_mount": {
+                      "heldItemMod": "tacz",
+                      "heldItemTag": "#minecraft:swords",
+                      "ridingEntityMod": "immersive_aircraft"
+                    },
+                    "key.legacy.hide_gui": {
+                      "guiVisibilityMode": "HIDE_IN_CURRENT_GUI",
+                      "targetScreenClass": "CraftingScreen"
+                    }
+                  }
+                }
+            """.trimIndent()
+            Files.writeString(tempDir.resolve("easykeybind-smart-rules.json"), legacyJson)
+            val migrated = KeybindConfigStore(tempDir)
+            migrated.load()
+
+            val migratedHover = migrated.getSmartRule("key.legacy.hover")
+            assertNotNull(migratedHover)
+            assertEquals(1, migratedHover.groups.size)
+            assertEquals(RuleScope.GUI, migratedHover.groups[0].scope)
+            assertEquals(InventoryScope.HOVERED_SLOT_GUI, migratedHover.groups[0].conditions[0].inventoryScope)
+            assertEquals(listOf("#sophisticatedbackpacks"), migratedHover.groups[0].conditions[0].targets)
+
+            val migratedHeldMount = migrated.getSmartRule("key.legacy.held_mount")
+            assertNotNull(migratedHeldMount)
+            assertEquals(1, migratedHeldMount.groups.size)
+            assertEquals(3, migratedHeldMount.groups[0].conditions.size)
+
+            val migratedHideGui = migrated.getSmartRule("key.legacy.hide_gui")
+            assertNotNull(migratedHideGui)
+            assertTrue(migratedHideGui.groups[0].conditions[0].inverted)
+            assertEquals(ConditionType.GUI_SCREEN, migratedHideGui.groups[0].conditions[0].type)
+
+            migrated.resetAllToDefaults(emptyList())
+            assertNull(migrated.getSmartRule("key.legacy.hover"))
+            assertNull(migrated.getSmartRule("key.legacy.held_mount"))
+        } finally {
+            tempDir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `smart rule evaluator supports BLOCK condition modes and clamps block radius to 16`() {
+        val chest = BlockDescriptor(
+            blockId = "minecraft:chest",
+            modId = "minecraft",
+            tags = setOf("c:chests", "minecraft:guarded_by_piglins"),
+            isAir = false,
+            isInteractable = true,
+            distance = 3.0
+        )
+        val magma = BlockDescriptor(
+            blockId = "minecraft:magma_block",
+            modId = "minecraft",
+            tags = setOf("minecraft:infiniburn_overworld"),
+            isAir = false,
+            isInteractable = false,
+            distance = 1.0
+        )
+        val modMachine = BlockDescriptor(
+            blockId = "create:mechanical_press",
+            modId = "create",
+            tags = setOf("create:presses"),
+            isAir = false,
+            isInteractable = true,
+            distance = 14.0
+        )
+        val farMachine = modMachine.copy(distance = 22.0)
+        val airBlock = BlockDescriptor("minecraft:air", "minecraft", isAir = true, isInteractable = false)
+
+        // 1. LOOKING_AT by exact ID, #vanilla, #tag
+        val lookingChest = SmartRuleCondition(
+            listOf(
+                RuleGroup(
+                    scope = RuleScope.IN_GAME,
+                    conditions = listOf(
+                        VisibilityCondition(
+                            type = ConditionType.BLOCK,
+                            targets = listOf("minecraft:chest"),
+                            blockMode = BlockCheckMode.LOOKING_AT
+                        )
+                    )
+                )
+            )
+        )
+        assertTrue(SmartRuleEvaluator.evaluate(lookingChest, PlayerRuleContext(lookedAtBlock = chest)))
+        assertFalse(SmartRuleEvaluator.evaluate(lookingChest, PlayerRuleContext(lookedAtBlock = magma)))
+        assertFalse(SmartRuleEvaluator.evaluate(lookingChest, PlayerRuleContext(lookedAtBlock = airBlock)))
+
+        // 2. STANDING_ON by #tag and #vanilla
+        val standingMagma = SmartRuleCondition(
+            listOf(
+                RuleGroup(
+                    scope = RuleScope.IN_GAME,
+                    conditions = listOf(
+                        VisibilityCondition(
+                            type = ConditionType.BLOCK,
+                            targets = listOf("#minecraft:infiniburn_overworld"),
+                            blockMode = BlockCheckMode.STANDING_ON
+                        )
+                    )
+                )
+            )
+        )
+        assertTrue(SmartRuleEvaluator.evaluate(standingMagma, PlayerRuleContext(standingOnBlock = magma)))
+        assertFalse(SmartRuleEvaluator.evaluate(standingMagma, PlayerRuleContext(standingOnBlock = chest)))
+
+        // 3. NEARBY clamps radius to 1..16 (even if condition had 28.0, blocks at 22.0 are excluded)
+        val nearbyCreate = SmartRuleCondition(
+            listOf(
+                RuleGroup(
+                    scope = RuleScope.IN_GAME,
+                    conditions = listOf(
+                        VisibilityCondition(
+                            type = ConditionType.BLOCK,
+                            targets = listOf("#create"),
+                            blockMode = BlockCheckMode.NEARBY,
+                            nearbyRadius = 28.0
+                        )
+                    )
+                )
+            )
+        )
+        assertEquals(16.0, nearbyCreate.normalized()!!.groups[0].conditions[0].nearbyRadius)
+        assertTrue(SmartRuleEvaluator.evaluate(nearbyCreate, PlayerRuleContext(nearbyBlocks = listOf(modMachine))))
+        assertFalse(SmartRuleEvaluator.evaluate(nearbyCreate, PlayerRuleContext(nearbyBlocks = listOf(farMachine))))
+        assertFalse(SmartRuleEvaluator.evaluate(nearbyCreate, PlayerRuleContext(nearbyBlocks = listOf(airBlock))))
+    }
+
+    @Test
+    fun `smart rule evaluator supports #any and #empty across all 7 condition types plus #interactable`() {
+        val sword = ItemDescriptor("minecraft:diamond_sword", "minecraft")
+        val mount = EntityDescriptor("minecraft:horse", "minecraft", isInteractable = true)
+        val zombie = EntityDescriptor("minecraft:zombie", "minecraft", distance = 4.0, isInteractable = false)
+        val villager = EntityDescriptor("minecraft:villager", "minecraft", distance = 4.0, isInteractable = true)
+        val screen = ScreenDescriptor("net.minecraft.client.gui.screens.inventory.InventoryScreen", "InventoryScreen", "minecraft")
+        val effect = EffectDescriptor("minecraft:speed", "minecraft")
+        val stone = BlockDescriptor("minecraft:stone", "minecraft", isAir = false, isInteractable = false, distance = 2.0)
+        val chest = BlockDescriptor("minecraft:chest", "minecraft", isAir = false, isInteractable = true, distance = 2.0)
+        val air = BlockDescriptor("minecraft:air", "minecraft", isAir = true, isInteractable = false)
+
+        fun ruleFor(cond: VisibilityCondition) = SmartRuleCondition(listOf(RuleGroup(RuleScope.ANY, listOf(cond))))
+
+        // 1. HOLDING_ITEM (#any / #empty)
+        val holdAny = ruleFor(VisibilityCondition(ConditionType.HOLDING_ITEM, listOf("#any"), handFilter = HandFilter.MAIN_HAND))
+        val holdEmpty = ruleFor(VisibilityCondition(ConditionType.HOLDING_ITEM, listOf("#empty"), handFilter = HandFilter.MAIN_HAND))
+        assertTrue(SmartRuleEvaluator.evaluate(holdAny, PlayerRuleContext(mainHandItem = sword)))
+        assertFalse(SmartRuleEvaluator.evaluate(holdAny, PlayerRuleContext()))
+        assertTrue(SmartRuleEvaluator.evaluate(holdEmpty, PlayerRuleContext()))
+        assertFalse(SmartRuleEvaluator.evaluate(holdEmpty, PlayerRuleContext(mainHandItem = sword)))
+
+        // 2. INVENTORY_CURIOS (#any / #empty)
+        val invAny = ruleFor(VisibilityCondition(ConditionType.INVENTORY_CURIOS, listOf("#any"), inventoryScope = InventoryScope.CURIOS_EQUIPPED))
+        val invEmpty = ruleFor(VisibilityCondition(ConditionType.INVENTORY_CURIOS, listOf("#empty"), inventoryScope = InventoryScope.CURIOS_EQUIPPED))
+        assertTrue(SmartRuleEvaluator.evaluate(invAny, PlayerRuleContext(curiosItems = listOf(sword))))
+        assertFalse(SmartRuleEvaluator.evaluate(invAny, PlayerRuleContext()))
+        assertTrue(SmartRuleEvaluator.evaluate(invEmpty, PlayerRuleContext()))
+        assertFalse(SmartRuleEvaluator.evaluate(invEmpty, PlayerRuleContext(curiosItems = listOf(sword))))
+
+        // 3. RIDING_ENTITY (#any / #empty)
+        val rideAny = ruleFor(VisibilityCondition(ConditionType.RIDING_ENTITY, listOf("#any")))
+        val rideEmpty = ruleFor(VisibilityCondition(ConditionType.RIDING_ENTITY, listOf("#empty")))
+        assertTrue(SmartRuleEvaluator.evaluate(rideAny, PlayerRuleContext(ridingEntity = mount)))
+        assertFalse(SmartRuleEvaluator.evaluate(rideAny, PlayerRuleContext()))
+        assertTrue(SmartRuleEvaluator.evaluate(rideEmpty, PlayerRuleContext()))
+        assertFalse(SmartRuleEvaluator.evaluate(rideEmpty, PlayerRuleContext(ridingEntity = mount)))
+
+        // 4. GUI_SCREEN (#any / #empty)
+        val guiAny = ruleFor(VisibilityCondition(ConditionType.GUI_SCREEN, listOf("#any")))
+        val guiEmpty = ruleFor(VisibilityCondition(ConditionType.GUI_SCREEN, listOf("#empty")))
+        assertTrue(SmartRuleEvaluator.evaluate(guiAny, PlayerRuleContext(isScreenOpen = true, currentScreen = screen)))
+        assertFalse(SmartRuleEvaluator.evaluate(guiAny, PlayerRuleContext(isScreenOpen = false)))
+        assertTrue(SmartRuleEvaluator.evaluate(guiEmpty, PlayerRuleContext(isScreenOpen = false)))
+        assertFalse(SmartRuleEvaluator.evaluate(guiEmpty, PlayerRuleContext(isScreenOpen = true, currentScreen = screen)))
+
+        // 5. EFFECTS (#any / #empty)
+        val effAny = ruleFor(VisibilityCondition(ConditionType.EFFECTS, listOf("#any")))
+        val effEmpty = ruleFor(VisibilityCondition(ConditionType.EFFECTS, listOf("#empty")))
+        assertTrue(SmartRuleEvaluator.evaluate(effAny, PlayerRuleContext(activeEffects = listOf(effect))))
+        assertFalse(SmartRuleEvaluator.evaluate(effAny, PlayerRuleContext()))
+        assertTrue(SmartRuleEvaluator.evaluate(effEmpty, PlayerRuleContext()))
+        assertFalse(SmartRuleEvaluator.evaluate(effEmpty, PlayerRuleContext(activeEffects = listOf(effect))))
+
+        // 6. ENTITY_TARGET_NEARBY (#any / #empty / #interactable)
+        val entAny = ruleFor(VisibilityCondition(ConditionType.ENTITY_TARGET_NEARBY, listOf("#any"), entityMode = EntityCheckMode.LOOKING_AT))
+        val entEmpty = ruleFor(VisibilityCondition(ConditionType.ENTITY_TARGET_NEARBY, listOf("#empty"), entityMode = EntityCheckMode.LOOKING_AT))
+        val entInter = ruleFor(VisibilityCondition(ConditionType.ENTITY_TARGET_NEARBY, listOf("#interactable"), entityMode = EntityCheckMode.LOOKING_AT))
+        val entInterNearby = ruleFor(VisibilityCondition(ConditionType.ENTITY_TARGET_NEARBY, listOf("#interactable"), entityMode = EntityCheckMode.NEARBY, nearbyRadius = 6.0))
+        assertTrue(SmartRuleEvaluator.evaluate(entAny, PlayerRuleContext(lookedAtEntity = zombie)))
+        assertFalse(SmartRuleEvaluator.evaluate(entAny, PlayerRuleContext()))
+        assertTrue(SmartRuleEvaluator.evaluate(entEmpty, PlayerRuleContext()))
+        assertFalse(SmartRuleEvaluator.evaluate(entEmpty, PlayerRuleContext(lookedAtEntity = zombie)))
+        assertFalse(SmartRuleEvaluator.evaluate(entInter, PlayerRuleContext(lookedAtEntity = zombie)))
+        assertTrue(SmartRuleEvaluator.evaluate(entInter, PlayerRuleContext(lookedAtEntity = villager)))
+        assertFalse(SmartRuleEvaluator.evaluate(entInterNearby, PlayerRuleContext(nearbyEntities = listOf(zombie))))
+        assertTrue(SmartRuleEvaluator.evaluate(entInterNearby, PlayerRuleContext(nearbyEntities = listOf(zombie, villager))))
+
+        // 7. BLOCK (#any / #empty / #interactable across LOOKING_AT, STANDING_ON, NEARBY)
+        val blkAny = ruleFor(VisibilityCondition(ConditionType.BLOCK, listOf("#any"), blockMode = BlockCheckMode.LOOKING_AT))
+        val blkEmpty = ruleFor(VisibilityCondition(ConditionType.BLOCK, listOf("#empty"), blockMode = BlockCheckMode.LOOKING_AT))
+        val blkInterLook = ruleFor(VisibilityCondition(ConditionType.BLOCK, listOf("#interactable"), blockMode = BlockCheckMode.LOOKING_AT))
+        val blkInterStand = ruleFor(VisibilityCondition(ConditionType.BLOCK, listOf("#interactable"), blockMode = BlockCheckMode.STANDING_ON))
+        val blkInterNearby = ruleFor(VisibilityCondition(ConditionType.BLOCK, listOf("#interactable"), blockMode = BlockCheckMode.NEARBY, nearbyRadius = 6.0))
+        assertTrue(SmartRuleEvaluator.evaluate(blkAny, PlayerRuleContext(lookedAtBlock = stone)))
+        assertFalse(SmartRuleEvaluator.evaluate(blkAny, PlayerRuleContext(lookedAtBlock = air)))
+        assertTrue(SmartRuleEvaluator.evaluate(blkEmpty, PlayerRuleContext(lookedAtBlock = air)))
+        assertFalse(SmartRuleEvaluator.evaluate(blkEmpty, PlayerRuleContext(lookedAtBlock = stone)))
+        assertFalse(SmartRuleEvaluator.evaluate(blkInterLook, PlayerRuleContext(lookedAtBlock = stone)))
+        assertTrue(SmartRuleEvaluator.evaluate(blkInterLook, PlayerRuleContext(lookedAtBlock = chest)))
+        assertFalse(SmartRuleEvaluator.evaluate(blkInterStand, PlayerRuleContext(standingOnBlock = stone)))
+        assertTrue(SmartRuleEvaluator.evaluate(blkInterStand, PlayerRuleContext(standingOnBlock = chest)))
+        assertFalse(SmartRuleEvaluator.evaluate(blkInterNearby, PlayerRuleContext(nearbyBlocks = listOf(stone))))
+        assertTrue(SmartRuleEvaluator.evaluate(blkInterNearby, PlayerRuleContext(nearbyBlocks = listOf(stone, chest))))
+    }
+
+    @Test
+    fun `config store persists smartRulesEnabled toggle, handles legacy settings json, and roundtrips BLOCK rules`() {
+        val tempDir = Files.createTempDirectory("easykeybind-smart-toggle-test")
+        try {
+            val store = KeybindConfigStore(tempDir)
+            store.load()
+
+            // Default is true
+            assertTrue(store.isSmartRulesEnabled())
+
+            // Toggle OFF and reload from disk
+            assertFalse(store.toggleSmartRulesEnabled())
+            assertFalse(store.isSmartRulesEnabled())
+
+            val blockRule = SmartRuleCondition(
+                listOf(
+                    RuleGroup(
+                        scope = RuleScope.IN_GAME,
+                        conditions = listOf(
+                            VisibilityCondition(
+                                type = ConditionType.BLOCK,
+                                targets = listOf("#interactable", "minecraft:crafting_table"),
+                                blockMode = BlockCheckMode.NEARBY,
+                                nearbyRadius = 12.0
+                            )
+                        )
+                    )
+                )
+            )
+            store.setSmartRule("key.mod.craft_helper", blockRule)
+
+            val reloaded = KeybindConfigStore(tempDir)
+            reloaded.load()
+            assertFalse(reloaded.isSmartRulesEnabled())
+            val loadedBlockRule = reloaded.getSmartRule("key.mod.craft_helper")
+            assertNotNull(loadedBlockRule)
+            assertEquals(ConditionType.BLOCK, loadedBlockRule.groups[0].conditions[0].type)
+            assertEquals(BlockCheckMode.NEARBY, loadedBlockRule.groups[0].conditions[0].blockMode)
+            assertEquals(12.0, loadedBlockRule.groups[0].conditions[0].nearbyRadius)
+
+            // Reset restores smartRulesEnabled back to true
+            reloaded.resetAllToDefaults(emptyList())
+            assertTrue(reloaded.isSmartRulesEnabled())
+            assertNull(reloaded.getSmartRule("key.mod.craft_helper"))
+
+            // Legacy easykeybind-settings.json without smartRulesEnabled defaults cleanly to true
+            Files.writeString(
+                tempDir.resolve("easykeybind-settings.json"),
+                """{"combatScrollMode":true,"rememberChoice":true,"firstRunPresetChoice":"NONE"}"""
+            )
+            val legacySettingsStore = KeybindConfigStore(tempDir)
+            legacySettingsStore.load()
+            assertTrue(legacySettingsStore.isCombatScrollMode())
+            assertTrue(legacySettingsStore.isRememberChoice())
+            assertTrue(legacySettingsStore.isSmartRulesEnabled())
+        } finally {
+            tempDir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `radial slice order helper builds trigger keys, sorts saved entries, and swaps while preserving hidden bindings`() {
+        val mainKey = RadialSliceOrderHelper.mainTriggerKey(keyB, KeyModifierType.SHIFT, null)
+        assertEquals("MAIN:SHIFT:KEYBOARD:66", mainKey)
+
+        val chordKey = RadialSliceOrderHelper.mainTriggerKey(keyR, KeyModifierType.NONE, keyB)
+        assertEquals("CHORD:KEYBOARD:66->KEYBOARD:82", chordKey)
+
+        val satKey = RadialSliceOrderHelper.satelliteTriggerKey(keyB)
+        assertEquals("SATELLITE:KEYBOARD:66", satKey)
+
+        val a = binding("key.mod.alpha", key = keyB)
+        val b = binding("key.mod.beta", key = keyB)
+        val c = binding("key.mod.gamma", key = keyB)
+        val d = binding("key.mod.delta", key = keyB)
+
+        // Saved order places gamma first, alpha second; unseen beta/delta stay appended in original relative order
+        val sorted = RadialSliceOrderHelper.sortBindings(
+            bindings = listOf(a, b, c, d),
+            savedOrder = listOf("key.mod.gamma", "key.mod.alpha")
+        )
+        assertEquals(
+            listOf("key.mod.gamma", "key.mod.alpha", "key.mod.beta", "key.mod.delta"),
+            sorted.map { it.id }
+        )
+
+        // Swapping alpha and delta while beta is hidden keeps beta in its existing relative slot
+        val swapped = RadialSliceOrderHelper.swapInOrder(
+            existingOrder = listOf("key.mod.gamma", "key.mod.alpha", "key.mod.beta", "key.mod.delta"),
+            visibleIds = listOf("key.mod.gamma", "key.mod.alpha", "key.mod.delta"),
+            idA = "key.mod.alpha",
+            idB = "key.mod.delta"
+        )
+        assertEquals(
+            listOf("key.mod.gamma", "key.mod.delta", "key.mod.beta", "key.mod.alpha"),
+            swapped
+        )
+    }
+
+    @Test
+    fun `config store persists custom slice order across reload, preset round-trip, batch apply, and reset`() {
+        val tempDir = Files.createTempDirectory("easykeybind-slice-order-test")
+        try {
+            val store = KeybindConfigStore(tempDir)
+            store.load()
+
+            val mainTrigger = RadialSliceOrderHelper.mainTriggerKey(keyB, KeyModifierType.NONE, null)
+            val satTrigger = RadialSliceOrderHelper.satelliteTriggerKey(keyB)
+            store.setCustomSliceOrder(mainTrigger, listOf("key.a", "key.b", "key.c"))
+            store.setCustomSliceOrder(satTrigger, listOf("key.chord1", "key.chord2"))
+
+            // Reload from disk verifies persistence in easykeybind-settings.json
+            val reloaded = KeybindConfigStore(tempDir)
+            reloaded.load()
+            assertEquals(listOf("key.a", "key.b", "key.c"), reloaded.getCustomSliceOrder(mainTrigger))
+            assertEquals(listOf("key.chord1", "key.chord2"), reloaded.getCustomSliceOrder(satTrigger))
+
+            // Preset export & parse preserves customSliceOrderByTrigger
+            val snapshots = listOf(
+                binding("key.a", key = keyB),
+                binding("key.b", key = keyB),
+                binding("key.c", key = keyB)
+            )
+            val presetDoc = reloaded.buildPresetDocument("Layout Test", snapshots)
+            val presetJson = reloaded.exportPresetToJson(presetDoc)
+            val parsedPreset = reloaded.parsePresetFromJson(presetJson)
+            assertNotNull(parsedPreset)
+            assertEquals(
+                listOf("key.a", "key.b", "key.c"),
+                parsedPreset.customSliceOrderByTrigger?.get(mainTrigger)
+            )
+
+            // Batch apply filters unknown IDs when knownIds provided
+            reloaded.applyCustomSliceOrdersBatch(
+                orders = mapOf(mainTrigger to listOf("key.c", "key.unknown", "key.a")),
+                replaceExisting = true,
+                knownIds = setOf("key.a", "key.b", "key.c")
+            )
+            assertEquals(listOf("key.c", "key.a"), reloaded.getCustomSliceOrder(mainTrigger))
+            assertEquals(emptyList(), reloaded.getCustomSliceOrder(satTrigger))
+
+            // Reset clears all custom slice orders
+            reloaded.resetAllToDefaults(snapshots)
+            assertTrue(reloaded.getCustomSliceOrdersSnapshot().isEmpty())
+        } finally {
+            tempDir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `action group resolver auto-groups same mod and default key, applies custom groups, and handles added or removed mods`() {
+        val triggerKey = RadialSliceOrderHelper.mainTriggerKey(keyR, KeyModifierType.NONE, null)
+        val keyZ = KeyCode(KeyInputType.KEYBOARD, 90, "key.keyboard.z", "Z")
+
+        val parcoolA = binding("key.parcool.vault", key = keyR).copy(
+            modId = "parcool",
+            modDisplayName = "ParCool",
+            defaultKey = keyR,
+            defaultModifier = KeyModifierType.NONE
+        )
+        val parcoolB = binding("key.parcool.climb", key = keyR).copy(
+            modId = "parcool",
+            modDisplayName = "ParCool",
+            defaultKey = keyR,
+            defaultModifier = KeyModifierType.NONE
+        )
+        val parcoolOtherDefault = binding("key.parcool.roll", key = keyR).copy(
+            modId = "parcool",
+            modDisplayName = "ParCool",
+            defaultKey = keyZ,
+            defaultModifier = KeyModifierType.NONE
+        )
+        val otherMod = binding("key.combat.dash", key = keyR).copy(
+            modId = "combatmod",
+            modDisplayName = "Combat Mod",
+            defaultKey = keyR,
+            defaultModifier = KeyModifierType.NONE
+        )
+        val openManager = binding(KeybindConfigStore.MOD_OPEN_MANAGER_KEY_ID, key = keyR).copy(
+            modId = "parcool",
+            modDisplayName = "Easy Keybind",
+            defaultKey = keyR,
+            defaultModifier = KeyModifierType.NONE
+        )
+
+        // 1. Auto-grouping groups parcoolA + parcoolB, keeps parcoolOtherDefault, otherMod, and openManager separate
+        val autoEntries = ActionGroupResolver.resolveEntries(
+            triggerKey = triggerKey,
+            bindings = listOf(parcoolA, parcoolB, parcoolOtherDefault, otherMod, openManager),
+            savedCustomGroups = emptyList(),
+            suppressedAutoGroups = emptySet(),
+            autoGroupSameModDefaultKey = true
+        )
+        assertEquals(4, autoEntries.size)
+        val autoEntry = autoEntries.first { it.isGroup }
+        assertTrue(autoEntry.isAutoGroup)
+        assertNotNull(autoEntry.autoSignature)
+        assertEquals(listOf("key.parcool.vault", "key.parcool.climb"), autoEntry.members.map { it.id })
+
+        // 2. Suppressed auto-group signature expands back into individual entries
+        val unsuppressedOff = ActionGroupResolver.resolveEntries(
+            triggerKey = triggerKey,
+            bindings = listOf(parcoolA, parcoolB, otherMod),
+            savedCustomGroups = emptyList(),
+            suppressedAutoGroups = setOf(autoEntry.autoSignature!!),
+            autoGroupSameModDefaultKey = true
+        )
+        assertEquals(3, unsuppressedOff.size)
+        assertTrue(unsuppressedOff.none { it.isGroup })
+
+        // 3. Disabling autoGroupSameModDefaultKey leaves them ungrouped unless in a custom group
+        val disabledAuto = ActionGroupResolver.resolveEntries(
+            triggerKey = triggerKey,
+            bindings = listOf(parcoolA, parcoolB, otherMod),
+            savedCustomGroups = emptyList(),
+            suppressedAutoGroups = emptySet(),
+            autoGroupSameModDefaultKey = false
+        )
+        assertEquals(3, disabledAuto.size)
+        assertTrue(disabledAuto.none { it.isGroup })
+
+        // 4. Custom group preserves ordered members and filters out uninstalled/removed mod action IDs dynamically
+        val customGroupWithRemovedMod = ActionGroupDefinition(
+            id = "GRP:combo1",
+            name = "Parkour Dash",
+            actionIds = listOf("key.combat.dash", "key.removed_mod.missing", "key.parcool.vault")
+        )
+        val customEntries = ActionGroupResolver.resolveEntries(
+            triggerKey = triggerKey,
+            bindings = listOf(parcoolA, parcoolB, otherMod),
+            savedCustomGroups = listOf(customGroupWithRemovedMod),
+            suppressedAutoGroups = emptySet(),
+            autoGroupSameModDefaultKey = false,
+            savedOrder = listOf("key.parcool.climb", "GRP:combo1")
+        )
+        assertEquals(listOf("key.parcool.climb", "GRP:combo1"), customEntries.map { it.entryId })
+        val grp = customEntries[1]
+        assertTrue(grp.isGroup)
+        assertFalse(grp.isAutoGroup)
+        assertEquals("Parkour Dash", grp.customName)
+        assertEquals(listOf("key.combat.dash", "key.parcool.vault"), grp.members.map { it.id })
+
+        // 5. RadialGeometry.buildGroupedSlices carries group metadata cleanly
+        val slices = RadialGeometry.buildGroupedSlices(customEntries)
+        assertEquals(2, slices.size)
+        assertFalse(slices[0].isGroup)
+        assertTrue(slices[1].isGroup)
+        assertEquals("GRP:combo1", slices[1].entryId)
+        assertEquals("Parkour Dash", slices[1].customGroupName)
+        assertEquals(listOf("key.combat.dash", "key.parcool.vault"), slices[1].members.map { it.id })
+
+        // 6. When removing another mod reduces custom group below 2 live members, it dissolves cleanly to single entry
+        val singleSurvivor = ActionGroupResolver.resolveEntries(
+            triggerKey = triggerKey,
+            bindings = listOf(parcoolA, parcoolB),
+            savedCustomGroups = listOf(customGroupWithRemovedMod),
+            suppressedAutoGroups = emptySet(),
+            autoGroupSameModDefaultKey = false
+        )
+        assertEquals(listOf("key.parcool.vault", "key.parcool.climb"), singleSurvivor.map { it.entryId })
+        assertTrue(singleSurvivor.none { it.isGroup })
+
+        // 7. Newly installed mod binding on the same mod + default key joins seamlessly
+        val parcoolC = binding("key.parcool.slide", key = keyR).copy(
+            modId = "parcool",
+            modDisplayName = "ParCool",
+            defaultKey = keyR,
+            defaultModifier = KeyModifierType.NONE
+        )
+        val afterModAdded = ActionGroupResolver.resolveEntries(
+            triggerKey = triggerKey,
+            bindings = listOf(parcoolA, parcoolB, parcoolC, otherMod),
+            savedCustomGroups = emptyList(),
+            suppressedAutoGroups = emptySet(),
+            autoGroupSameModDefaultKey = true
+        )
+        assertEquals(2, afterModAdded.size)
+        assertEquals(
+            listOf("key.parcool.vault", "key.parcool.climb", "key.parcool.slide"),
+            afterModAdded.first { it.isGroup }.members.map { it.id }
+        )
+    }
+
+    @Test
+    fun `config store persists action groups, mergeEntriesIntoGroup, ungroupEntry, dynamic sanitization, auto-group toggle, and reset`() {
+        val tempDir = Files.createTempDirectory("easykeybind-action-groups-test")
+        try {
+            val triggerKey = RadialSliceOrderHelper.mainTriggerKey(keyR, KeyModifierType.NONE, null)
+            val a = binding("key.mod1.alpha", key = keyR).copy(modId = "mod1", defaultKey = keyR)
+            val b = binding("key.mod1.beta", key = keyR).copy(modId = "mod1", defaultKey = keyR)
+            val c = binding("key.mod2.gamma", key = keyR).copy(modId = "mod2", defaultKey = keyR)
+
+            val store = KeybindConfigStore(tempDir)
+            store.load()
+            assertTrue(store.isAutoGroupSameModDefaultKey())
+
+            // Toggle auto-group OFF and back ON
+            assertFalse(store.toggleAutoGroupSameModDefaultKey())
+            assertFalse(store.isAutoGroupSameModDefaultKey())
+            assertTrue(store.toggleAutoGroupSameModDefaultKey())
+            assertTrue(store.isAutoGroupSameModDefaultKey())
+
+            // Merge an auto-group (a+b) with ungrouped c at target slot
+            val autoSig = ActionGroupResolver.autoGroupSignature(triggerKey, a)!!
+            val autoEntry = RadialEntry(
+                entryId = "AUTO:$autoSig",
+                primaryBinding = a,
+                members = listOf(a, b),
+                isAutoGroup = true,
+                autoSignature = autoSig
+            )
+            val singleEntry = RadialEntry(
+                entryId = c.id,
+                primaryBinding = c,
+                members = listOf(c)
+            )
+            val merged = store.mergeEntriesIntoGroup(
+                triggerKey = triggerKey,
+                sourceEntry = singleEntry,
+                targetEntry = autoEntry,
+                visibleEntryIds = listOf(autoEntry.entryId, singleEntry.entryId)
+            )
+            assertNotNull(merged)
+            assertTrue(merged.id.startsWith("GRP:"))
+            assertEquals(listOf(a.id, b.id, c.id), merged.actionIds)
+            assertTrue(autoSig in store.getSuppressedAutoGroupsSnapshot())
+            assertEquals(listOf(merged.id), store.getCustomSliceOrder(triggerKey))
+
+            // Reload from disk verifies persistence & knownIds dynamic filtering
+            val reloaded = KeybindConfigStore(tempDir)
+            reloaded.load()
+            val liveTwoOnly = reloaded.getActionGroups(triggerKey, knownIds = setOf(a.id, c.id))
+            assertEquals(1, liveTwoOnly.size)
+            assertEquals(listOf(a.id, c.id), liveTwoOnly[0].actionIds)
+            // If only 1 member remains installed, custom group is filtered out dynamically
+            val oneLeft = reloaded.getActionGroups(triggerKey, knownIds = setOf(a.id))
+            assertTrue(oneLeft.isEmpty())
+
+            // Preset export & parse round-trip preserves actionGroupsByTrigger, suppressedAutoGroups, autoGroupSameModDefaultKey
+            reloaded.toggleAutoGroupSameModDefaultKey() // false
+            val doc = reloaded.buildPresetDocument("Grouped Preset", listOf(a, b, c))
+            val parsed = reloaded.parsePresetFromJson(reloaded.exportPresetToJson(doc))
+            assertNotNull(parsed)
+            assertEquals(false, parsed.autoGroupSameModDefaultKey)
+            assertEquals(1, parsed.actionGroupsByTrigger?.get(triggerKey)?.size)
+            assertTrue(parsed.suppressedAutoGroups?.contains(autoSig) == true)
+
+            // applyActionGroupsBatch sanitizes uninstalled IDs
+            reloaded.applyActionGroupsBatch(
+                groupsByTrigger = mapOf(
+                    triggerKey to listOf(
+                        ActionGroupDefinition("GRP:valid", "Valid", listOf(a.id, "key.ghost.mod", b.id)),
+                        ActionGroupDefinition("GRP:too_small", "Gone", listOf("key.ghost.only", c.id))
+                    )
+                ),
+                suppressed = listOf(autoSig),
+                replaceExisting = true,
+                knownIds = setOf(a.id, b.id, c.id)
+            )
+            val sanitizedGroups = reloaded.getActionGroups(triggerKey, setOf(a.id, b.id, c.id))
+            assertEquals(1, sanitizedGroups.size)
+            assertEquals("GRP:valid", sanitizedGroups[0].id)
+            assertEquals(listOf(a.id, b.id), sanitizedGroups[0].actionIds)
+
+            // ungroupEntry removes custom group
+            reloaded.ungroupEntry(
+                triggerKey,
+                RadialEntry(
+                    entryId = "GRP:valid",
+                    primaryBinding = a,
+                    members = listOf(a, b),
+                    customName = "Valid"
+                )
+            )
+            assertTrue(reloaded.getActionGroups(triggerKey, setOf(a.id, b.id, c.id)).isEmpty())
+
+            // Reset restores autoGroupSameModDefaultKey=true and clears groups/suppressions
+            reloaded.resetAllToDefaults(listOf(a, b, c))
+            assertTrue(reloaded.isAutoGroupSameModDefaultKey())
+            assertTrue(reloaded.getSuppressedAutoGroupsSnapshot().isEmpty())
+            assertTrue(reloaded.getAllActionGroupsSnapshot().isEmpty())
+
+            // Legacy easykeybind-settings.json without autoGroupSameModDefaultKey defaults to true
+            Files.writeString(
+                tempDir.resolve("easykeybind-settings.json"),
+                """{"combatScrollMode":false,"rememberChoice":false,"firstRunPresetChoice":"NONE"}"""
+            )
+            val legacyStore = KeybindConfigStore(tempDir)
+            legacyStore.load()
+            assertTrue(legacyStore.isAutoGroupSameModDefaultKey())
+        } finally {
+            tempDir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `always on press ignore timing is listed first, collected for ignored binds, and persisted across reload and presets`() {
+        assertEquals(IgnoreExecutionTiming.ALWAYS_ON_PRESS, IgnoreExecutionTiming.entries.first())
+        assertEquals("ALWAYS", IgnoreExecutionTiming.ALWAYS_ON_PRESS.badgeLabel)
+
+        val lCtrl = KeyCode(KeyInputType.KEYBOARD, 341, "key.keyboard.left.control", "Left Control")
+        val ignoredAlways = binding("key.parcool.fast_run", key = lCtrl, ignored = true)
+            .copy(ignoreTiming = IgnoreExecutionTiming.ALWAYS_ON_PRESS)
+        val regularBind = binding("key.mod.other", key = lCtrl, ignored = false)
+        val eligibleIgnored = ConflictDetector.collectEligibleIgnoredBindings(
+            pressedKey = lCtrl,
+            activeModifier = KeyModifierType.NONE,
+            allBindings = listOf(ignoredAlways, regularBind),
+            isScreenOpen = false
+        )
+        assertEquals(listOf("key.parcool.fast_run"), eligibleIgnored.map { it.id })
+        assertEquals(IgnoreExecutionTiming.ALWAYS_ON_PRESS, eligibleIgnored.first().ignoreTiming)
+
+        val tempDir = Files.createTempDirectory("easykeybind-always-on-press-test")
+        try {
+            val store = KeybindConfigStore(tempDir)
+            store.load()
+            store.setIgnored("key.parcool.fast_run", true)
+            store.setIgnoreTiming("key.parcool.fast_run", IgnoreExecutionTiming.ALWAYS_ON_PRESS)
+
+            val reloaded = KeybindConfigStore(tempDir)
+            reloaded.load()
+            assertEquals(IgnoreExecutionTiming.ALWAYS_ON_PRESS, reloaded.getIgnoreTiming("key.parcool.fast_run"))
+
+            val presetDoc = reloaded.buildPresetDocument("AlwaysOnPress Preset", listOf(ignoredAlways))
+            val parsed = reloaded.parsePresetFromJson(reloaded.exportPresetToJson(presetDoc))
+            assertNotNull(parsed)
+            assertEquals(
+                IgnoreExecutionTiming.ALWAYS_ON_PRESS.name,
+                parsed.ignoreTimings?.get("key.parcool.fast_run")
+            )
+
+            reloaded.setIgnoreTiming("key.parcool.fast_run", IgnoreExecutionTiming.ON_CLOSE)
+            val parsedTimings = parsed.ignoreTimings.orEmpty().mapNotNull { (id, raw) ->
+                runCatching { IgnoreExecutionTiming.valueOf(raw) }.getOrNull()?.let { id to it }
+            }.toMap()
+            reloaded.applyIgnoreConfigBatch(
+                ignoredFromPreset = parsed.ignoredKeyMappings.orEmpty(),
+                timingsFromPreset = parsedTimings,
+                replaceExisting = true,
+                knownIds = setOf("key.parcool.fast_run")
+            )
+            assertEquals(IgnoreExecutionTiming.ALWAYS_ON_PRESS, reloaded.getIgnoreTiming("key.parcool.fast_run"))
+        } finally {
+            tempDir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `vanilla movement triggers default to ALWAYS_ON_PRESS across first run, auto-ignore, reset, override persistence, and recommended preset`() {
+        val movementIds = listOf(
+            "key.forward",
+            "key.back",
+            "key.left",
+            "key.right",
+            "key.jump",
+            "key.sneak",
+            "key.sprint"
+        )
+        val lCtrl = KeyCode(KeyInputType.KEYBOARD, 341, "key.keyboard.left.control", "Left Control")
+        val keyW = KeyCode(KeyInputType.KEYBOARD, 87, "key.keyboard.w", "W")
+        val sprintBind = binding("key.sprint", key = lCtrl).copy(defaultKey = lCtrl)
+        val forwardBind = binding("key.forward", key = keyW).copy(defaultKey = keyW)
+        val parcoolFastRun = binding("key.parcool.fast_run", key = lCtrl).copy(modId = "parcool")
+        val otherRBind = binding("key.other.inspect", key = keyR).copy(modId = "other")
+        val allBinds = listOf(sprintBind, forwardBind, parcoolFastRun, otherRBind)
+
+        val tempDir = Files.createTempDirectory("easykeybind-movement-timing-test")
+        try {
+            val store = KeybindConfigStore(tempDir)
+            store.load()
+
+            // First run defaults all 7 movement keys to ALWAYS_ON_PRESS
+            for (id in movementIds) {
+                assertEquals(IgnoreExecutionTiming.ALWAYS_ON_PRESS, store.getIgnoreTiming(id), "Expected ALWAYS_ON_PRESS for $id")
+            }
+            assertEquals(IgnoreExecutionTiming.BEFORE_OPEN, store.getIgnoreTiming("key.other.inspect"))
+
+            // Auto-ignore sharing a physical key/combo with a movement key assigns ALWAYS_ON_PRESS
+            store.applyAutoIgnoreRules(allBinds)
+            assertTrue(store.isIgnored("key.parcool.fast_run"))
+            assertEquals(IgnoreExecutionTiming.ALWAYS_ON_PRESS, store.getIgnoreTiming("key.parcool.fast_run"))
+
+            // Explicit user override of a movement key to BEFORE_OPEN persists across reload
+            store.setIgnoredWithTiming("key.sprint", ignored = false, timing = IgnoreExecutionTiming.BEFORE_OPEN)
+            val reloaded = KeybindConfigStore(tempDir)
+            reloaded.load()
+            assertEquals(IgnoreExecutionTiming.BEFORE_OPEN, reloaded.getIgnoreTiming("key.sprint"))
+            assertEquals(IgnoreExecutionTiming.ALWAYS_ON_PRESS, reloaded.getIgnoreTiming("key.parcool.fast_run"))
+
+            // Reset restores ALWAYS_ON_PRESS for movement keys
+            reloaded.resetAllToDefaults(allBinds)
+            for (id in movementIds) {
+                assertEquals(IgnoreExecutionTiming.ALWAYS_ON_PRESS, reloaded.getIgnoreTiming(id), "Expected reset ALWAYS_ON_PRESS for $id")
+            }
+
+            // Built-in recommended_preset.json includes the 7 movement keys with ALWAYS_ON_PRESS
+            val presetJson = requireNotNull(
+                this::class.java.classLoader.getResourceAsStream("assets/easykeybind/presets/recommended_preset.json")
+            ) { "recommended_preset.json resource must exist" }.bufferedReader().use { it.readText() }
+            val parsedPreset = reloaded.parsePresetFromJson(presetJson)
+            assertNotNull(parsedPreset)
+            for (id in movementIds) {
+                assertTrue(id in parsedPreset.ignoredKeyMappings.orEmpty(), "Preset should include $id in ignoredKeyMappings")
+                assertEquals(
+                    IgnoreExecutionTiming.ALWAYS_ON_PRESS.name,
+                    parsedPreset.ignoreTimings?.get(id),
+                    "Preset should map $id to ALWAYS_ON_PRESS"
+                )
+            }
+        } finally {
+            tempDir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `group smart visibility rules persist across presets, migrate on merge, clean up on delete, and hide entire group without leaking members`() {
+        val swordRule = SmartRuleCondition(
+            groups = listOf(
+                RuleGroup(
+                    scope = RuleScope.IN_GAME,
+                    conditions = listOf(
+                        VisibilityCondition(
+                            type = ConditionType.HOLDING_ITEM,
+                            targets = listOf("minecraft:diamond_sword")
+                        )
+                    )
+                )
+            )
+        )
+        val axeRule = SmartRuleCondition(
+            groups = listOf(
+                RuleGroup(
+                    scope = RuleScope.IN_GAME,
+                    conditions = listOf(
+                        VisibilityCondition(
+                            type = ConditionType.HOLDING_ITEM,
+                            targets = listOf("minecraft:iron_axe")
+                        )
+                    )
+                )
+            )
+        )
+        val ctxSword = PlayerRuleContext(
+            isScreenOpen = false,
+            mainHandItem = ItemDescriptor("minecraft:diamond_sword", "minecraft", emptySet())
+        )
+        val ctxEmpty = PlayerRuleContext(isScreenOpen = false)
+
+        val a1 = binding("key.mod.combo1", key = keyR).copy(modId = "combatmod", defaultKey = keyR)
+        val a2 = binding("key.mod.combo2", key = keyR).copy(modId = "combatmod", defaultKey = keyR)
+        val standalone = binding("key.mod.standalone", key = keyR).copy(modId = "othermod", defaultKey = keyR)
+        val triggerKey = RadialSliceOrderHelper.mainTriggerKey(keyR, KeyModifierType.NONE)
+
+        val tempDir = Files.createTempDirectory("easykeybind-group-smart-rules-test")
+        try {
+            val store = KeybindConfigStore(tempDir)
+            store.load()
+
+            // Discover auto-group entryId for (a1, a2)
+            val initialEntries = ActionGroupResolver.resolveEntries(
+                triggerKey = triggerKey,
+                bindings = listOf(a1, a2, standalone),
+                savedCustomGroups = emptyList(),
+                suppressedAutoGroups = emptySet(),
+                autoGroupSameModDefaultKey = true
+            )
+            val autoEntry = initialEntries.first { it.isGroup }
+            val autoRuleKey = KeybindConfigStore.groupSmartRuleKey(autoEntry.entryId)
+            assertTrue(KeybindConfigStore.isGroupSmartRuleKey(autoRuleKey))
+
+            // Save group rule on auto-group and verify knownIds snapshot + preset round-trip keeps group: key
+            store.setSmartRule(autoRuleKey, swordRule)
+            assertTrue(store.hasAnyGroupSmartRule())
+            val knownIds = setOf(a1.id, a2.id, standalone.id)
+            assertTrue(autoRuleKey in store.getSmartRulesSnapshot(knownIds))
+            assertTrue(autoRuleKey in store.getGroupSmartRulesSnapshot())
+
+            val presetDoc = store.buildPresetDocument("Group Smart Rules", listOf(a1, a2, standalone))
+            val parsed = store.parsePresetFromJson(store.exportPresetToJson(presetDoc))
+            assertNotNull(parsed)
+            assertTrue(autoRuleKey in parsed.smartRules.orEmpty())
+
+            // applySmartRulesBatch preserves group: keys even when not present in knownIds
+            store.setSmartRule(autoRuleKey, null)
+            assertFalse(store.hasAnyGroupSmartRule())
+            store.applySmartRulesBatch(
+                rulesFromPreset = parsed.smartRules.orEmpty().mapValues { it.value.toCondition() },
+                replaceExisting = true,
+                knownIds = knownIds
+            )
+            assertEquals(swordRule, store.getSmartRule(autoRuleKey))
+
+            // Merging/promoting auto-group into custom GRP: migrates group:AUTO:... -> group:GRP:...
+            val singleEntry = initialEntries.first { !it.isGroup }
+            val merged = store.mergeEntriesIntoGroup(
+                triggerKey = triggerKey,
+                sourceEntry = singleEntry,
+                targetEntry = autoEntry,
+                visibleEntryIds = initialEntries.map { it.entryId }
+            )
+            assertNotNull(merged)
+            val mergedRuleKey = KeybindConfigStore.groupSmartRuleKey(merged.id)
+            assertNull(store.getSmartRule(autoRuleKey))
+            assertEquals(swordRule, store.getSmartRule(mergedRuleKey))
+
+            // Reload from disk preserves group smart rules
+            val reloaded = KeybindConfigStore(tempDir)
+            reloaded.load()
+            assertEquals(swordRule, reloaded.getSmartRule(mergedRuleKey))
+
+            // removeCustomGroup cleans up group:GRP:... smart rule
+            reloaded.removeCustomGroup(triggerKey, merged.id)
+            assertNull(reloaded.getSmartRule(mergedRuleKey))
+
+            // Hierarchical evaluation:
+            // 1) Group rule fails (holding nothing) -> ALL group members hidden (zero leak to ungrouped)
+            val customGroup = ActionGroupDefinition("GRP:sword_skills", "Sword Skills", listOf(a1.id, a2.id))
+            val groupRuleKey = KeybindConfigStore.groupSmartRuleKey(customGroup.id)
+            val a1PassingOwn = a1.copy(matchesSmartRuleInCurrentState = true)
+            val a2FailingOwn = a2.copy(matchesSmartRuleInCurrentState = false)
+            val pool = listOf(a1PassingOwn, a2FailingOwn, standalone)
+
+            val hiddenWhenEmpty = ActionGroupResolver.collectHiddenBindingIdsByGroupSmartRules(
+                triggerKey = triggerKey,
+                bindings = pool,
+                savedCustomGroups = listOf(customGroup),
+                suppressedAutoGroups = emptySet(),
+                autoGroupSameModDefaultKey = true,
+                groupSmartRules = mapOf(groupRuleKey to swordRule),
+                ruleContext = ctxEmpty
+            )
+            assertEquals(setOf(a1.id, a2.id), hiddenWhenEmpty)
+
+            // Apply group smart rules -> member smart rules -> ConflictDetector should execute standalone directly!
+            val effectivePoolWhenEmpty = pool.map { b ->
+                val matches = b.id !in hiddenWhenEmpty && b.matchesSmartRuleInCurrentState
+                b.copy(matchesSmartRuleInCurrentState = matches)
+            }
+            assertNull(
+                ConflictDetector.detectRealConflict(
+                    pressedKey = keyR,
+                    activeModifiers = emptySet(),
+                    allBindings = effectivePoolWhenEmpty,
+                    screenAllowsExecution = true,
+                    isScreenOpen = false
+                )
+            )
+            val outcome = ConflictDetector.findSmartRuleFilterOutcome(
+                pressedKey = keyR,
+                activeModifiers = emptySet(),
+                allBindings = effectivePoolWhenEmpty,
+                screenAllowsExecution = true,
+                isScreenOpen = false
+            )
+            assertNotNull(outcome)
+            assertEquals(standalone.id, outcome.survivingBinding?.id)
+
+            // 2) Group rule passes (holding diamond_sword) -> only individual member rules filter members
+            val hiddenWhenSword = ActionGroupResolver.collectHiddenBindingIdsByGroupSmartRules(
+                triggerKey = triggerKey,
+                bindings = pool,
+                savedCustomGroups = listOf(customGroup),
+                suppressedAutoGroups = emptySet(),
+                autoGroupSameModDefaultKey = true,
+                groupSmartRules = mapOf(groupRuleKey to swordRule),
+                ruleContext = ctxSword
+            )
+            assertTrue(hiddenWhenSword.isEmpty())
+
+            // With individual rule on a2 evaluated against ctxSword, a2 (axeRule) is excluded while a1 & standalone remain
+            val poolEvaluated = listOf(
+                a1.copy(matchesSmartRuleInCurrentState = SmartRuleEvaluator.evaluate(swordRule, ctxSword)),
+                a2.copy(matchesSmartRuleInCurrentState = SmartRuleEvaluator.evaluate(axeRule, ctxSword)),
+                standalone.copy(matchesSmartRuleInCurrentState = true)
+            )
+            val conflictWhenSword = ConflictDetector.detectRealConflict(
+                pressedKey = keyR,
+                activeModifiers = emptySet(),
+                allBindings = poolEvaluated,
+                screenAllowsExecution = true,
+                isScreenOpen = false
+            )
+            assertNotNull(conflictWhenSword)
+            assertEquals(listOf(a1.id, standalone.id), conflictWhenSword.conflictingBindings.map { it.id })
+        } finally {
+            tempDir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `toolbar activators C and X default to ignored IN_GAME ALWAYS_ON_PRESS without auto-ignoring mod binds on C or X`() {
+        val tempDir = Files.createTempDirectory("easykeybind-toolbar-cx-test")
+        try {
+            val keyC = KeyCode(KeyInputType.KEYBOARD, 67, "key.keyboard.c", "C")
+            val keyX = KeyCode(KeyInputType.KEYBOARD, 88, "key.keyboard.x", "X")
+            val lmb = KeyCode(KeyInputType.MOUSE, 0, "key.mouse.left", "Left Button")
+            val key1 = KeyCode(KeyInputType.KEYBOARD, 49, "key.keyboard.1", "1")
+
+            val store = KeybindConfigStore(tempDir)
+            store.load()
+
+            // Fresh config defaults: only key.saveToolbarActivator & key.loadToolbarActivator are ignored with IN_GAME + ALWAYS_ON_PRESS
+            assertTrue(store.isIgnored("key.saveToolbarActivator"))
+            assertTrue(store.isIgnored("key.loadToolbarActivator"))
+            assertEquals(IgnoreExecutionTiming.ALWAYS_ON_PRESS, store.getIgnoreTiming("key.saveToolbarActivator"))
+            assertEquals(IgnoreExecutionTiming.ALWAYS_ON_PRESS, store.getIgnoreTiming("key.loadToolbarActivator"))
+            assertEquals(ContextOverrideMode.IN_GAME, store.getContextOverride("key.saveToolbarActivator"))
+            assertEquals(ContextOverrideMode.IN_GAME, store.getContextOverride("key.loadToolbarActivator"))
+
+            val modC1 = binding("key.mod.c_zoom", key = keyC, modifier = KeyModifierType.NONE)
+            val modC2 = binding("key.mod.c_crawl", key = keyC, modifier = KeyModifierType.NONE)
+            val modX1 = binding("key.mod.x_radial", key = keyX, modifier = KeyModifierType.NONE)
+            val modX2 = binding("key.mod.x_spell", key = keyX, modifier = KeyModifierType.NONE)
+            val mmb = KeyCode(KeyInputType.MOUSE, 2, "key.mouse.middle", "Middle Button")
+            val modLmb = binding("key.mod.lmb_skill", key = lmb, modifier = KeyModifierType.NONE)
+            val modMmb = binding("key.mod.mmb_ping", key = mmb, modifier = KeyModifierType.NONE)
+            val mod1 = binding("key.mod.one_slot", key = key1, modifier = KeyModifierType.NONE)
+
+            val allBindings = listOf(
+                binding("key.saveToolbarActivator", key = keyC, modifier = KeyModifierType.NONE),
+                binding("key.loadToolbarActivator", key = keyX, modifier = KeyModifierType.NONE),
+                binding("key.attack", key = lmb, modifier = KeyModifierType.NONE),
+                binding("key.pickItem", key = mmb, modifier = KeyModifierType.NONE),
+                binding("key.hotbar.1", key = key1, modifier = KeyModifierType.NONE),
+                modC1,
+                modC2,
+                modX1,
+                modX2,
+                modLmb,
+                modMmb,
+                mod1
+            )
+
+            store.applyAutoIgnoreRules(allBindings)
+
+            // Mod binds sharing C, X, MMB, or 1 MUST NOT be auto-ignored; LMB (key.attack) propagates ALWAYS_ON_PRESS
+            assertFalse(store.isIgnored("key.mod.c_zoom"))
+            assertFalse(store.isIgnored("key.mod.c_crawl"))
+            assertFalse(store.isIgnored("key.mod.x_radial"))
+            assertFalse(store.isIgnored("key.mod.x_spell"))
+            assertFalse(store.isIgnored("key.mod.mmb_ping"))
+            assertFalse(store.isIgnored("key.mod.one_slot"))
+            assertTrue(store.isIgnored("key.mod.lmb_skill"))
+            assertEquals(IgnoreExecutionTiming.ALWAYS_ON_PRESS, store.getIgnoreTiming("key.mod.lmb_skill"))
+
+            // Two mod binds sharing C or X still open the Radial Menu normally while toolbar activator stays ignored
+            val effectivePool = allBindings.map {
+                it.copy(
+                    isIgnored = store.isIgnored(it.id),
+                    ignoreTiming = store.getIgnoreTiming(it.id),
+                    contextOverride = store.getContextOverride(it.id)
+                )
+            }
+            val conflictOnC = ConflictDetector.detectRealConflict(
+                pressedKey = keyC,
+                activeModifiers = emptySet(),
+                allBindings = effectivePool,
+                screenAllowsExecution = true,
+                isScreenOpen = false
+            )
+            assertNotNull(conflictOnC)
+            assertEquals(listOf("key.mod.c_zoom", "key.mod.c_crawl"), conflictOnC.conflictingBindings.map { it.id })
+
+            val conflictOnX = ConflictDetector.detectRealConflict(
+                pressedKey = keyX,
+                activeModifiers = emptySet(),
+                allBindings = effectivePool,
+                screenAllowsExecution = true,
+                isScreenOpen = false
+            )
+            assertNotNull(conflictOnX)
+            assertEquals(listOf("key.mod.x_radial", "key.mod.x_spell"), conflictOnX.conflictingBindings.map { it.id })
+
+            // User customization persists across reload
+            store.setContextOverride("key.saveToolbarActivator", ContextOverrideMode.DEFAULT)
+            store.setIgnoredWithTiming("key.saveToolbarActivator", ignored = false, timing = IgnoreExecutionTiming.BEFORE_OPEN)
+            val reloaded = KeybindConfigStore(tempDir)
+            reloaded.load()
+            assertFalse(reloaded.isIgnored("key.saveToolbarActivator"))
+            assertEquals(ContextOverrideMode.DEFAULT, reloaded.getContextOverride("key.saveToolbarActivator"))
+            assertEquals(IgnoreExecutionTiming.BEFORE_OPEN, reloaded.getIgnoreTiming("key.saveToolbarActivator"))
+
+            // Reset Mod restores default IN_GAME + ignored + ALWAYS_ON_PRESS for C & X
+            reloaded.resetAllToDefaults(allBindings)
+            assertTrue(reloaded.isIgnored("key.saveToolbarActivator"))
+            assertTrue(reloaded.isIgnored("key.loadToolbarActivator"))
+            assertEquals(ContextOverrideMode.IN_GAME, reloaded.getContextOverride("key.saveToolbarActivator"))
+            assertEquals(ContextOverrideMode.IN_GAME, reloaded.getContextOverride("key.loadToolbarActivator"))
+            assertEquals(IgnoreExecutionTiming.ALWAYS_ON_PRESS, reloaded.getIgnoreTiming("key.saveToolbarActivator"))
+            assertEquals(IgnoreExecutionTiming.ALWAYS_ON_PRESS, reloaded.getIgnoreTiming("key.loadToolbarActivator"))
+
+            // Verify recommended_preset.json resource seeds C & X toolbar activators cleanly
+            val presetJson = javaClass.classLoader
+                .getResourceAsStream("assets/easykeybind/presets/recommended_preset.json")
+                ?.bufferedReader()
+                ?.use { it.readText() }
+            assertNotNull(presetJson)
+            val parsedPreset = store.parsePresetFromJson(presetJson)
+            assertNotNull(parsedPreset)
+            assertEquals("IN_GAME", parsedPreset.contextOverrides["key.saveToolbarActivator"])
+            assertEquals("IN_GAME", parsedPreset.contextOverrides["key.loadToolbarActivator"])
+            assertTrue("key.saveToolbarActivator" in parsedPreset.ignoredKeyMappings)
+            assertTrue("key.loadToolbarActivator" in parsedPreset.ignoredKeyMappings)
+            assertEquals("ALWAYS_ON_PRESS", parsedPreset.ignoreTimings["key.saveToolbarActivator"])
+            assertEquals("ALWAYS_ON_PRESS", parsedPreset.ignoreTimings["key.loadToolbarActivator"])
+        } finally {
+            tempDir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `evaluates all player state conditions, aliases, inverted mode, wildcards, and JSON round-trip`() {
+        val tempDir = Files.createTempDirectory("easykeybind-player-state-rule-test")
+        try {
+            fun evalState(
+                token: String,
+                state: PlayerStateSnapshot?,
+                inverted: Boolean = false
+            ): Boolean {
+                val rule = SmartRuleCondition(
+                    groups = listOf(
+                        RuleGroup(
+                            scope = RuleScope.IN_GAME,
+                            conditions = listOf(
+                                VisibilityCondition(
+                                    type = ConditionType.PLAYER_STATE,
+                                    targets = listOf(token),
+                                    inverted = inverted
+                                )
+                            )
+                        )
+                    )
+                )
+                return SmartRuleEvaluator.evaluate(
+                    rule = rule,
+                    context = PlayerRuleContext(isScreenOpen = false, playerState = state)
+                )
+            }
+
+            // standing / normal & walking
+            val standingIdle = PlayerStateSnapshot(onGround = true, isMoving = false)
+            val walking = PlayerStateSnapshot(onGround = true, isMoving = true)
+            assertTrue(evalState("standing", standingIdle))
+            assertTrue(evalState("normal", standingIdle))
+            assertFalse(evalState("walking", standingIdle))
+            assertTrue(evalState("walking", walking))
+            assertTrue(evalState("standing", walking))
+            assertTrue(evalState("on_ground", standingIdle))
+            assertFalse(evalState("airborne", standingIdle))
+
+            // sprinting, sneaking / crouching, swimming, in_water, in_lava
+            val sprinting = PlayerStateSnapshot(onGround = true, isMoving = true, isSprinting = true)
+            assertTrue(evalState("sprinting", sprinting))
+            assertFalse(evalState("standing", sprinting))
+            assertFalse(evalState("walking", sprinting))
+
+            val sneaking = PlayerStateSnapshot(onGround = true, isCrouching = true)
+            assertTrue(evalState("sneaking", sneaking))
+            assertTrue(evalState("crouching", sneaking))
+            assertFalse(evalState("standing", sneaking))
+
+            val swimming = PlayerStateSnapshot(onGround = false, isSwimming = true, isInWater = true)
+            assertTrue(evalState("swimming", swimming))
+            assertTrue(evalState("in_water", swimming))
+            assertTrue(evalState("airborne", swimming))
+            assertFalse(evalState("crawling", swimming))
+
+            val inLava = PlayerStateSnapshot(onGround = false, isInLava = true)
+            assertTrue(evalState("in_lava", inLava))
+
+            // airborne / jumping, elytra_flying / gliding, climbing, blocking, using_item, riding, crawling
+            val airborne = PlayerStateSnapshot(onGround = false)
+            assertTrue(evalState("airborne", airborne))
+            assertTrue(evalState("jumping", airborne))
+            assertFalse(evalState("on_ground", airborne))
+
+            val gliding = PlayerStateSnapshot(onGround = false, isFallFlying = true)
+            assertTrue(evalState("elytra_flying", gliding))
+            assertTrue(evalState("gliding", gliding))
+
+            val climbing = PlayerStateSnapshot(onGround = false, onClimbable = true)
+            assertTrue(evalState("climbing", climbing))
+
+            val blocking = PlayerStateSnapshot(onGround = true, isBlocking = true)
+            assertTrue(evalState("blocking", blocking))
+
+            val usingItem = PlayerStateSnapshot(onGround = true, isUsingItem = true)
+            assertTrue(evalState("using_item", usingItem))
+
+            val riding = PlayerStateSnapshot(onGround = false, isPassenger = true)
+            assertTrue(evalState("riding", riding))
+
+            val crawling = PlayerStateSnapshot(onGround = true, isCrawling = true)
+            assertTrue(evalState("crawling", crawling))
+            assertFalse(evalState("standing", crawling))
+            assertFalse(evalState("swimming", crawling))
+
+            // Wildcards #any, #empty, null playerState, and inverted mode (BLOCK / HIDE)
+            assertTrue(evalState("#any", standingIdle))
+            assertFalse(evalState("#any", null))
+            assertTrue(evalState("#empty", null))
+            assertFalse(evalState("#empty", standingIdle))
+
+            assertFalse(evalState("sprinting", sprinting, inverted = true))
+            assertTrue(evalState("sprinting", standingIdle, inverted = true))
+            assertFalse(evalState("#empty", null, inverted = true))
+
+            // Validation helpers reject unsupported tokens for PLAYER_STATE
+            assertTrue(TargetMatcher.isValidPlayerStateToken("sprinting"))
+            assertTrue(TargetMatcher.isValidPlayerStateToken("elytra_flying"))
+            assertTrue(TargetMatcher.isValidPlayerStateToken("#any"))
+            assertTrue(TargetMatcher.isValidPlayerStateToken("#empty"))
+            assertFalse(TargetMatcher.isValidPlayerStateToken("#vanilla"))
+            assertFalse(TargetMatcher.isValidPlayerStateToken("#minecraft"))
+            assertFalse(TargetMatcher.isValidPlayerStateToken("unknown_state"))
+
+            // Persistence & preset round-trip in KeybindConfigStore
+            val store = KeybindConfigStore(tempDir)
+            store.load()
+            val rule = SmartRuleCondition(
+                groups = listOf(
+                    RuleGroup(
+                        scope = RuleScope.IN_GAME,
+                        conditions = listOf(
+                            VisibilityCondition(
+                                type = ConditionType.PLAYER_STATE,
+                                targets = listOf("sprinting", "elytra_flying"),
+                                inverted = false
+                            )
+                        )
+                    )
+                )
+            )
+            store.setSmartRule("key.mod.dash", rule)
+            val presetDoc = store.buildPresetDocument(
+                name = "PlayerStateTest",
+                allBindings = listOf(binding("key.mod.dash")),
+                description = "Tests PLAYER_STATE persistence"
+            )
+            val presetJson = store.exportPresetToJson(presetDoc)
+
+            val reloaded = KeybindConfigStore(tempDir)
+            reloaded.load()
+            val savedRule = reloaded.getSmartRule("key.mod.dash")
+            assertNotNull(savedRule)
+            assertEquals(ConditionType.PLAYER_STATE, savedRule.groups.single().conditions.single().type)
+            assertEquals(listOf("sprinting", "elytra_flying"), savedRule.groups.single().conditions.single().targets)
+
+            val parsedPreset = reloaded.parsePresetFromJson(presetJson)
+            assertNotNull(parsedPreset)
+            assertEquals(
+                "PLAYER_STATE",
+                parsedPreset.smartRules["key.mod.dash"]?.groups?.single()?.conditions?.single()?.type
+            )
+        } finally {
+            tempDir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `attack LMB and use RMB default to ignored ALWAYS_ON_PRESS and propagate across first run, auto-ignore, reset, manual unignore, and recommended preset`() {
+        val tempDir = Files.createTempDirectory("easykeybind-attack-use-test")
+        try {
+            val lmb = KeyCode(KeyInputType.MOUSE, 0, "key.mouse.left", "Left Button")
+            val rmb = KeyCode(KeyInputType.MOUSE, 1, "key.mouse.right", "Right Button")
+            val modLmb = binding("key.mod.parcool.left_action", key = lmb, modifier = KeyModifierType.NONE).copy(modId = "parcool")
+            val modRmb = binding("key.mod.parcool.right_action", key = rmb, modifier = KeyModifierType.NONE).copy(modId = "parcool")
+            val modShiftLmb = binding("key.mod.special_shift_lmb", key = lmb, modifier = KeyModifierType.SHIFT)
+            val allBindings = listOf(
+                binding("key.attack", key = lmb, modifier = KeyModifierType.NONE),
+                binding("key.use", key = rmb, modifier = KeyModifierType.NONE),
+                modLmb,
+                modRmb,
+                modShiftLmb
+            )
+
+            val store = KeybindConfigStore(tempDir)
+            store.load()
+
+            // First-run defaults
+            assertTrue(store.isIgnored("key.attack"))
+            assertTrue(store.isIgnored("key.use"))
+            assertEquals(IgnoreExecutionTiming.ALWAYS_ON_PRESS, store.getIgnoreTiming("key.attack"))
+            assertEquals(IgnoreExecutionTiming.ALWAYS_ON_PRESS, store.getIgnoreTiming("key.use"))
+
+            // Auto-ignore propagates ALWAYS_ON_PRESS to binds sharing exact LMB/RMB combo, but NOT Shift+LMB
+            store.applyAutoIgnoreRules(allBindings)
+            assertTrue(store.isIgnored("key.mod.parcool.left_action"))
+            assertTrue(store.isIgnored("key.mod.parcool.right_action"))
+            assertEquals(IgnoreExecutionTiming.ALWAYS_ON_PRESS, store.getIgnoreTiming("key.mod.parcool.left_action"))
+            assertEquals(IgnoreExecutionTiming.ALWAYS_ON_PRESS, store.getIgnoreTiming("key.mod.parcool.right_action"))
+            assertFalse(store.isIgnored("key.mod.special_shift_lmb"))
+
+            // Manual unignore on a propagated LMB mod bind persists and is not overwritten by applyAutoIgnoreRules
+            store.setIgnored("key.mod.parcool.left_action", false)
+            val reloaded = KeybindConfigStore(tempDir)
+            reloaded.load()
+            reloaded.applyAutoIgnoreRules(allBindings)
+            assertFalse(reloaded.isIgnored("key.mod.parcool.left_action"))
+            assertTrue(reloaded.isIgnored("key.mod.parcool.right_action"))
+
+            // Reset Mod clears manual override and restores ALWAYS_ON_PRESS for attack/use + propagated binds
+            reloaded.resetAllToDefaults(allBindings)
+            assertTrue(reloaded.isIgnored("key.attack"))
+            assertTrue(reloaded.isIgnored("key.use"))
+            assertTrue(reloaded.isIgnored("key.mod.parcool.left_action"))
+            assertTrue(reloaded.isIgnored("key.mod.parcool.right_action"))
+            assertEquals(IgnoreExecutionTiming.ALWAYS_ON_PRESS, reloaded.getIgnoreTiming("key.attack"))
+            assertEquals(IgnoreExecutionTiming.ALWAYS_ON_PRESS, reloaded.getIgnoreTiming("key.use"))
+            assertEquals(IgnoreExecutionTiming.ALWAYS_ON_PRESS, reloaded.getIgnoreTiming("key.mod.parcool.left_action"))
+            assertEquals(IgnoreExecutionTiming.ALWAYS_ON_PRESS, reloaded.getIgnoreTiming("key.mod.parcool.right_action"))
+
+            // Recommended preset includes key.attack & key.use with ALWAYS_ON_PRESS
+            val presetJson = requireNotNull(
+                javaClass.classLoader.getResourceAsStream("assets/easykeybind/presets/recommended_preset.json")
+            ) { "recommended_preset.json resource must exist" }.bufferedReader().use { it.readText() }
+            val parsedPreset = reloaded.parsePresetFromJson(presetJson)
+            assertNotNull(parsedPreset)
+            assertTrue("key.attack" in parsedPreset.ignoredKeyMappings.orEmpty())
+            assertTrue("key.use" in parsedPreset.ignoredKeyMappings.orEmpty())
+            assertEquals("ALWAYS_ON_PRESS", parsedPreset.ignoreTimings?.get("key.attack"))
+            assertEquals("ALWAYS_ON_PRESS", parsedPreset.ignoreTimings?.get("key.use"))
+        } finally {
+            tempDir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `setIgnoredWithTimingBatch atomically ignores all binds on a key with ALWAYS_ON_PRESS and unignores cleanly`() {
+        val tempDir = Files.createTempDirectory("easykeybind-batch-ignore-always-test")
+        try {
+            val store = KeybindConfigStore(tempDir)
+            store.load()
+
+            val targetIds = listOf(
+                "key.mod.skill_a",
+                "key.mod.skill_b",
+                "key.mod.skill_c",
+                KeybindConfigStore.MOD_OPEN_MANAGER_KEY_ID
+            )
+
+            // Batch ignore all binds on the key with ALWAYS_ON_PRESS
+            store.setIgnoredWithTimingBatch(
+                keyMappingIds = targetIds,
+                ignored = true,
+                timing = IgnoreExecutionTiming.ALWAYS_ON_PRESS
+            )
+
+            assertTrue(store.isIgnored("key.mod.skill_a"))
+            assertTrue(store.isIgnored("key.mod.skill_b"))
+            assertTrue(store.isIgnored("key.mod.skill_c"))
+            assertEquals(IgnoreExecutionTiming.ALWAYS_ON_PRESS, store.getIgnoreTiming("key.mod.skill_a"))
+            assertEquals(IgnoreExecutionTiming.ALWAYS_ON_PRESS, store.getIgnoreTiming("key.mod.skill_b"))
+            assertEquals(IgnoreExecutionTiming.ALWAYS_ON_PRESS, store.getIgnoreTiming("key.mod.skill_c"))
+            // MOD_OPEN_MANAGER_KEY_ID must never be ignored
+            assertFalse(store.isIgnored(KeybindConfigStore.MOD_OPEN_MANAGER_KEY_ID))
+
+            // Reload persistence check
+            val reloaded = KeybindConfigStore(tempDir)
+            reloaded.load()
+            assertTrue(reloaded.isIgnored("key.mod.skill_a"))
+            assertTrue(reloaded.isIgnored("key.mod.skill_b"))
+            assertTrue(reloaded.isIgnored("key.mod.skill_c"))
+            assertEquals(IgnoreExecutionTiming.ALWAYS_ON_PRESS, reloaded.getIgnoreTiming("key.mod.skill_a"))
+            assertEquals(IgnoreExecutionTiming.ALWAYS_ON_PRESS, reloaded.getIgnoreTiming("key.mod.skill_b"))
+            assertEquals(IgnoreExecutionTiming.ALWAYS_ON_PRESS, reloaded.getIgnoreTiming("key.mod.skill_c"))
+
+            // Batch unignore restores all binds in one call
+            reloaded.setIgnoredBatch(listOf("key.mod.skill_a", "key.mod.skill_b", "key.mod.skill_c"), ignored = false)
+            val afterUnignore = KeybindConfigStore(tempDir)
+            afterUnignore.load()
+            assertFalse(afterUnignore.isIgnored("key.mod.skill_a"))
+            assertFalse(afterUnignore.isIgnored("key.mod.skill_b"))
+            assertFalse(afterUnignore.isIgnored("key.mod.skill_c"))
+        } finally {
+            tempDir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `ThemeColorUtils parses validates formats and transforms colors accurately`() {
+        assertTrue(ThemeColorUtils.isValidHexColor("#38BDF8"))
+        assertTrue(ThemeColorUtils.isValidHexColor("0x80102030"))
+        assertFalse(ThemeColorUtils.isValidHexColor("#GGGGGG"))
+        assertFalse(ThemeColorUtils.isValidHexColor("#12345"))
+
+        val (rgb, alphaHintNone) = ThemeColorUtils.parseColorWithAlphaHint("#38BDF8", 0)
+        assertEquals(0xFF38BDF8.toInt(), rgb)
+        assertNull(alphaHintNone)
+        assertEquals("#38BDF8", ThemeColorUtils.formatHexRgb(rgb))
+
+        val (rgbFromArgb, alphaHintHalf) = ThemeColorUtils.parseColorWithAlphaHint("#80123456", 0)
+        assertEquals(0xFF123456.toInt(), rgbFromArgb)
+        assertNotNull(alphaHintHalf)
+        assertEquals(128f / 255f, alphaHintHalf, 0.01f)
+
+        val darkened = ThemeColorUtils.darken(0xFFFFFFFF.toInt(), 0.5f)
+        assertEquals(0xFF808080.toInt(), darkened)
+        val lightened = ThemeColorUtils.lighten(0xFF000000.toInt(), 0.5f)
+        assertEquals(0xFF808080.toInt(), lightened)
+        assertEquals("my_cool_theme", ThemeColorUtils.sanitizeThemeId(" My Cool Theme! "))
+        assertEquals("custom_template", ThemeColorUtils.sanitizeThemeId("template"))
+    }
+
+    @Test
+    fun `BuiltInThemes contains 6 valid themes and ThemeCustomizationState resolves overrides cleanly`() {
+        assertEquals(6, BuiltInThemes.ALL.size)
+        assertEquals(6, BuiltInThemes.ALL.map { it.id }.distinct().size)
+        for (theme in BuiltInThemes.ALL) {
+            assertTrue(theme.isBuiltIn)
+            assertTrue(theme.radialQualitySegments in UiThemeProfile.MIN_RADIAL_SEGMENTS..UiThemeProfile.MAX_RADIAL_SEGMENTS)
+            assertTrue(theme.particleCount in 0..UiThemeProfile.MAX_PARTICLE_COUNT)
+            assertTrue(theme.panelOpacity in UiThemeProfile.MIN_OPACITY..UiThemeProfile.MAX_OPACITY)
+        }
+
+        val state = ThemeCustomizationState(
+            activeThemeId = BuiltInThemes.MODERN_DARK_ID,
+            overrideOpacity = 0.05f, // should clamp to 0.15f
+            overrideAccentColor = 0x00FF5722, // should become opaque
+            overridePanelBgColor = 0x00112233,
+            overridePulseAnimation = false,
+            overrideParticlesEnabled = true
+        )
+        val resolved = state.resolve(BuiltInThemes.MODERN_DARK)
+        assertTrue(resolved.isCustomized)
+        assertTrue(resolved.particlesEnabled)
+        assertEquals(UiThemeProfile.MIN_OPACITY, resolved.profile.panelOpacity, 0.0001f)
+        assertEquals(0xFFFF5722.toInt(), resolved.profile.accentColor)
+        assertEquals(0xFF112233.toInt(), resolved.profile.panelBgColor)
+        assertFalse(resolved.profile.pulseAnimation)
+        assertEquals(ThemeParticleEffect.FLOATING_RUNES, resolved.profile.particleEffect)
+        assertTrue(resolved.profile.particleCount in 1..UiThemeProfile.MAX_PARTICLE_COUNT)
+    }
+
+    @Test
+    fun `ThemeTemplateGenerator creates valid PNG templates and ThemeRepository loads custom themes`() {
+        val tempDir = Files.createTempDirectory("easykeybind-theme-repo-test")
+        try {
+            val repo = ThemeRepository(tempDir)
+            val initial = repo.reload()
+            assertEquals(6, initial.size)
+
+            val templateDir = tempDir.resolve("themes").resolve("_template")
+            assertTrue(Files.isDirectory(templateDir))
+            val radialPng = Files.readAllBytes(templateDir.resolve("radial_overlay_template.png"))
+            val centerPng = Files.readAllBytes(templateDir.resolve("center_frame_template.png"))
+            val particlePng = Files.readAllBytes(templateDir.resolve("particle_template.png"))
+            val exampleJson = Files.readString(templateDir.resolve("theme_example.json"))
+
+            fun readPngDimensions(bytes: ByteArray): Pair<Int, Int> {
+                val expectedSig = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
+                assertTrue(bytes.size >= 24)
+                for (i in expectedSig.indices) {
+                    assertEquals(expectedSig[i], bytes[i])
+                }
+                val buf = ByteBuffer.wrap(bytes, 16, 8)
+                return buf.int to buf.int
+            }
+
+            assertEquals(512 to 512, readPngDimensions(radialPng))
+            assertEquals(128 to 128, readPngDimensions(centerPng))
+            assertEquals(32 to 32, readPngDimensions(particlePng))
+            assertNotNull(repo.parseThemeJson(exampleJson, "my_custom_theme", "config"))
+
+            // Saving custom theme with colliding built-in id appends _custom
+            val savedCustom = repo.saveCustomTheme(
+                BuiltInThemes.CHERRY_GROVE.copy(
+                    id = BuiltInThemes.CHERRY_GROVE_ID,
+                    displayName = "Cherry Custom",
+                    panelOpacity = 0.65f
+                )
+            )
+            assertEquals("cherry_grove_custom", savedCustom.id)
+            assertFalse(savedCustom.isBuiltIn)
+            assertFalse(repo.hasCustomPngFiles(savedCustom.id))
+
+            // Resource pack theme merges properly without touching _template
+            val rpTheme = BuiltInThemes.THE_END.copy(
+                id = "pack_violet",
+                displayName = "Pack Violet",
+                isBuiltIn = false,
+                sourceLabel = "resource_pack"
+            )
+            val reloaded = repo.reload(listOf(rpTheme))
+            assertEquals(8, reloaded.size)
+            assertNotNull(repo.findById("pack_violet"))
+            assertNotNull(repo.findById("cherry_grove_custom"))
+            assertNull(repo.findById("_template"))
+        } finally {
+            tempDir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `KeybindConfigStore persists themes exports and imports themeConfig in presets and resets cleanly`() {
+        val tempDir = Files.createTempDirectory("easykeybind-theme-store-test")
+        try {
+            val store = KeybindConfigStore(tempDir)
+            store.load()
+            assertEquals(BuiltInThemes.MODERN_DARK_ID, store.getResolvedActiveTheme().baseThemeId)
+
+            store.selectTheme(BuiltInThemes.ANCIENT_CITY_ID)
+            store.updateThemeCustomization(
+                store.getThemeCustomizationState().copy(
+                    overrideOpacity = 0.55f,
+                    overrideAccentColor = 0xFF10B981.toInt(),
+                    overrideParticlesEnabled = false
+                )
+            )
+
+            // Reload from disk preserves easykeybind-theme.json
+            val reloaded = KeybindConfigStore(tempDir)
+            reloaded.load()
+            val resolvedReloaded = reloaded.getResolvedActiveTheme()
+            assertEquals(BuiltInThemes.ANCIENT_CITY_ID, resolvedReloaded.baseThemeId)
+            assertEquals(0.55f, resolvedReloaded.profile.panelOpacity, 0.001f)
+            assertEquals(0xFF10B981.toInt(), resolvedReloaded.profile.accentColor)
+            assertFalse(resolvedReloaded.particlesEnabled)
+
+            // Save custom theme & export preset JSON containing themeConfig + fallbackTheme
+            val custom = reloaded.saveCurrentAsCustomTheme("Sculk Emerald")
+            assertEquals("sculk_emerald", custom.id)
+            val snapshot = listOf(
+                binding(
+                    id = "key.jump",
+                    key = KeyCode(KeyInputType.KEYBOARD, 32, "key.keyboard.space", "Space")
+                )
+            )
+            val presetDoc = reloaded.buildPresetDocument("Themed Export", snapshot)
+            val presetJson = reloaded.exportPresetToJson(presetDoc)
+            val parsedDoc = reloaded.parsePresetFromJson(presetJson)
+            assertNotNull(parsedDoc)
+            assertNotNull(parsedDoc.themeConfig)
+            assertEquals("sculk_emerald", parsedDoc.themeConfig?.activeThemeId)
+            assertNotNull(parsedDoc.themeConfig?.fallbackTheme)
+
+            // Import into a brand new config dir without custom themes recreates fallbackTheme automatically
+            val tempDir2 = Files.createTempDirectory("easykeybind-theme-import-test")
+            try {
+                val store2 = KeybindConfigStore(tempDir2)
+                store2.load()
+                store2.applyThemePreset(parsedDoc.themeConfig)
+                val importedResolved = store2.getResolvedActiveTheme()
+                assertEquals("sculk_emerald", importedResolved.baseThemeId)
+                assertEquals(0xFF10B981.toInt(), importedResolved.profile.accentColor)
+
+                // Reset Mod restores Modern Dark default
+                store2.resetAllToDefaults(snapshot)
+                val afterReset = store2.getResolvedActiveTheme()
+                assertEquals(BuiltInThemes.MODERN_DARK_ID, afterReset.baseThemeId)
+                assertFalse(afterReset.isCustomized)
+            } finally {
+                tempDir2.toFile().deleteRecursively()
+            }
+        } finally {
+            tempDir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `KeybindConfigStore creates and reads all files directly in easykeybind dir without migrating parent config or themes`() {
+        val baseConfigDir = Files.createTempDirectory("easykeybind-direct-dir-test")
+        try {
+            // Simulate another mod's config/themes/ and stale root files that must NEVER be touched/moved
+            val otherModThemesDir = baseConfigDir.resolve("themes/other_mod")
+            Files.createDirectories(otherModThemesDir)
+            Files.writeString(otherModThemesDir.resolve("theme.json"), "{\"otherMod\":true}")
+            Files.writeString(baseConfigDir.resolve("easykeybind-settings.json"), "{\"legacy\":true}")
+
+            val modConfigDir = baseConfigDir.toAbsolutePath().normalize().resolve("easykeybind")
+            val store = KeybindConfigStore(modConfigDir)
+            store.load()
+            store.applyAutoIgnoreRules(emptyList(), forceSave = true)
+            store.setCustomModifier("key.mod.test", KeyCode(KeyInputType.KEYBOARD, 82, "key.keyboard.r", "R"))
+            store.setContextOverride("key.mod.test", ContextOverrideMode.IN_GAME)
+            store.setRightAlt("key.mod.test", true)
+            store.setSmartRule(
+                "key.mod.test",
+                SmartRuleCondition(
+                    groups = listOf(
+                        RuleGroup(
+                            scope = RuleScope.IN_GAME,
+                            conditions = listOf(
+                                VisibilityCondition(
+                                    type = ConditionType.HOLDING_ITEM,
+                                    targets = listOf("minecraft:diamond_sword")
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+            store.selectTheme(BuiltInThemes.ANCIENT_CITY_ID)
+
+            val expectedFiles = listOf(
+                "easykeybind-chords.json",
+                "easykeybind-context-overrides.json",
+                "easykeybind-ignored.json",
+                "easykeybind-right-alt.json",
+                "easykeybind-settings.json",
+                "easykeybind-smart-rules.json",
+                "easykeybind-theme.json"
+            )
+            for (fileName in expectedFiles) {
+                assertTrue(Files.isRegularFile(modConfigDir.resolve(fileName)), "Expected $fileName inside config/easykeybind/")
+            }
+            assertTrue(Files.isDirectory(modConfigDir.resolve("presets")))
+            assertTrue(Files.isDirectory(modConfigDir.resolve("themes")))
+            assertTrue(Files.isRegularFile(modConfigDir.resolve("themes/_template/theme_example.json")))
+
+            // Parent config/themes and root files must remain untouched (no migration)
+            assertEquals("{\"otherMod\":true}", Files.readString(otherModThemesDir.resolve("theme.json")))
+            assertEquals("{\"legacy\":true}", Files.readString(baseConfigDir.resolve("easykeybind-settings.json")))
+            assertFalse(Files.exists(modConfigDir.resolve("themes/other_mod")))
+        } finally {
+            baseConfigDir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `SuppressedModScreenMatcher blocks screens from suppressed sibling mods without blocking chosen or unrelated mods`() {
+        val leftAltScope = SuppressedModScreenMatcher.SuppressedModScope(
+            allowedModIds = setOf("irons_spellbooks", "ironsspellbooks"),
+            allowedTokens = SuppressedModScreenMatcher.extractDistinctiveTokens(
+                "key.irons_spellbooks.spell_bar_scroll",
+                "Iron's Spells 'n Spellbooks"
+            ),
+            suppressedModIds = setOf("effortlessbuilding"),
+            suppressedTokens = SuppressedModScreenMatcher.extractDistinctiveTokens(
+                "key.effortlessbuilding.radial_menu",
+                "Effortless Building"
+            )
+        )
+
+        // Suppressed mod screen matching modId/package -> BLOCKED
+        assertTrue(
+            SuppressedModScreenMatcher.shouldBlockScreenOpening(
+                ScreenDescriptor(
+                    className = "nl.requios.effortlessbuilding.gui.RadialMenu",
+                    simpleName = "RadialMenu",
+                    modId = "effortlessbuilding"
+                ),
+                listOf(leftAltScope)
+            )
+        )
+
+        // Suppressed mod screen even if modId resolved as "unknown" -> still matched by package/category tokens -> BLOCKED
+        assertTrue(
+            SuppressedModScreenMatcher.shouldBlockScreenOpening(
+                ScreenDescriptor(
+                    className = "nl.requios.effortlessbuilding.gui.RadialMenu",
+                    simpleName = "RadialMenu",
+                    modId = "unknown"
+                ),
+                listOf(leftAltScope)
+            )
+        )
+
+        // Screen belonging to the CHOSEN action's mod -> ALLOWED
+        assertFalse(
+            SuppressedModScreenMatcher.shouldBlockScreenOpening(
+                ScreenDescriptor(
+                    className = "io.redspace.ironsspellbooks.gui.SpellSelectScreen",
+                    simpleName = "SpellSelectScreen",
+                    modId = "irons_spellbooks"
+                ),
+                listOf(leftAltScope)
+            )
+        )
+
+        // Unrelated mod screen -> ALLOWED
+        assertFalse(
+            SuppressedModScreenMatcher.shouldBlockScreenOpening(
+                ScreenDescriptor(
+                    className = "mezz.jei.gui.recipes.RecipesGui",
+                    simpleName = "RecipesGui",
+                    modId = "jei"
+                ),
+                listOf(leftAltScope)
+            )
+        )
+    }
+
+    @Test
+    fun `rejects OS Super and PrintScreen keys as custom modifiers and resets mouse hold tracker on focus loss`() {
+        val keyW = KeyCode(KeyInputType.KEYBOARD, 87, "key.keyboard.w", "W")
+        val keyLSuper = KeyCode(KeyInputType.KEYBOARD, QuickBindPlanner.GLFW_KEY_LEFT_SUPER, "key.keyboard.left.win", "Left Win")
+        val keyRSuper = KeyCode(KeyInputType.KEYBOARD, QuickBindPlanner.GLFW_KEY_RIGHT_SUPER, "key.keyboard.right.win", "Right Win")
+        val keyPrtSc = KeyCode(KeyInputType.KEYBOARD, QuickBindPlanner.GLFW_KEY_PRINT_SCREEN, "key.keyboard.print.screen", "Print Screen")
+        val mouseLeft = KeyCode(KeyInputType.MOUSE, 0, "key.mouse.left", "Left Button")
+
+        assertTrue(QuickBindPlanner.isSystemSuperOrPrintScreenKey(343))
+        assertTrue(QuickBindPlanner.isSystemSuperOrPrintScreenKey(347))
+        assertTrue(QuickBindPlanner.isSystemSuperOrPrintScreenKey(283))
+        assertTrue(QuickBindPlanner.isSystemSuperOrPrintScreenKey(keyLSuper))
+        assertTrue(QuickBindPlanner.isSystemSuperOrPrintScreenKey(keyRSuper))
+        assertTrue(QuickBindPlanner.isSystemSuperOrPrintScreenKey(keyPrtSc))
+        assertFalse(QuickBindPlanner.isSystemSuperOrPrintScreenKey(keyW))
+        assertFalse(QuickBindPlanner.isSystemSuperOrPrintScreenKey(mouseLeft))
+        assertFalse(QuickBindPlanner.isSystemSuperOrPrintScreenKey(null))
+
+        val kbState = VirtualKeyboardState(targetBindingId = "key.forward")
+        kbState.toggleModifierForKey(keyLSuper)
+        assertNull(kbState.customModifierKey)
+        kbState.toggleModifierForKey(keyRSuper)
+        assertNull(kbState.customModifierKey)
+        kbState.toggleModifierForKey(keyPrtSc)
+        assertNull(kbState.customModifierKey)
+
+        kbState.customModifierKey = keyLSuper
+        assertNull(kbState.customModifierKey)
+        assertEquals(ModifierFilter(KeyModifierType.NONE, null), VirtualKeyboardState.modifierFilterForKey(keyLSuper))
+        assertEquals(ModifierFilter(KeyModifierType.NONE, null), VirtualKeyboardState.modifierFilterForKey(keyPrtSc))
+        assertFalse(
+            VirtualKeyboardState.isKeyCompatibleWithModifier(
+                keyLSuper,
+                ModifierFilter(KeyModifierType.NONE, null)
+            )
+        )
+        assertFalse(
+            VirtualKeyboardState.isKeyCompatibleWithModifier(
+                keyPrtSc,
+                ModifierFilter(KeyModifierType.NONE, null)
+            )
+        )
+
+        val tempDir = Files.createTempDirectory("easykeybind-super-guard-test")
+        try {
+            val chordsFile = tempDir.resolve("easykeybind-chords.json")
+            Files.writeString(
+                chordsFile,
+                """
+                {
+                  "chords": [
+                    {
+                      "keyMappingId": "key.mod.super_bad",
+                      "inputType": "KEYBOARD",
+                      "keyValue": 343,
+                      "nameKey": "key.keyboard.left.win",
+                      "displayLabel": "Left Win"
+                    },
+                    {
+                      "keyMappingId": "key.mod.prtsc_bad",
+                      "inputType": "KEYBOARD",
+                      "keyValue": 283,
+                      "nameKey": "key.keyboard.print.screen",
+                      "displayLabel": "Print Screen"
+                    },
+                    {
+                      "keyMappingId": "key.mod.valid_w",
+                      "inputType": "KEYBOARD",
+                      "keyValue": 87,
+                      "nameKey": "key.keyboard.w",
+                      "displayLabel": "W"
+                    }
+                  ]
+                }
+                """.trimIndent()
+            )
+            val store = KeybindConfigStore(tempDir)
+            store.load()
+            assertNull(store.getCustomModifier("key.mod.super_bad"))
+            assertNull(store.getCustomModifier("key.mod.prtsc_bad"))
+            assertEquals(keyW, store.getCustomModifier("key.mod.valid_w"))
+            val savedJson = Files.readString(chordsFile)
+            assertFalse(savedJson.contains("key.mod.super_bad"))
+            assertFalse(savedJson.contains("key.mod.prtsc_bad"))
+            assertTrue(savedJson.contains("key.mod.valid_w"))
+
+            store.setCustomModifier("key.mod.attempt_rsuper", keyRSuper)
+            assertNull(store.getCustomModifier("key.mod.attempt_rsuper"))
+
+            val preset = store.buildPresetDocument(
+                name = "super-guard-preset",
+                allBindings = listOf(
+                    binding("key.mod.super_bad", key = keyW).copy(customModifier = keyLSuper),
+                    binding("key.mod.prtsc_bad", key = keyW).copy(customModifier = keyPrtSc)
+                )
+            )
+            assertTrue(preset.binds.values.all { it.customModifierType == null && it.customModifierValue == -1 })
+        } finally {
+            tempDir.toFile().deleteRecursively()
+        }
+
+        val tracker = RadialMouseHoldTracker(setOf(0, 1))
+        assertTrue(tracker.isPreHeld(0))
+        assertTrue(tracker.isPreHeld(1))
+        tracker.clearAll()
+        assertFalse(tracker.isPreHeld(0))
+        assertFalse(tracker.isPreHeld(1))
+        assertTrue(tracker.getPreHeldSnapshot().isEmpty())
+    }
+
+    @Test
+    fun `radial center hub hit test detects interior and boundary only`() {
+        assertTrue(RadialGeometry.isPointInCenterHub(100.0, 100.0, 30.0, 100.0, 100.0))
+        assertTrue(RadialGeometry.isPointInCenterHub(100.0, 100.0, 30.0, 130.0, 100.0))
+        assertTrue(RadialGeometry.isPointInCenterHub(100.0, 100.0, 30.0, 120.0, 120.0)) // dist ~28.28 <= 30
+        assertFalse(RadialGeometry.isPointInCenterHub(100.0, 100.0, 30.0, 131.0, 100.0))
+        assertFalse(RadialGeometry.isPointInCenterHub(100.0, 100.0, 0.0, 100.0, 100.0))
+    }
+
+    @Test
+    fun `filterCenterTriggerableIgnored keeps only ALWAYS_ON_PRESS and ON_CLOSE and deduplicates`() {
+        val list = listOf(
+            binding("key.always", key = keyR, ignored = true).copy(ignoreTiming = IgnoreExecutionTiming.ALWAYS_ON_PRESS),
+            binding("key.before", key = keyR, ignored = true).copy(ignoreTiming = IgnoreExecutionTiming.BEFORE_OPEN),
+            binding("key.on_open", key = keyR, ignored = true).copy(ignoreTiming = IgnoreExecutionTiming.ON_OPEN),
+            binding("key.on_close", key = keyR, ignored = true).copy(ignoreTiming = IgnoreExecutionTiming.ON_CLOSE),
+            binding("key.always", key = keyR, ignored = true).copy(ignoreTiming = IgnoreExecutionTiming.ALWAYS_ON_PRESS),
+            binding("key.not_ignored", key = keyR, ignored = false).copy(ignoreTiming = IgnoreExecutionTiming.ALWAYS_ON_PRESS)
+        )
+
+        val filtered = RadialGeometry.filterCenterTriggerableIgnored(list)
+        assertEquals(listOf("key.always", "key.on_close"), filtered.map { it.id })
+    }
+
+    @Test
+    fun `collectEligibleIgnoredModifierChords respects customModifier context smart rule and ignored flag`() {
+        val keyG = KeyCode(KeyInputType.KEYBOARD, 71, "key.keyboard.g", "G")
+        val keyH = KeyCode(KeyInputType.KEYBOARD, 72, "key.keyboard.h", "H")
+        val keyF = KeyCode(KeyInputType.KEYBOARD, 70, "key.keyboard.f", "F")
+
+        val all = listOf(
+            binding("chord.ingame.ok", key = keyG, context = KeyContextType.IN_GAME, active = true, ignored = true)
+                .copy(customModifier = keyR, ignoreTiming = IgnoreExecutionTiming.ALWAYS_ON_PRESS),
+            binding("chord.universal.ok", key = keyH, context = KeyContextType.UNIVERSAL, active = true, ignored = true)
+                .copy(customModifier = keyR, ignoreTiming = IgnoreExecutionTiming.ON_CLOSE),
+            binding("chord.gui.only", key = keyF, context = KeyContextType.GUI, active = true, ignored = true)
+                .copy(customModifier = keyR, ignoreTiming = IgnoreExecutionTiming.ALWAYS_ON_PRESS),
+            binding("chord.smart.hidden", key = keyG, context = KeyContextType.IN_GAME, active = true, ignored = true)
+                .copy(customModifier = keyR, matchesSmartRuleInCurrentState = false),
+            binding("chord.not.ignored", key = keyG, context = KeyContextType.IN_GAME, active = true, ignored = false)
+                .copy(customModifier = keyR),
+            binding("chord.other.mod", key = keyG, context = KeyContextType.IN_GAME, active = true, ignored = true)
+                .copy(customModifier = keyB)
+        )
+
+        val inGame = ConflictDetector.collectEligibleIgnoredModifierChords(keyR, all, isScreenOpen = false)
+        assertEquals(listOf("chord.ingame.ok", "chord.universal.ok"), inGame.map { it.id })
+
+        val inGui = ConflictDetector.collectEligibleIgnoredModifierChords(keyR, all, isScreenOpen = true)
+        assertEquals(listOf("chord.universal.ok", "chord.gui.only"), inGui.map { it.id })
+    }
+
+    @Test
+    fun `buildUnifiedScrollTargets preserves main slice indices and cycles with center buttons`() {
+        val targets = RadialGeometry.buildUnifiedScrollTargets(
+            mainCount = 3,
+            includeMainCenter = true,
+            satelliteCount = 2,
+            includeSatelliteCenter = true
+        )
+        assertEquals(
+            listOf(
+                RadialScrollTarget(RadialScrollTargetKind.MAIN_SLICE, 0),
+                RadialScrollTarget(RadialScrollTargetKind.MAIN_SLICE, 1),
+                RadialScrollTarget(RadialScrollTargetKind.MAIN_SLICE, 2),
+                RadialScrollTarget(RadialScrollTargetKind.MAIN_CENTER, -1),
+                RadialScrollTarget(RadialScrollTargetKind.SATELLITE_SLICE, 0),
+                RadialScrollTarget(RadialScrollTargetKind.SATELLITE_SLICE, 1),
+                RadialScrollTarget(RadialScrollTargetKind.SATELLITE_CENTER, -1)
+            ),
+            targets
+        )
+
+        // RememberChoiceTracker compatibility: main indices stay 0..mainCount-1
+        val remembered = RememberChoiceTracker.resolveInitialRememberedIndex(
+            rememberChoiceEnabled = true,
+            rememberedIndex = 2,
+            sliceCount = 3
+        )
+        assertEquals(2, remembered)
+        assertEquals(RadialScrollTarget(RadialScrollTargetKind.MAIN_SLICE, 2), targets[remembered!!])
+
+        // Scroll forward from last main slice -> main center -> satellite slice -> satellite center -> wrap to 0
+        var idx = 2
+        idx = RadialGeometry.stepUnifiedTargetIndex(idx, -1.0, targets)
+        assertEquals(3, idx)
+        assertEquals(RadialScrollTargetKind.MAIN_CENTER, targets[idx].kind)
+
+        idx = RadialGeometry.stepUnifiedTargetIndex(idx, -1.0, targets)
+        assertEquals(4, idx)
+        assertEquals(RadialScrollTargetKind.SATELLITE_SLICE, targets[idx].kind)
+
+        idx = RadialGeometry.stepUnifiedTargetIndex(idx, -1.0, targets)
+        assertEquals(5, idx)
+
+        idx = RadialGeometry.stepUnifiedTargetIndex(idx, -1.0, targets)
+        assertEquals(6, idx)
+        assertEquals(RadialScrollTargetKind.SATELLITE_CENTER, targets[idx].kind)
+
+        idx = RadialGeometry.stepUnifiedTargetIndex(idx, -1.0, targets)
+        assertEquals(0, idx)
+
+        // Scroll backward from 0 -> wraps to satellite center
+        idx = RadialGeometry.stepUnifiedTargetIndex(0, 1.0, targets)
+        assertEquals(6, idx)
+        assertEquals(RadialScrollTargetKind.SATELLITE_CENTER, targets[idx].kind)
+    }
+
+    @Test
+    fun `evaluateRadialSecondaryIgnoredBindings enforces all 4 timing rules and blocks non-ignored`() {
+        val keyW = KeyCode(KeyInputType.KEYBOARD, 87, "key.keyboard.w", "W")
+        val keySpace = KeyCode(KeyInputType.KEYBOARD, 32, "key.keyboard.space", "Space")
+        val keyG = KeyCode(KeyInputType.KEYBOARD, 71, "key.keyboard.g", "G")
+        val keyF = KeyCode(KeyInputType.KEYBOARD, 70, "key.keyboard.f", "F")
+        val keyK = KeyCode(KeyInputType.KEYBOARD, 75, "key.keyboard.k", "K")
+
+        val all = listOf(
+            // Non-ignored on W must be blocked completely while radial is open
+            binding("key.non_ignored_w", key = keyW, ignored = false)
+                .copy(ignoreTiming = IgnoreExecutionTiming.ALWAYS_ON_PRESS),
+            // ALWAYS_ON_PRESS on W must run immediately
+            binding("key.forward", key = keyW, ignored = true)
+                .copy(ignoreTiming = IgnoreExecutionTiming.ALWAYS_ON_PRESS),
+            // BEFORE_OPEN on Space must NOT run while radial is already open
+            binding("key.before_open", key = keySpace, ignored = true)
+                .copy(ignoreTiming = IgnoreExecutionTiming.BEFORE_OPEN),
+            // ON_OPEN on G must NOT run while radial is already open
+            binding("key.on_open", key = keyG, ignored = true)
+                .copy(ignoreTiming = IgnoreExecutionTiming.ON_OPEN),
+            // ON_CLOSE on F must be queued for radial close
+            binding("key.on_close", key = keyF, ignored = true)
+                .copy(ignoreTiming = IgnoreExecutionTiming.ON_CLOSE),
+            // Explicit CONTROL + K overrides NONE + K when Ctrl is held
+            binding("key.plain_k_always", key = keyK, modifier = KeyModifierType.NONE, ignored = true)
+                .copy(ignoreTiming = IgnoreExecutionTiming.ALWAYS_ON_PRESS),
+            binding("key.ctrl_k_on_close", key = keyK, modifier = KeyModifierType.CONTROL, ignored = true)
+                .copy(ignoreTiming = IgnoreExecutionTiming.ON_CLOSE),
+            // GUI-only ON_CLOSE must respect isScreenOpen
+            binding("key.gui_only_f", key = keyF, context = KeyContextType.GUI, ignored = true)
+                .copy(ignoreTiming = IgnoreExecutionTiming.ON_CLOSE)
+        )
+
+        // Holding Left Ctrl while pressing secondary W (NONE) falls back to NONE ignored bindings
+        val wDecision = ConflictDetector.evaluateRadialSecondaryIgnoredBindings(
+            pressedKey = keyW,
+            activeModifiers = setOf(KeyModifierType.CONTROL),
+            allBindings = all,
+            isScreenOpen = false
+        )
+        assertEquals(listOf("key.forward"), wDecision.alwaysOnPressBindings.map { it.id })
+        assertTrue(wDecision.onCloseBindings.isEmpty())
+
+        // BEFORE_OPEN and ON_OPEN are strictly excluded while radial is open
+        val spaceDecision = ConflictDetector.evaluateRadialSecondaryIgnoredBindings(
+            pressedKey = keySpace,
+            activeModifiers = emptySet(),
+            allBindings = all,
+            isScreenOpen = false
+        )
+        assertTrue(spaceDecision.alwaysOnPressBindings.isEmpty())
+        assertTrue(spaceDecision.onCloseBindings.isEmpty())
+
+        val gDecision = ConflictDetector.evaluateRadialSecondaryIgnoredBindings(
+            pressedKey = keyG,
+            activeModifiers = emptySet(),
+            allBindings = all,
+            isScreenOpen = false
+        )
+        assertTrue(gDecision.alwaysOnPressBindings.isEmpty())
+        assertTrue(gDecision.onCloseBindings.isEmpty())
+
+        // ON_CLOSE on F is queued when in-game, and GUI-only is filtered by isScreenOpen
+        val fInGame = ConflictDetector.evaluateRadialSecondaryIgnoredBindings(
+            pressedKey = keyF,
+            activeModifiers = emptySet(),
+            allBindings = all,
+            isScreenOpen = false
+        )
+        assertTrue(fInGame.alwaysOnPressBindings.isEmpty())
+        assertEquals(listOf("key.on_close"), fInGame.onCloseBindings.map { it.id })
+
+        val fInGui = ConflictDetector.evaluateRadialSecondaryIgnoredBindings(
+            pressedKey = keyF,
+            activeModifiers = emptySet(),
+            allBindings = all,
+            isScreenOpen = true
+        )
+        assertEquals(listOf("key.gui_only_f"), fInGui.onCloseBindings.map { it.id })
+
+        // Explicit CONTROL + K wins over NONE + K when Ctrl is held
+        val kWithCtrl = ConflictDetector.evaluateRadialSecondaryIgnoredBindings(
+            pressedKey = keyK,
+            activeModifiers = setOf(KeyModifierType.CONTROL),
+            allBindings = all,
+            isScreenOpen = false
+        )
+        assertTrue(kWithCtrl.alwaysOnPressBindings.isEmpty())
+        assertEquals(listOf("key.ctrl_k_on_close"), kWithCtrl.onCloseBindings.map { it.id })
+    }
+
+    @Test
+    fun `ThemeCustomizationState and KeybindConfigStore handle borderStyle and particleDensity overrides and persistence`() {
+        assertEquals(0, ThemeParticleDensity.OFF.count)
+        assertEquals(10, ThemeParticleDensity.LOW.count)
+        assertEquals(20, ThemeParticleDensity.NORMAL.count)
+        assertEquals(ThemeParticleDensity.OFF, ThemeParticleDensity.fromCount(14, enabled = false))
+        assertEquals(ThemeParticleDensity.LOW, ThemeParticleDensity.fromCount(10, enabled = true))
+        assertEquals(ThemeParticleDensity.NORMAL, ThemeParticleDensity.fromCount(20, enabled = true))
+
+        // Modern Dark defaults: THIN border and particles OFF
+        val baseState = ThemeCustomizationState(activeThemeId = BuiltInThemes.MODERN_DARK_ID)
+        assertFalse(baseState.hasOverrides())
+        val baseResolved = baseState.resolve(BuiltInThemes.MODERN_DARK)
+        assertEquals(ThemeBorderStyle.THIN, baseResolved.profile.borderStyle)
+        assertEquals(ThemeParticleDensity.OFF, baseResolved.particleDensity)
+        assertFalse(baseResolved.particlesEnabled)
+
+        // Enabling particleDensity LOW on Modern Dark activates FLOATING_RUNES with 10 particles and GLOW border
+        val customized = baseState.copy(
+            overrideBorderStyle = ThemeBorderStyle.GLOW,
+            overrideParticleDensity = ThemeParticleDensity.LOW
+        )
+        assertTrue(customized.hasOverrides())
+        val customResolved = customized.resolve(BuiltInThemes.MODERN_DARK)
+        assertEquals(ThemeBorderStyle.GLOW, customResolved.profile.borderStyle)
+        assertEquals(ThemeParticleDensity.LOW, customResolved.particleDensity)
+        assertEquals(10, customResolved.profile.particleCount)
+        assertEquals(ThemeParticleEffect.FLOATING_RUNES, customResolved.profile.particleEffect)
+        assertTrue(customResolved.particlesEnabled)
+        assertTrue(customResolved.isCustomized)
+
+        // UiThemeDto parses borderStyle cleanly and falls back safely on invalid input
+        val dtoValid = UiThemeDto(id = "test_glow", borderStyle = "glow").toProfile("test_glow")
+        assertEquals(ThemeBorderStyle.GLOW, dtoValid.borderStyle)
+        val dtoInvalid = UiThemeDto(id = "test_fallback", borderStyle = "invalid_style").toProfile("test_fallback")
+        assertEquals(ThemeBorderStyle.MEDIUM, dtoInvalid.borderStyle)
+
+        // Store disk persistence + preset export/import round-trip for borderStyle and particleDensity
+        val tempDir = Files.createTempDirectory("easykeybind-theme-polish-test")
+        try {
+            val store = KeybindConfigStore(tempDir)
+            store.load()
+            store.selectTheme(BuiltInThemes.MODERN_DARK_ID)
+            store.updateThemeCustomization(
+                store.getThemeCustomizationState().copy(
+                    overrideBorderStyle = ThemeBorderStyle.GLOW,
+                    overrideParticleDensity = ThemeParticleDensity.NORMAL,
+                    overrideParticlesEnabled = true
+                )
+            )
+
+            val reloaded = KeybindConfigStore(tempDir)
+            reloaded.load()
+            val resolvedReloaded = reloaded.getResolvedActiveTheme()
+            assertEquals(ThemeBorderStyle.GLOW, resolvedReloaded.profile.borderStyle)
+            assertEquals(ThemeParticleDensity.NORMAL, resolvedReloaded.particleDensity)
+            assertEquals(20, resolvedReloaded.profile.particleCount)
+            assertTrue(resolvedReloaded.particlesEnabled)
+
+            val presetDoc = reloaded.buildPresetDocument("Polish Export", emptyList())
+            val parsed = reloaded.parsePresetFromJson(reloaded.exportPresetToJson(presetDoc))
+            assertNotNull(parsed)
+            assertEquals("GLOW", parsed.themeConfig?.overrideBorderStyle)
+            assertEquals("NORMAL", parsed.themeConfig?.overrideParticleDensity)
+
+            reloaded.selectTheme(BuiltInThemes.MODERN_DARK_ID)
+            val resetResolved = reloaded.getResolvedActiveTheme()
+            assertEquals(BuiltInThemes.MODERN_DARK_ID, resetResolved.baseThemeId)
+            assertEquals(ThemeBorderStyle.THIN, resetResolved.profile.borderStyle)
+            assertEquals(ThemeParticleDensity.OFF, resetResolved.particleDensity)
+            assertFalse(resetResolved.isCustomized)
+        } finally {
+            tempDir.toFile().deleteRecursively()
+        }
+    }
 }
+
 

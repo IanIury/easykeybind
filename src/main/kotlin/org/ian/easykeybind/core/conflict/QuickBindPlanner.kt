@@ -23,21 +23,36 @@ data class QuickAssignPlan(
  */
 object QuickBindPlanner {
 
+    const val GLFW_KEY_PRINT_SCREEN = 283
+    const val GLFW_KEY_LEFT_SUPER = 343
+    const val GLFW_KEY_RIGHT_SUPER = 347
+
+    fun isSystemSuperOrPrintScreenKey(glfwCode: Int): Boolean {
+        return glfwCode == GLFW_KEY_PRINT_SCREEN ||
+            glfwCode == GLFW_KEY_LEFT_SUPER ||
+            glfwCode == GLFW_KEY_RIGHT_SUPER
+    }
+
+    fun isSystemSuperOrPrintScreenKey(key: KeyCode?): Boolean {
+        if (key == null || key.isUnknown) return false
+        return key.type == KeyInputType.KEYBOARD && isSystemSuperOrPrintScreenKey(key.value)
+    }
+
     private val ALWAYS_BLOCKED_KEYS = setOf(
         256, // Escape
         280, // CapsLock
         281, // ScrollLock
         282, // NumLock
-        283, // PrintScreen
+        GLFW_KEY_PRINT_SCREEN, // PrintScreen
         284, // Pause
         340, // Left Shift
         341, // Left Ctrl
         342, // Left Alt
-        343, // Left Super / Windows
+        GLFW_KEY_LEFT_SUPER, // Left Super / Windows
         344, // Right Shift
         345, // Right Ctrl
         346, // Right Alt
-        347, // Right Super / Windows
+        GLFW_KEY_RIGHT_SUPER, // Right Super / Windows
         348  // Menu
     )
 

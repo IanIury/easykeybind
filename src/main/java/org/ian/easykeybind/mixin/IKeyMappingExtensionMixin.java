@@ -27,9 +27,24 @@ public interface IKeyMappingExtensionMixin {
         CallbackInfoReturnable<Boolean> cir
     ) {
         if ((Object) this instanceof KeyMapping self) {
-            KeyMapping activeExclusive = ExclusiveDispatchContext.getActiveMapping();
-            if (activeExclusive != null) {
-                if (self != activeExclusive) {
+            if (KeyConflictResolver.INSTANCE.isMappingSuppressedUntilPhysicalRelease(self)) {
+                cir.setReturnValue(false);
+                return;
+            }
+            if (SimulatedKeyDispatcher.isActiveWorldIgnoredMapping(self)
+                && !ExclusiveDispatchContext.isStrictExclusive()) {
+                cir.setReturnValue(keyCode != InputConstants.UNKNOWN && self.getKey().equals(keyCode));
+                return;
+            }
+            if (ExclusiveDispatchContext.isAnyActive()) {
+                if (!ExclusiveDispatchContext.isMappingAllowed(self)) {
+                    if (!ExclusiveDispatchContext.isStrictExclusive()
+                        && !ExclusiveDispatchContext.sharesPhysicalKeyWithAnyActive(self)
+                        && (SimulatedKeyDispatcher.isActiveIgnoredMapping(self)
+                            || KeyConflictResolver.INSTANCE.isSecondaryRadialHoldMapping(self))) {
+                        cir.setReturnValue(keyCode != InputConstants.UNKNOWN && self.getKey().equals(keyCode));
+                        return;
+                    }
                     cir.setReturnValue(false);
                     return;
                 }
@@ -39,6 +54,14 @@ public interface IKeyMappingExtensionMixin {
                     cir.setReturnValue(true);
                     return;
                 }
+            }
+            if (SimulatedKeyDispatcher.isActiveIgnoredMapping(self)) {
+                if (keyCode != InputConstants.UNKNOWN && self.getKey().equals(keyCode)) {
+                    cir.setReturnValue(true);
+                } else {
+                    cir.setReturnValue(false);
+                }
+                return;
             }
             if (KeyConflictResolver.INSTANCE.isKeySuppressedDuringCloseTransition(self.getKey())) {
                 cir.setReturnValue(false);
@@ -67,7 +90,8 @@ public interface IKeyMappingExtensionMixin {
             }
             if (keyCode != InputConstants.UNKNOWN
                 && self.getKey().equals(keyCode)
-                && KeyConflictResolver.INSTANCE.isPendingSoloHoldMapping(self)) {
+                && (KeyConflictResolver.INSTANCE.isPendingSoloHoldMapping(self)
+                    || KeyConflictResolver.INSTANCE.isSecondaryRadialHoldMapping(self))) {
                 cir.setReturnValue(true);
             }
         }
@@ -83,13 +107,32 @@ public interface IKeyMappingExtensionMixin {
         CallbackInfoReturnable<Boolean> cir
     ) {
         if ((Object) this instanceof KeyMapping self) {
-            KeyMapping activeExclusive = ExclusiveDispatchContext.getActiveMapping();
-            if (activeExclusive != null) {
-                if (self != activeExclusive) {
+            if (KeyConflictResolver.INSTANCE.isMappingSuppressedUntilPhysicalRelease(self)) {
+                cir.setReturnValue(false);
+                return;
+            }
+            if (SimulatedKeyDispatcher.isActiveWorldIgnoredMapping(self)
+                && !ExclusiveDispatchContext.isStrictExclusive()) {
+                cir.setReturnValue(true);
+                return;
+            }
+            if (ExclusiveDispatchContext.isAnyActive()) {
+                if (!ExclusiveDispatchContext.isMappingAllowed(self)) {
+                    if (!ExclusiveDispatchContext.isStrictExclusive()
+                        && !ExclusiveDispatchContext.sharesPhysicalKeyWithAnyActive(self)
+                        && (SimulatedKeyDispatcher.isActiveIgnoredMapping(self)
+                            || KeyConflictResolver.INSTANCE.isSecondaryRadialHoldMapping(self))) {
+                        cir.setReturnValue(true);
+                        return;
+                    }
                     cir.setReturnValue(false);
                     return;
                 }
                 cir.setReturnValue(self.getKeyConflictContext().isActive());
+                return;
+            }
+            if (SimulatedKeyDispatcher.isActiveIgnoredMapping(self)) {
+                cir.setReturnValue(true);
                 return;
             }
             if (KeyConflictResolver.INSTANCE.isKeySuppressedDuringCloseTransition(self.getKey())) {
@@ -114,7 +157,8 @@ public interface IKeyMappingExtensionMixin {
                 cir.setReturnValue(true);
                 return;
             }
-            if (KeyConflictResolver.INSTANCE.isPendingSoloHoldMapping(self)) {
+            if (KeyConflictResolver.INSTANCE.isPendingSoloHoldMapping(self)
+                || KeyConflictResolver.INSTANCE.isSecondaryRadialHoldMapping(self)) {
                 cir.setReturnValue(true);
             }
         }

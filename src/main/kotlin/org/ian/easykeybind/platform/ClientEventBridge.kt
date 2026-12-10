@@ -5,6 +5,7 @@ import net.minecraft.client.KeyMapping
 import net.minecraft.client.Minecraft
 import net.minecraft.client.player.LocalPlayer
 import net.minecraft.world.entity.ai.attributes.Attributes
+import net.minecraft.world.entity.player.Player
 import net.neoforged.bus.api.EventPriority
 import net.neoforged.neoforge.client.event.ClientPlayerNetworkEvent
 import net.neoforged.neoforge.client.event.ClientTickEvent
@@ -13,6 +14,7 @@ import net.neoforged.neoforge.client.event.RenderFrameEvent
 import net.neoforged.neoforge.client.event.ScreenEvent
 import net.neoforged.neoforge.common.NeoForge
 import org.ian.easykeybind.client.ui.RadialKeybindScreen
+import org.ian.easykeybind.mixin.KeyMappingAccessor
 import org.lwjgl.glfw.GLFW
 
 /**
@@ -36,6 +38,10 @@ object ClientEventBridge {
             }
         }
 
+        bus.addListener(EventPriority.LOWEST, false, ScreenEvent.Init.Post::class.java) { event ->
+            ClientPlatformAdapter.onScreenInitPost(event)
+        }
+
         bus.addListener(EventPriority.LOWEST, false, ScreenEvent.Render.Post::class.java) { event ->
             SimulatedKeyDispatcher.onScreenRenderPost(event.screen)
         }
@@ -45,10 +51,17 @@ object ClientEventBridge {
         }
 
         bus.addListener(EventPriority.HIGHEST, false, ClientTickEvent.Pre::class.java) { _ ->
+            if (!KeyConflictResolver.isWindowActiveAndFocused()) {
+                KeyConflictResolver.onWindowFocusLostIfNeeded()
+                return@addListener
+            }
             if (!KeyConflictResolver.isScreenMaskedForRadial()) {
                 KeyConflictResolver.onClientTickPre()
-                SimulatedKeyDispatcher.onClientTickPre()
+            } else {
+                KeyConflictResolver.syncSecondaryHeldKeysForRadialIfOpen()
             }
+            syncRadialSprintState()
+            SimulatedKeyDispatcher.onClientTickPre()
         }
 
         bus.addListener(EventPriority.NORMAL, false, ClientTickEvent.Post::class.java) { _ ->
@@ -58,14 +71,27 @@ object ClientEventBridge {
         }
 
         bus.addListener(EventPriority.LOWEST, false, ClientTickEvent.Post::class.java) { _ ->
-            if (!KeyConflictResolver.isScreenMaskedForRadial()) {
-                SimulatedKeyDispatcher.onClientTickPost()
+            SimulatedKeyDispatcher.onClientTickPost()
+            syncRadialSprintState()
+        }
+
+        bus.addListener(EventPriority.HIGHEST, false, ScreenEvent.Opening::class.java) { event ->
+            if (KeyConflictResolver.tryBlockSuppressedModScreenOpening(event.newScreen) ||
+                KeyConflictResolver.tryInterceptScreenOpeningDuringRadial(event)
+            ) {
+                event.isCanceled = true
             }
         }
 
+        bus.addListener(EventPriority.LOWEST, false, ScreenEvent.Opening::class.java) { event ->
+            RecentScreenTracker.record(event.newScreen)
+            SimulatedKeyDispatcher.onExternalScreenOpenedFromIgnored(event.newScreen)
+        }
+
         bus.addListener(EventPriority.NORMAL, false, ClientPlayerNetworkEvent.LoggingOut::class.java) { _ ->
-            SimulatedKeyDispatcher.clearAll()
+            SimulatedKeyDispatcher.clearAll(includeIgnored = true)
             DoubleTapGraceTracker.clear()
+            RecentScreenTracker.clear()
             KeyConflictResolver.resetModShortcutState(clearPhysicalKeys = true)
         }
 
@@ -86,13 +112,23 @@ object ClientEventBridge {
         val input = event.input
         val player = event.entity
 
-        val up = !radial.isTriggeredByMapping(options.keyUp) && isPhysicalMappingDown(window, options.keyUp)
-        val down = !radial.isTriggeredByMapping(options.keyDown) && isPhysicalMappingDown(window, options.keyDown)
-        val left = !radial.isTriggeredByMapping(options.keyLeft) && isPhysicalMappingDown(window, options.keyLeft)
-        val right = !radial.isTriggeredByMapping(options.keyRight) && isPhysicalMappingDown(window, options.keyRight)
-        val jump = !radial.isTriggeredByMapping(options.keyJump) && isPhysicalMappingDown(window, options.keyJump)
-        val sneak = !radial.isTriggeredByMapping(options.keyShift) && isPhysicalMappingDown(window, options.keyShift)
-        val sprint = !radial.isTriggeredByMapping(options.keySprint) && isPhysicalMappingDown(window, options.keySprint)
+        val up = KeyConflictResolver.isMovementMappingAllowedDuringRadial(options.keyUp, radial) &&
+            isPhysicalMappingDown(window, options.keyUp)
+        val down = KeyConflictResolver.isMovementMappingAllowedDuringRadial(options.keyDown, radial) &&
+            isPhysicalMappingDown(window, options.keyDown)
+        val left = KeyConflictResolver.isMovementMappingAllowedDuringRadial(options.keyLeft, radial) &&
+            isPhysicalMappingDown(window, options.keyLeft)
+        val right = KeyConflictResolver.isMovementMappingAllowedDuringRadial(options.keyRight, radial) &&
+            isPhysicalMappingDown(window, options.keyRight)
+        val jump = KeyConflictResolver.isMovementMappingAllowedDuringRadial(options.keyJump, radial) &&
+            isPhysicalMappingDown(window, options.keyJump)
+        val sneak = KeyConflictResolver.isMovementMappingAllowedDuringRadial(options.keyShift, radial) &&
+            isPhysicalMappingDown(window, options.keyShift)
+        val sprint = SimulatedKeyDispatcher.isActiveWorldIgnoredMapping(options.keySprint) ||
+            options.keySprint.isDown || (
+                KeyConflictResolver.isMovementMappingAllowedDuringRadial(options.keySprint, radial) &&
+                    isPhysicalMappingDown(window, options.keySprint)
+            )
 
         input.up = up
         input.down = down
@@ -103,6 +139,7 @@ object ClientEventBridge {
         input.jumping = jump
         input.shiftKeyDown = sneak
 
+        val movingForward = input.forwardImpulse > 0f
         val movingSlowly = (player as? LocalPlayer)?.isMovingSlowly
             ?: (player.isCrouching || player.isVisuallyCrawling)
         if (movingSlowly) {
@@ -111,7 +148,55 @@ object ClientEventBridge {
             input.forwardImpulse *= sneakSpeed
         }
 
-        if (sprint && input.forwardImpulse > 0f && !sneak && !player.isUsingItem && player.foodData.foodLevel > 6) {
+        applyRadialSprintState(player, options.keySprint, sprint, movingForward, sneak)
+    }
+
+    internal fun syncRadialSprintState() {
+        val mc = Minecraft.getInstance()
+        val radial = (mc.screen as? RadialKeybindScreen)
+            ?: KeyConflictResolver.getMaskedRadialScreenOrNull()
+            ?: KeyConflictResolver.getActiveOrOpeningRadialScreen()
+            ?: return
+        if (radial.getParentScreenOrNull() != null) return
+        val player = mc.player ?: return
+        val window = mc.window?.window ?: return
+        if (window == 0L || !KeyConflictResolver.isWindowActiveAndFocused(mc)) return
+
+        val options = mc.options
+        val sprintDown = SimulatedKeyDispatcher.isActiveWorldIgnoredMapping(options.keySprint) ||
+            options.keySprint.isDown || (
+                KeyConflictResolver.isMovementMappingAllowedDuringRadial(options.keySprint, radial) &&
+                    isPhysicalMappingDown(window, options.keySprint)
+            )
+        val up = KeyConflictResolver.isMovementMappingAllowedDuringRadial(options.keyUp, radial) &&
+            isPhysicalMappingDown(window, options.keyUp)
+        val down = KeyConflictResolver.isMovementMappingAllowedDuringRadial(options.keyDown, radial) &&
+            isPhysicalMappingDown(window, options.keyDown)
+        val sneak = KeyConflictResolver.isMovementMappingAllowedDuringRadial(options.keyShift, radial) &&
+            isPhysicalMappingDown(window, options.keyShift)
+        val movingForward = (up && !down) || ((player as? LocalPlayer)?.input?.forwardImpulse ?: 0f) > 0f
+
+        applyRadialSprintState(player, options.keySprint, sprintDown, movingForward, sneak)
+    }
+
+    private fun applyRadialSprintState(
+        player: Player,
+        sprintMapping: KeyMapping,
+        sprintKeyDown: Boolean,
+        movingForward: Boolean,
+        sneak: Boolean
+    ) {
+        if (sprintKeyDown) {
+            (sprintMapping as KeyMappingAccessor).`easykeybind$setIsDown`(true)
+        }
+        val canSprint = sprintKeyDown &&
+            movingForward &&
+            !sneak &&
+            !player.isShiftKeyDown &&
+            !player.horizontalCollision &&
+            !player.isUsingItem &&
+            (player.isSprinting || player.foodData.foodLevel > 6 || player.abilities.mayfly)
+        if (canSprint) {
             player.isSprinting = true
         }
     }
@@ -120,7 +205,13 @@ object ClientEventBridge {
         if (mapping.isUnbound) return false
         val key = mapping.key
         return when (key.type) {
-            InputConstants.Type.KEYSYM -> InputConstants.isKeyDown(window, key.value)
+            InputConstants.Type.KEYSYM -> {
+                if (key.value == GLFW.GLFW_KEY_LEFT_CONTROL && KeyConflictResolver.isSyntheticLeftCtrlActive()) {
+                    false
+                } else {
+                    InputConstants.isKeyDown(window, key.value)
+                }
+            }
             InputConstants.Type.MOUSE -> GLFW.glfwGetMouseButton(window, key.value) == GLFW.GLFW_PRESS
             InputConstants.Type.SCANCODE -> KeyConflictResolver.isScancodePhysicallyDown(window, key.value)
         }

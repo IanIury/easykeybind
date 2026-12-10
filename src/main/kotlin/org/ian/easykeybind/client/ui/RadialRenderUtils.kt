@@ -9,6 +9,7 @@ import net.minecraft.client.Minecraft
 import net.minecraft.client.gui.Font
 import net.minecraft.client.gui.GuiGraphics
 import net.minecraft.client.renderer.GameRenderer
+import org.ian.easykeybind.core.theme.ThemeColorUtils
 import org.ian.easykeybind.platform.CachedModIcon
 import org.lwjgl.opengl.GL11
 import kotlin.math.PI
@@ -47,17 +48,19 @@ object RadialRenderUtils {
     val KEY_MODIFIER_PURE_TEXT: Int = 0xFFFAF5FF.toInt()
     val KEY_SELECTED_BORDER: Int = 0xFFFACC15.toInt()
 
-    private const val FULL_CIRCLE_SEGMENTS = 360
     private const val FEATHER_PX = 1.6f
 
+    private fun qualitySegments(): Int = UiTheme.RADIAL_QUALITY_SEGMENTS.coerceIn(128, 180)
+
     private fun segmentsForSpan(spanRad: Double): Int {
+        val fullSegments = qualitySegments()
         val ratio = kotlin.math.abs(spanRad) / (PI * 2.0)
-        return (FULL_CIRCLE_SEGMENTS * ratio).roundToInt().coerceIn(48, FULL_CIRCLE_SEGMENTS)
+        return (fullSegments * ratio).roundToInt().coerceIn(32, fullSegments)
     }
 
     /**
-     * Draws an anti-aliased annular sector using TRIANGLE_STRIP with high angular resolution
-     * (>= 168 segments per full circle) and 1.5px alpha-gradient feathering along both inner & outer edges.
+     * Draws an anti-aliased annular sector using TRIANGLE_STRIP with configurable smooth resolution
+     * (128-180 segments per full circle) and 1.6px alpha-gradient feathering along both inner & outer edges.
      */
     fun drawSmoothAnnularSector(
         guiGraphics: GuiGraphics,
@@ -120,9 +123,10 @@ object RadialRenderUtils {
         RenderSystem.setShader(GameRenderer::getPositionColorShader)
 
         val fan = Tesselator.getInstance().begin(VertexFormat.Mode.TRIANGLE_FAN, DefaultVertexFormat.POSITION_COLOR)
+        val segments = qualitySegments()
         fan.addVertex(matrix, centerX, centerY, 0f).setColor(argbColor)
-        for (i in 0..FULL_CIRCLE_SEGMENTS) {
-            val angle = (PI * 2.0 * i) / FULL_CIRCLE_SEGMENTS
+        for (i in 0..segments) {
+            val angle = (PI * 2.0 * i) / segments
             val vx = centerX + cos(angle).toFloat() * coreRadius
             val vy = centerY + sin(angle).toFloat() * coreRadius
             fan.addVertex(matrix, vx, vy, 0f).setColor(argbColor)
@@ -130,7 +134,7 @@ object RadialRenderUtils {
         BufferUploader.drawWithShader(fan.buildOrThrow())
 
         // 1.5px outer anti-aliasing feather
-        drawStripBand(matrix, centerX, centerY, coreRadius, radius, 0.0, PI * 2.0, argbColor, zeroAlphaColor, FULL_CIRCLE_SEGMENTS)
+        drawStripBand(matrix, centerX, centerY, coreRadius, radius, 0.0, PI * 2.0, argbColor, zeroAlphaColor, segments)
 
         RenderSystem.enableCull()
     }
@@ -166,6 +170,49 @@ object RadialRenderUtils {
         drawStripBand(matrix, centerX, centerY, innerEdge, innerCore, startAngleRad, endAngleRad, zeroAlpha, argbColor, segments)
         drawStripBand(matrix, centerX, centerY, innerCore, outerCore, startAngleRad, endAngleRad, argbColor, argbColor, segments)
         drawStripBand(matrix, centerX, centerY, outerCore, outerEdge, startAngleRad, endAngleRad, argbColor, zeroAlpha, segments)
+
+        RenderSystem.enableCull()
+    }
+
+    /**
+     * Draws an anti-aliased dashed circular ring around a radial disc for Edit Layout Mode feedback.
+     */
+    fun drawSmoothDashedArcRing(
+        guiGraphics: GuiGraphics,
+        centerX: Float,
+        centerY: Float,
+        radius: Float,
+        coreThickness: Float,
+        dashCount: Int = 28,
+        dutyCycle: Float = 0.52f,
+        rotationOffsetRad: Double = 0.0,
+        argbColor: Int
+    ) {
+        if (radius <= 2f || dashCount <= 0) return
+        val halfCore = coreThickness * 0.5f
+        val innerEdge = max(0f, radius - halfCore - FEATHER_PX)
+        val innerCore = max(0f, radius - halfCore)
+        val outerCore = radius + halfCore
+        val outerEdge = radius + halfCore + FEATHER_PX
+        val zeroAlpha = argbColor and 0x00FFFFFF
+        val step = (PI * 2.0) / dashCount
+        val dashSpan = step * dutyCycle.coerceIn(0.15f, 0.90f)
+        val segsPerDash = max(4, (qualitySegments() / dashCount).coerceAtMost(14))
+
+        guiGraphics.flush()
+        val matrix = guiGraphics.pose().last().pose()
+        RenderSystem.enableBlend()
+        RenderSystem.defaultBlendFunc()
+        RenderSystem.disableCull()
+        RenderSystem.setShader(GameRenderer::getPositionColorShader)
+
+        for (i in 0 until dashCount) {
+            val startAngle = rotationOffsetRad + i * step
+            val endAngle = startAngle + dashSpan
+            drawStripBand(matrix, centerX, centerY, innerEdge, innerCore, startAngle, endAngle, zeroAlpha, argbColor, segsPerDash)
+            drawStripBand(matrix, centerX, centerY, innerCore, outerCore, startAngle, endAngle, argbColor, argbColor, segsPerDash)
+            drawStripBand(matrix, centerX, centerY, outerCore, outerEdge, startAngle, endAngle, argbColor, zeroAlpha, segsPerDash)
+        }
 
         RenderSystem.enableCull()
     }
@@ -234,6 +281,7 @@ object RadialRenderUtils {
         val coreColor = (maxAlpha.coerceIn(0, 255) shl 24)
         val midColor = ((maxAlpha * 0.42f).roundToInt().coerceIn(0, 255) shl 24)
         val zeroColor = 0x00000000
+        val segments = qualitySegments()
 
         guiGraphics.flush()
         val matrix = guiGraphics.pose().last().pose()
@@ -244,15 +292,15 @@ object RadialRenderUtils {
 
         val fan = Tesselator.getInstance().begin(VertexFormat.Mode.TRIANGLE_FAN, DefaultVertexFormat.POSITION_COLOR)
         fan.addVertex(matrix, sx, sy, 0f).setColor(coreColor)
-        for (i in 0..FULL_CIRCLE_SEGMENTS) {
-            val angle = (PI * 2.0 * i) / FULL_CIRCLE_SEGMENTS
+        for (i in 0..segments) {
+            val angle = (PI * 2.0 * i) / segments
             fan.addVertex(matrix, sx + cos(angle).toFloat() * innerR, sy + sin(angle).toFloat() * innerR, 0f)
                 .setColor(coreColor)
         }
         BufferUploader.drawWithShader(fan.buildOrThrow())
 
-        drawStripBand(matrix, sx, sy, innerR, midR, 0.0, PI * 2.0, coreColor, midColor, FULL_CIRCLE_SEGMENTS)
-        drawStripBand(matrix, sx, sy, midR, outerR, 0.0, PI * 2.0, midColor, zeroColor, FULL_CIRCLE_SEGMENTS)
+        drawStripBand(matrix, sx, sy, innerR, midR, 0.0, PI * 2.0, coreColor, midColor, segments)
+        drawStripBand(matrix, sx, sy, midR, outerR, 0.0, PI * 2.0, midColor, zeroColor, segments)
 
         RenderSystem.enableCull()
     }
@@ -368,8 +416,9 @@ object RadialRenderUtils {
         fillColor: Int,
         borderColor: Int
     ) {
-        guiGraphics.fill(x, y, x + width, y + height, fillColor)
-        guiGraphics.renderOutline(x, y, width, height, borderColor)
+        val r = min(4.0f, min(width, height) * 0.28f)
+        ModernUiRenderer.drawRoundedRect(guiGraphics, x, y, width, height, r, fillColor)
+        ModernUiRenderer.drawRoundedOutline(guiGraphics, x, y, width, height, r, 1.0f, borderColor)
     }
 
     /**
@@ -388,35 +437,20 @@ object RadialRenderUtils {
         bottomRightBorder: Int
     ) {
         if (width <= 0 || height <= 0) return
-        val x0 = x.toFloat()
-        val y0 = y.toFloat()
-        val x1 = (x + width).toFloat()
-        val y1 = (y + height).toFloat()
-
-        guiGraphics.flush()
-        val matrix = guiGraphics.pose().last().pose()
-        RenderSystem.enableBlend()
-        RenderSystem.defaultBlendFunc()
-        RenderSystem.disableCull()
-        RenderSystem.setShader(GameRenderer::getPositionColorShader)
-
-        val tris = Tesselator.getInstance().begin(VertexFormat.Mode.TRIANGLES, DefaultVertexFormat.POSITION_COLOR)
-        tris.addVertex(matrix, x0, y0, 0f).setColor(topLeftFill)
-        tris.addVertex(matrix, x0, y1, 0f).setColor(topLeftFill)
-        tris.addVertex(matrix, x1, y0, 0f).setColor(topLeftFill)
-
-        tris.addVertex(matrix, x1, y0, 0f).setColor(bottomRightFill)
-        tris.addVertex(matrix, x0, y1, 0f).setColor(bottomRightFill)
-        tris.addVertex(matrix, x1, y1, 0f).setColor(bottomRightFill)
-        BufferUploader.drawWithShader(tris.buildOrThrow())
-
-        RenderSystem.enableCull()
-
-        // Top & Left edges in primary border color; Bottom & Right edges in purple modifier border color
-        guiGraphics.fill(x, y, x + width, y + 1, topLeftBorder)
-        guiGraphics.fill(x, y, x + 1, y + height, topLeftBorder)
-        guiGraphics.fill(x + width - 1, y + 1, x + width, y + height, bottomRightBorder)
-        guiGraphics.fill(x + 1, y + height - 1, x + width, y + height, bottomRightBorder)
+        ModernUiRenderer.drawModernKeycap(
+            guiGraphics = guiGraphics,
+            x = x,
+            y = y,
+            w = width,
+            h = height,
+            radius = UiTheme.RADIUS_KEYCAP,
+            topFill = topLeftFill,
+            skirtFill = UiTheme.KEYCAP_FREE_SKIRT,
+            borderColor = topLeftBorder,
+            isDualSplit = true,
+            modTopFill = bottomRightFill,
+            modBorderColor = bottomRightBorder
+        )
     }
 
     fun drawSoftCard(
@@ -428,14 +462,19 @@ object RadialRenderUtils {
         fillColor: Int,
         borderColor: Int
     ) {
-        // Soft layered drop shadow
-        guiGraphics.fill(x + 2, y + 3, x + width + 2, y + height + 3, 0x55000000)
-        guiGraphics.fill(x + 1, y + 1, x + width + 1, y + height + 1, 0x35000000)
-        // Chamfered smooth corners feel by insetting 1px outer frame
-        guiGraphics.fill(x + 1, y, x + width - 1, y + height, fillColor)
-        guiGraphics.fill(x, y + 1, x + 1, y + height - 1, fillColor)
-        guiGraphics.fill(x + width - 1, y + 1, x + width, y + height - 1, fillColor)
-        guiGraphics.renderOutline(x, y, width, height, borderColor)
+        ModernUiRenderer.drawFloatingPanel(
+            guiGraphics = guiGraphics,
+            x = x,
+            y = y,
+            w = width,
+            h = height,
+            radius = UiTheme.RADIUS_CARD,
+            fillColor = fillColor,
+            borderColor = borderColor,
+            shadowSpread = 5f,
+            shadowAlpha = 0.28f,
+            topHighlight = false
+        )
     }
 
     /**
@@ -645,44 +684,59 @@ object RadialRenderUtils {
         centerY: Float,
         capWidth: Float,
         capHeight: Float,
-        freeLookActive: Boolean
+        freeLookActive: Boolean,
+        highlightT: Float = 0f,
+        highlightColor: Int = UiTheme.GOLD_ACCENT
     ) {
         val w = capWidth.roundToInt().coerceAtLeast(16)
         val h = capHeight.roundToInt().coerceAtLeast(15)
         val x = (centerX - w * 0.5f).roundToInt()
         val y = (centerY - h * 0.5f).roundToInt()
+        val clampedT = highlightT.coerceIn(0f, 1f)
 
-        val glowOuter = if (freeLookActive) 0x24FB923C else 0x2438BDF8
-        val glowInner = if (freeLookActive) 0x3EFB923C else 0x3E38BDF8
-        val skirtFill = if (freeLookActive) 0xFF231108.toInt() else 0xFF0A1424.toInt()
-        val faceFill = if (freeLookActive) 0xFF2C170B.toInt() else 0xFF15253E.toInt()
-        val borderOuter = if (freeLookActive) 0xCCFB923C.toInt() else 0xCC38BDF8.toInt()
-        val topSpecular = if (freeLookActive) 0x66FDBA74 else 0x66BAE6FD
-        val innerBevel = if (freeLookActive) 0x55FB923C else 0x557DD3FC
+        val baseGlow = if (freeLookActive) 0x28FB923C else ThemeColorUtils.withAlpha(UiTheme.CYAN_ACCENT, 0.16f)
+        val baseSkirt = if (freeLookActive) 0xFF1B0D06.toInt() else ThemeColorUtils.darken(UiTheme.PANEL_BG_BASE, 0.45f)
+        val baseFace = if (freeLookActive) 0xFF2B170B.toInt() else ThemeColorUtils.mixRgb(0.18f, UiTheme.PANEL_BG_BASE, UiTheme.CYAN_ACCENT)
+        val baseBorder = if (freeLookActive) UiTheme.AMBER_ACCENT else UiTheme.CYAN_ACCENT
 
-        // Soft ambient mode glow + drop shadow
-        guiGraphics.fill(x - 2, y - 2, x + w + 2, y + h + 2, glowOuter)
-        guiGraphics.fill(x - 1, y - 1, x + w + 1, y + h + 1, glowInner)
-        guiGraphics.fill(x + 1, y + 2, x + w - 1, y + h + 2, 0x55000000)
+        val glowColor = if (clampedT > 0.01f) {
+            ModernUiRenderer.lerpColor(clampedT, baseGlow, ThemeColorUtils.withAlpha(highlightColor, 0.38f))
+        } else {
+            baseGlow
+        }
+        val faceFill = if (clampedT > 0.01f) {
+            ModernUiRenderer.lerpColor(clampedT, baseFace, ThemeColorUtils.mixRgb(0.24f, baseFace, highlightColor))
+        } else {
+            baseFace
+        }
+        val borderColor = if (clampedT > 0.01f) {
+            ModernUiRenderer.lerpColor(clampedT, baseBorder, highlightColor)
+        } else {
+            baseBorder
+        }
+        val glowPad = 2f + 1.5f * clampedT
 
-        // Keycap base skirt (chamfered corners)
-        guiGraphics.fill(x + 1, y, x + w - 1, y + h, skirtFill)
-        guiGraphics.fill(x, y + 1, x + w, y + h - 1, skirtFill)
-
-        // Elevated keycap top face (shifted 2px up from bottom skirt)
-        val faceH = max(9, h - 3)
-        guiGraphics.fill(x + 2, y + 1, x + w - 2, y + faceH, faceFill)
-        guiGraphics.fill(x + 1, y + 2, x + w - 1, y + faceH - 1, faceFill)
-
-        // Top specular rim & inner bevel
-        guiGraphics.fill(x + 2, y + 1, x + w - 2, y + 2, topSpecular)
-        guiGraphics.fill(x + 2, y + faceH - 1, x + w - 2, y + faceH, innerBevel)
-
-        // Crisp chamfered border
-        guiGraphics.fill(x + 1, y, x + w - 1, y + 1, borderOuter)
-        guiGraphics.fill(x + 1, y + h - 1, x + w - 1, y + h, borderOuter)
-        guiGraphics.fill(x, y + 1, x + 1, y + h - 1, borderOuter)
-        guiGraphics.fill(x + w - 1, y + 1, x + w, y + h - 1, borderOuter)
+        ModernUiRenderer.drawRoundedRect(
+            guiGraphics,
+            x - glowPad,
+            y - glowPad,
+            w + glowPad * 2f,
+            h + glowPad * 2f,
+            UiTheme.RADIUS_KEYCAP + glowPad,
+            glowColor
+        )
+        ModernUiRenderer.drawDropShadow(guiGraphics, x, y, w, h, UiTheme.RADIUS_KEYCAP, spread = 4f + 2f * clampedT, alpha = 0.36f + 0.12f * clampedT)
+        ModernUiRenderer.drawModernKeycap(
+            guiGraphics = guiGraphics,
+            x = x,
+            y = y,
+            w = w,
+            h = h,
+            radius = UiTheme.RADIUS_KEYCAP,
+            topFill = faceFill,
+            skirtFill = baseSkirt,
+            borderColor = borderColor
+        )
     }
 
     /**
@@ -695,70 +749,76 @@ object RadialRenderUtils {
         centerY: Float,
         size: Float,
         mouseButton: Int,
-        freeLookActive: Boolean = false
+        freeLookActive: Boolean = false,
+        highlightT: Float = 0f,
+        highlightColor: Int = UiTheme.GOLD_ACCENT
     ) {
         val w = (size * 0.72f).roundToInt().coerceAtLeast(14)
         val h = size.roundToInt().coerceAtLeast(20)
         val x = (centerX - w * 0.5f).roundToInt()
         val y = (centerY - h * 0.5f).roundToInt()
+        val clampedT = highlightT.coerceIn(0f, 1f)
 
         val splitY = y + (h * 0.44f).roundToInt()
         val midX = x + w / 2
 
-        val activeFill = if (freeLookActive || mouseButton == 2) 0xFFFB923C.toInt() else 0xFF38BDF8.toInt()
-        val activeGlow = if (freeLookActive || mouseButton == 2) 0xFFFDBA74.toInt() else 0xFFBAE6FD.toInt()
-        val bodyFill = if (freeLookActive) 0xFF23140C.toInt() else 0xFF132238.toInt()
-        val passiveBtnFill = if (freeLookActive) 0xFF311D12.toInt() else 0xFF1C304E.toInt()
-        val borderColor = if (freeLookActive) 0xFFFDBA74.toInt() else 0xFF7DD3FC.toInt()
-        val dividerColor = 0xFF475569.toInt()
+        val activeFill = if (freeLookActive || mouseButton == 2) UiTheme.AMBER_ACCENT else UiTheme.CYAN_ACCENT
+        val activeGlow = if (freeLookActive || mouseButton == 2) UiTheme.AMBER_TEXT else UiTheme.CYAN_TEXT
+        val baseBodyFill = if (freeLookActive) 0xFF23140C.toInt() else ThemeColorUtils.mixRgb(0.16f, UiTheme.PANEL_BG_BASE, UiTheme.CYAN_ACCENT)
+        val bodyFill = if (clampedT > 0.01f) {
+            ModernUiRenderer.lerpColor(clampedT, baseBodyFill, ThemeColorUtils.mixRgb(0.22f, baseBodyFill, highlightColor))
+        } else {
+            baseBodyFill
+        }
+        val passiveBtnFill = if (freeLookActive) 0xFF311D12.toInt() else ThemeColorUtils.mixRgb(0.24f, UiTheme.PANEL_BG_BASE, UiTheme.CYAN_ACCENT)
+        val baseBorderColor = if (freeLookActive) UiTheme.AMBER_TEXT else UiTheme.CYAN_TEXT
+        val borderColor = if (clampedT > 0.01f) {
+            ModernUiRenderer.lerpColor(clampedT, baseBorderColor, highlightColor)
+        } else {
+            baseBorderColor
+        }
+        val dividerColor = ThemeColorUtils.withAlpha(UiTheme.BORDER_BASE_COLOR, 0.35f)
+        val outerR = min(5.0f, w * 0.36f)
 
-        // Drop shadow
-        guiGraphics.fill(x + 2, y + 2, x + w - 1, y + h + 1, 0x55000000)
+        if (clampedT > 0.01f) {
+            val glowPad = 2.5f * clampedT
+            ModernUiRenderer.drawRoundedRect(
+                guiGraphics,
+                x - glowPad,
+                y - glowPad,
+                w + glowPad * 2f,
+                h + glowPad * 2f,
+                outerR + glowPad,
+                ThemeColorUtils.withAlpha(highlightColor, 0.30f * clampedT)
+            )
+        }
 
-        // Rounded outer silhouette (chamfered top & bottom corners)
+        // Soft drop shadow + rounded body
+        ModernUiRenderer.drawDropShadow(guiGraphics, x, y, w, h, outerR, spread = 4f + 1.5f * clampedT, alpha = 0.34f)
         val bodyBase = if (mouseButton >= 5) activeFill else bodyFill
-        guiGraphics.fill(x + 2, y, x + w - 2, y + h, bodyBase)
-        guiGraphics.fill(x + 1, y + 1, x + w - 1, y + h - 1, bodyBase)
-        guiGraphics.fill(x, y + 3, x + w, y + h - 3, bodyBase)
+        ModernUiRenderer.drawRoundedRect(guiGraphics, x, y, w, h, outerR, bodyBase)
 
-        // Left button zone (button == 0)
+        // Top button highlights (clipped cleanly inside rounded top)
         val lmbFill = if (mouseButton == 0) activeFill else passiveBtnFill
         guiGraphics.fill(x + 2, y + 1, midX, splitY, lmbFill)
-        guiGraphics.fill(x + 1, y + 2, midX, splitY, lmbFill)
 
-        // Right button zone (button == 1)
         val rmbFill = if (mouseButton == 1) activeFill else passiveBtnFill
         guiGraphics.fill(midX, y + 1, x + w - 2, splitY, rmbFill)
-        guiGraphics.fill(midX, y + 2, x + w - 1, splitY, rmbFill)
 
-        // Outer rounded border strokes
-        guiGraphics.fill(x + 3, y, x + w - 3, y + 1, borderColor)
-        guiGraphics.fill(x + 3, y + h - 1, x + w - 3, y + h, borderColor)
-        guiGraphics.fill(x, y + 3, x + 1, y + h - 3, borderColor)
-        guiGraphics.fill(x + w - 1, y + 3, x + w, y + h - 3, borderColor)
-        // Corner pixels
-        guiGraphics.fill(x + 1, y + 1, x + 3, y + 2, borderColor)
-        guiGraphics.fill(x + w - 3, y + 1, x + w - 1, y + 2, borderColor)
-        guiGraphics.fill(x + 1, y + 2, x + 2, y + 3, borderColor)
-        guiGraphics.fill(x + w - 2, y + 2, x + w - 1, y + 3, borderColor)
-        guiGraphics.fill(x + 1, y + h - 2, x + 3, y + h - 1, borderColor)
-        guiGraphics.fill(x + w - 3, y + h - 2, x + w - 1, y + h - 1, borderColor)
-        guiGraphics.fill(x + 1, y + h - 3, x + 2, y + h - 2, borderColor)
-        guiGraphics.fill(x + w - 2, y + h - 3, x + w - 1, y + h - 2, borderColor)
-
-        // Button separator lines
+        // Button separator lines + smooth rounded outer border
         guiGraphics.fill(x + 1, splitY, x + w - 1, splitY + 1, dividerColor)
         guiGraphics.fill(midX, y + 1, midX + 1, splitY, dividerColor)
+        ModernUiRenderer.drawRoundedOutline(guiGraphics, x, y, w, h, outerR, 1.0f + 0.4f * clampedT, borderColor)
 
         // Center scroll wheel (button == 2)
         val wheelW = max(3, (w * 0.22f).roundToInt())
         val wheelH = max(5, (h * 0.24f).roundToInt())
         val wheelX = midX - wheelW / 2
         val wheelY = y + max(3, ((splitY - y - wheelH) * 0.5f).roundToInt())
-        val wheelFill = if (mouseButton == 2) activeFill else 0xFF0B1320.toInt()
-        val wheelBorder = if (mouseButton == 2) activeGlow else 0xFF94A3B8.toInt()
-        guiGraphics.fill(wheelX, wheelY, wheelX + wheelW, wheelY + wheelH, wheelFill)
-        guiGraphics.renderOutline(wheelX, wheelY, wheelW, wheelH, wheelBorder)
+        val wheelFill = if (mouseButton == 2) activeFill else ThemeColorUtils.darken(UiTheme.PANEL_BG_BASE, 0.35f)
+        val wheelBorder = if (mouseButton == 2) activeGlow else UiTheme.TEXT_MUTED
+        ModernUiRenderer.drawRoundedRect(guiGraphics, wheelX, wheelY, wheelW, wheelH, 1.5f, wheelFill)
+        ModernUiRenderer.drawRoundedOutline(guiGraphics, wheelX, wheelY, wheelW, wheelH, 1.5f, 1.0f, wheelBorder)
 
         // Side thumb buttons on left edge for M4 (3) and M5 (4)
         if (mouseButton == 3 || mouseButton == 4) {
@@ -767,19 +827,23 @@ object RadialRenderUtils {
             val sx = x - 2
             val frontY = splitY + 2
             val backY = frontY + sideH + 2
-            guiGraphics.fill(
+            ModernUiRenderer.drawRoundedRect(
+                guiGraphics,
                 sx,
                 frontY,
-                sx + sideW,
-                frontY + sideH,
-                if (mouseButton == 4) 0xFFFB923C.toInt() else 0xFF334155.toInt()
+                sideW,
+                sideH,
+                1.0f,
+                if (mouseButton == 4) UiTheme.AMBER_ACCENT else 0xFF334155.toInt()
             )
-            guiGraphics.fill(
+            ModernUiRenderer.drawRoundedRect(
+                guiGraphics,
                 sx,
                 backY,
-                sx + sideW,
-                backY + sideH,
-                if (mouseButton == 3) 0xFFFB923C.toInt() else 0xFF334155.toInt()
+                sideW,
+                sideH,
+                1.0f,
+                if (mouseButton == 3) UiTheme.AMBER_ACCENT else 0xFF334155.toInt()
             )
         }
     }

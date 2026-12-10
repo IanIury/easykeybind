@@ -1,9 +1,21 @@
 package org.ian.easykeybind.core.conflict
 
+import org.ian.easykeybind.core.model.IgnoreExecutionTiming
 import org.ian.easykeybind.core.model.KeyBindingSnapshot
 import org.ian.easykeybind.core.model.KeyCode
 import org.ian.easykeybind.core.model.KeyContextType
 import org.ian.easykeybind.core.model.KeyModifierType
+
+data class CustomChordPriorityMatch(
+    val customModifier: KeyCode,
+    val nonIgnoredBindings: List<KeyBindingSnapshot>,
+    val ignoredBindings: List<KeyBindingSnapshot>
+)
+
+data class SecondaryRadialIgnoredDecision(
+    val alwaysOnPressBindings: List<KeyBindingSnapshot>,
+    val onCloseBindings: List<KeyBindingSnapshot>
+)
 
 data class ConflictDetectionResult(
     val pressedKey: KeyCode,
@@ -12,18 +24,186 @@ data class ConflictDetectionResult(
     val activeCustomModifier: KeyCode? = null
 )
 
+data class SmartRuleFilterOutcome(
+    val survivingBinding: KeyBindingSnapshot?,
+    val activeModifier: KeyModifierType,
+    val activeCustomModifier: KeyCode?,
+    val allGroupBindingIds: List<String>,
+    val hadSmartRuleExclusions: Boolean
+)
+
 /**
  * Pure, deterministic conflict resolution logic decoupled from Minecraft/NeoForge APIs.
  *
  * A conflict ONLY occurs when >= 2 KeyMappings:
  * 1. Share the exact same KeyCode and effective active modifier (Standard, Right-Side, or Custom Key Chord).
  * 2. Are compatible with the current open-screen vs in-game state (hide GUI in-game; hide IN_GAME when screen is open).
- * 3. Neither is in the user's ignore list.
+ * 3. Satisfy their active Smart Visibility Rules (`matchesSmartRuleInCurrentState`).
+ * 4. Neither is in the user's ignore list.
  */
 object ConflictDetector {
 
     fun isExcludedFromRadial(pressedKey: KeyCode): Boolean {
         return pressedKey.isUnknown
+    }
+
+    /**
+     * Checks FIRST whether pressing [pressedKey] completes any Custom Key Chord `R + pressedKey`
+     * while custom modifier(s) [activeCustomModifiers] are physically held.
+     *
+     * Prioritizes chords even when [pressedKey] also has ignored solo actions or only 1 chord binding.
+     */
+    fun findCustomChordPriorityMatch(
+        pressedKey: KeyCode,
+        allBindings: List<KeyBindingSnapshot>,
+        screenAllowsExecution: Boolean,
+        isScreenOpen: Boolean = false,
+        activeCustomModifiers: Set<KeyCode> = emptySet()
+    ): CustomChordPriorityMatch? {
+        if (!screenAllowsExecution || isExcludedFromRadial(pressedKey) || activeCustomModifiers.isEmpty()) {
+            return null
+        }
+
+        val compatibleBindings = allBindings.filter { binding ->
+            isCompatibleInContext(binding, isScreenOpen) &&
+                !binding.key.isUnknown &&
+                binding.key.type == pressedKey.type &&
+                binding.key.value == pressedKey.value
+        }
+        if (compatibleBindings.isEmpty()) return null
+
+        val matchingCustomGroups = compatibleBindings
+            .filter { binding ->
+                val cm = binding.customModifier
+                cm != null && !cm.isUnknown &&
+                    activeCustomModifiers.any { it.type == cm.type && it.value == cm.value }
+            }
+            .groupBy { it.customModifier!!.type to it.customModifier.value }
+
+        if (matchingCustomGroups.isEmpty()) return null
+
+        val chosenGroup = matchingCustomGroups.values.firstOrNull { group ->
+            group.any { !it.isIgnored }
+        } ?: matchingCustomGroups.values.first()
+
+        val modKey = chosenGroup.first().customModifier ?: return null
+        val nonIgnoredRaw = chosenGroup.filter { !it.isIgnored }
+        val nonIgnored = if (nonIgnoredRaw.size >= 2) {
+            filterMutuallyConflictingInContext(nonIgnoredRaw, isScreenOpen).ifEmpty { listOf(nonIgnoredRaw.first()) }
+        } else {
+            nonIgnoredRaw
+        }
+        val ignored = chosenGroup.filter { it.isIgnored }
+        return CustomChordPriorityMatch(
+            customModifier = modKey,
+            nonIgnoredBindings = nonIgnored,
+            ignoredBindings = ignored
+        )
+    }
+
+    /**
+     * Returns all context-compatible ignored bindings matching the winning modifier / custom chord
+     * for [pressedKey] so they can be dispatched at their configured [IgnoreExecutionTiming].
+     */
+    fun collectEligibleIgnoredBindings(
+        pressedKey: KeyCode,
+        activeModifier: KeyModifierType,
+        allBindings: List<KeyBindingSnapshot>,
+        isScreenOpen: Boolean = false,
+        activeCustomModifier: KeyCode? = null
+    ): List<KeyBindingSnapshot> {
+        if (isExcludedFromRadial(pressedKey)) return emptyList()
+        val cleanCustom = activeCustomModifier?.takeUnless { it.isUnknown }
+        return allBindings.filter { binding ->
+            binding.isIgnored &&
+                isCompatibleInContext(binding, isScreenOpen) &&
+                !binding.key.isUnknown &&
+                binding.key.type == pressedKey.type &&
+                binding.key.value == pressedKey.value &&
+                if (cleanCustom != null) {
+                    binding.customModifier != null &&
+                        !binding.customModifier.isUnknown &&
+                        binding.customModifier.type == cleanCustom.type &&
+                        binding.customModifier.value == cleanCustom.value
+                } else {
+                    !binding.hasCustomModifier && binding.modifier == activeModifier
+                }
+        }
+    }
+
+    /**
+     * Evaluates a secondary key/mouse press while [RadialKeybindScreen] is open against the 4
+     * `Ignore in Radial` timing rules:
+     * - Non-ignored bindings are ALWAYS excluded (blocked while radial is open).
+     * - `ALWAYS_ON_PRESS` executes immediately on press.
+     * - `ON_CLOSE` is queued to execute only when the radial closes.
+     * - `BEFORE_OPEN` and `ON_OPEN` are excluded because the radial is already open.
+     */
+    fun evaluateRadialSecondaryIgnoredBindings(
+        pressedKey: KeyCode,
+        activeModifiers: Set<KeyModifierType>,
+        allBindings: List<KeyBindingSnapshot>,
+        isScreenOpen: Boolean = false,
+        activeCustomModifiers: Set<KeyCode> = emptySet()
+    ): SecondaryRadialIgnoredDecision {
+        if (isExcludedFromRadial(pressedKey) || allBindings.isEmpty()) {
+            return SecondaryRadialIgnoredDecision(emptyList(), emptyList())
+        }
+
+        val compatibleIgnored = allBindings.filter { binding ->
+            binding.isIgnored &&
+                isCompatibleInContext(binding, isScreenOpen) &&
+                !binding.key.isUnknown &&
+                binding.key.type == pressedKey.type &&
+                binding.key.value == pressedKey.value
+        }
+        if (compatibleIgnored.isEmpty()) {
+            return SecondaryRadialIgnoredDecision(emptyList(), emptyList())
+        }
+
+        val winningIgnoredGroup: List<KeyBindingSnapshot> = run {
+            if (activeCustomModifiers.isNotEmpty()) {
+                val matchingCustomGroups = compatibleIgnored
+                    .filter { binding ->
+                        val cm = binding.customModifier
+                        cm != null && !cm.isUnknown &&
+                            activeCustomModifiers.any { it.type == cm.type && it.value == cm.value }
+                    }
+                    .groupBy { it.customModifier!!.type to it.customModifier.value }
+                if (matchingCustomGroups.isNotEmpty()) {
+                    return@run matchingCustomGroups.values.first()
+                }
+            }
+
+            val orderedHeldModifiers = KeyModifierType.orderedActive(activeModifiers)
+            for (heldMod in orderedHeldModifiers) {
+                val specific = compatibleIgnored.filter { !it.hasCustomModifier && it.modifier == heldMod }
+                if (specific.isNotEmpty()) {
+                    return@run specific
+                }
+            }
+
+            compatibleIgnored.filter { !it.hasCustomModifier && it.modifier == KeyModifierType.NONE }
+        }
+
+        if (winningIgnoredGroup.isEmpty()) {
+            return SecondaryRadialIgnoredDecision(emptyList(), emptyList())
+        }
+
+        val alwaysOnPress = ArrayList<KeyBindingSnapshot>()
+        val onClose = ArrayList<KeyBindingSnapshot>()
+        for (binding in winningIgnoredGroup) {
+            when (binding.ignoreTiming) {
+                IgnoreExecutionTiming.ALWAYS_ON_PRESS -> alwaysOnPress.add(binding)
+                IgnoreExecutionTiming.ON_CLOSE -> onClose.add(binding)
+                IgnoreExecutionTiming.BEFORE_OPEN,
+                IgnoreExecutionTiming.ON_OPEN -> Unit
+            }
+        }
+        return SecondaryRadialIgnoredDecision(
+            alwaysOnPressBindings = alwaysOnPress,
+            onCloseBindings = onClose
+        )
     }
 
     fun detectRealConflict(
@@ -37,9 +217,7 @@ object ConflictDetector {
         if (!screenAllowsExecution || isExcludedFromRadial(pressedKey)) return null
 
         val compatibleBindings = allBindings.filter { binding ->
-            binding.isActiveInCurrentState &&
-                (isScreenOpen || binding.context != KeyContextType.GUI) &&
-                (!isScreenOpen || binding.context != KeyContextType.IN_GAME || binding.allowWhenScreenOpen) &&
+            isCompatibleInContext(binding, isScreenOpen) &&
                 !binding.key.isUnknown &&
                 binding.key.type == pressedKey.type &&
                 binding.key.value == pressedKey.value
@@ -119,6 +297,81 @@ object ConflictDetector {
     }
 
     /**
+     * Called when [detectRealConflict] returns null to check if Smart Visibility Rules
+     * excluded one or more conflicting non-ignored bindings in the winning group, leaving
+     * either 1 direct survivor (execute in isolation without Radial) or 0 survivors (suppress).
+     */
+    fun findSmartRuleFilterOutcome(
+        pressedKey: KeyCode,
+        activeModifiers: Set<KeyModifierType>,
+        allBindings: List<KeyBindingSnapshot>,
+        screenAllowsExecution: Boolean,
+        isScreenOpen: Boolean = false,
+        activeCustomModifiers: Set<KeyCode> = emptySet()
+    ): SmartRuleFilterOutcome? {
+        if (!screenAllowsExecution || isExcludedFromRadial(pressedKey)) return null
+
+        val contextBindingsIgnoringSmart = allBindings.filter { binding ->
+            binding.isActiveInCurrentState &&
+                isContextCompatibleIgnoringActiveFlag(binding, isScreenOpen) &&
+                !binding.key.isUnknown &&
+                binding.key.type == pressedKey.type &&
+                binding.key.value == pressedKey.value
+        }
+        if (contextBindingsIgnoringSmart.isEmpty()) return null
+
+        var winningMod = KeyModifierType.NONE
+        var winningCustomMod: KeyCode? = null
+        val winningGroup: List<KeyBindingSnapshot> = run {
+            if (activeCustomModifiers.isNotEmpty()) {
+                val matchingCustomGroups = contextBindingsIgnoringSmart
+                    .filter { binding ->
+                        val cm = binding.customModifier
+                        cm != null && !cm.isUnknown &&
+                            activeCustomModifiers.any { it.type == cm.type && it.value == cm.value }
+                    }
+                    .groupBy { it.customModifier!!.type to it.customModifier.value }
+                if (matchingCustomGroups.isNotEmpty()) {
+                    val chosen = matchingCustomGroups.values.first()
+                    winningCustomMod = chosen.first().customModifier
+                    return@run chosen
+                }
+            }
+
+            val orderedHeldModifiers = KeyModifierType.orderedActive(activeModifiers)
+            for (heldMod in orderedHeldModifiers) {
+                val specific = contextBindingsIgnoringSmart.filter { !it.hasCustomModifier && it.modifier == heldMod }
+                if (specific.isNotEmpty()) {
+                    winningMod = heldMod
+                    return@run specific
+                }
+            }
+
+            winningMod = KeyModifierType.NONE
+            contextBindingsIgnoringSmart.filter { !it.hasCustomModifier && it.modifier == KeyModifierType.NONE }
+        }
+
+        if (winningGroup.isEmpty()) return null
+        val nonIgnoredAll = winningGroup.filter { !it.isIgnored }
+        if (nonIgnoredAll.none { !it.matchesSmartRuleInCurrentState }) {
+            return null
+        }
+
+        val surviving = nonIgnoredAll.filter { it.matchesSmartRuleInCurrentState }
+        if (surviving.size >= 2) {
+            return null
+        }
+
+        return SmartRuleFilterOutcome(
+            survivingBinding = surviving.firstOrNull(),
+            activeModifier = winningMod,
+            activeCustomModifier = winningCustomMod,
+            allGroupBindingIds = winningGroup.map { it.id },
+            hadSmartRuleExclusions = true
+        )
+    }
+
+    /**
      * Returns true when [openManagerBindingId] is in the active winning trigger group for [pressedKey]
      * and all other compatible triggers in that group are ignored (so native input should be cancelled
      * and VisualKeybindManagerScreen opened directly without ignored triggers swallowing the key).
@@ -136,6 +389,7 @@ object ConflictDetector {
 
         val compatibleBindings = allBindings.filter { binding ->
             binding.isActiveInCurrentState &&
+                binding.matchesSmartRuleInCurrentState &&
                 binding.context != KeyContextType.GUI &&
                 !binding.key.isUnknown &&
                 binding.key.type == pressedKey.type &&
@@ -293,7 +547,29 @@ object ConflictDetector {
                 cm.value == modifierKey.value &&
                 !binding.key.isUnknown &&
                 (includeIgnored || !binding.isIgnored) &&
-                (includeIgnored || isContextCompatibleIgnoringActiveFlag(binding, isScreenOpen))
+                (includeIgnored || (binding.matchesSmartRuleInCurrentState && isContextCompatibleIgnoringActiveFlag(binding, isScreenOpen)))
+        }
+    }
+
+    /**
+     * Collects context- and smart-rule-compatible ignored custom chords whose custom modifier matches [modifierKey]
+     * for quick execution from the Satellite Radial Center Hub.
+     */
+    fun collectEligibleIgnoredModifierChords(
+        modifierKey: KeyCode,
+        allBindings: List<KeyBindingSnapshot>,
+        isScreenOpen: Boolean = false
+    ): List<KeyBindingSnapshot> {
+        if (modifierKey.isUnknown) return emptyList()
+        return allBindings.filter { binding ->
+            val cm = binding.customModifier
+            binding.isIgnored &&
+                cm != null &&
+                !cm.isUnknown &&
+                cm.type == modifierKey.type &&
+                cm.value == modifierKey.value &&
+                !binding.key.isUnknown &&
+                isCompatibleInContext(binding, isScreenOpen)
         }
     }
 
@@ -330,8 +606,14 @@ object ConflictDetector {
         return isCompatibleInContext(binding, isScreenOpen)
     }
 
+    fun isContextCompatibleWithScreenState(binding: KeyBindingSnapshot, isScreenOpen: Boolean): Boolean {
+        return isContextCompatibleIgnoringActiveFlag(binding, isScreenOpen)
+    }
+
     private fun isCompatibleInContext(binding: KeyBindingSnapshot, isScreenOpen: Boolean): Boolean {
-        return binding.isActiveInCurrentState && isContextCompatibleIgnoringActiveFlag(binding, isScreenOpen)
+        return binding.isActiveInCurrentState &&
+            binding.matchesSmartRuleInCurrentState &&
+            isContextCompatibleIgnoringActiveFlag(binding, isScreenOpen)
     }
 
     private fun isContextCompatibleIgnoringActiveFlag(binding: KeyBindingSnapshot, isScreenOpen: Boolean): Boolean {

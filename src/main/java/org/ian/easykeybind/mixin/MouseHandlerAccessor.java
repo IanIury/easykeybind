@@ -18,4 +18,7 @@ public interface MouseHandlerAccessor {
 
     @Accessor("isRightPressed")
     void easykeybind$setRightPressed(boolean isRightPressed);
+
+    @Accessor("isMiddlePressed")
+    void easykeybind$setMiddlePressed(boolean isMiddlePressed);
 }

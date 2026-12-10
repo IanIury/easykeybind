@@ -4,6 +4,7 @@ import net.minecraft.ChatFormatting
 import net.minecraft.client.gui.Font
 import net.minecraft.client.gui.GuiGraphics
 import net.minecraft.network.chat.Component
+import org.ian.easykeybind.core.conflict.QuickBindPlanner
 import org.ian.easykeybind.core.keyboard.KeyboardLayout
 import org.ian.easykeybind.core.keyboard.VirtualKeyCellState
 import org.ian.easykeybind.core.keyboard.VirtualKeyDef
@@ -70,6 +71,9 @@ class VirtualKeyboardWidget(
         private set
     var height: Int = 186
         private set
+
+    private val frameTimer = ModernUiRenderer.FrameTimer()
+    private val hoverAnimator = ModernUiRenderer.HoverAnimator()
 
     private var currentTarget: KeyBindingSnapshot = targetBinding
     private val keyRects = mutableListOf<KeyRect>()
@@ -266,6 +270,9 @@ class VirtualKeyboardWidget(
                         nameKey = kr.nameKey,
                         displayLabel = kr.displayTitle
                     )
+                    if (QuickBindPlanner.isSystemSuperOrPrintScreenKey(chosenKey)) {
+                        return true
+                    }
                     if (!VirtualKeyboardState.isKeyCompatibleWithModifier(chosenKey, state.modifierFilter)) {
                         return true
                     }
@@ -290,6 +297,9 @@ class VirtualKeyboardWidget(
                         nameKey = kr.nameKey,
                         displayLabel = kr.keycapLabel
                     )
+                    if (QuickBindPlanner.isSystemSuperOrPrintScreenKey(chosenMod)) {
+                        return true
+                    }
                     state.toggleModifierForKey(chosenMod)
                     refreshFromPlatform()
                     lastFont?.let { layout(lastPanelX, lastPanelY, lastMaxWidth, it, lastMaxHeight) }
@@ -302,16 +312,21 @@ class VirtualKeyboardWidget(
     }
 
     fun render(guiGraphics: GuiGraphics, font: Font, mouseX: Int, mouseY: Int) {
-        // Panel backdrop
-        guiGraphics.fill(x + 3, y + 3, x + width + 3, y + height + 3, 0x70000000)
-        RadialRenderUtils.drawPanel(
+        val dt = frameTimer.nextDeltaSeconds()
+
+        // Floating dark-glass panel backdrop
+        ModernUiRenderer.drawFloatingPanel(
             guiGraphics = guiGraphics,
             x = x,
             y = y,
-            width = width,
-            height = height,
-            fillColor = 0xEC111622.toInt(),
-            borderColor = 0xFF334155.toInt()
+            w = width,
+            h = height,
+            radius = UiTheme.RADIUS_PANEL,
+            fillColor = UiTheme.PANEL_BG_POPUP,
+            borderColor = UiTheme.PANEL_BORDER,
+            shadowSpread = 10f,
+            shadowAlpha = 0.45f,
+            topHighlight = true
         )
 
         val innerPad = if (width < 320) 5 else 8
@@ -323,23 +338,32 @@ class VirtualKeyboardWidget(
             "${Component.translatable("easykeybind.keyboard.title").string}: $actionTitle [$currentCombo]",
             width - innerPad * 2 - closeBtnSize - 6
         )
-        guiGraphics.drawString(font, headerTitle, x + innerPad, y + innerPad + 2, 0xFFF1F5F9.toInt(), true)
+        guiGraphics.drawString(font, headerTitle, x + innerPad, y + innerPad + 2, UiTheme.TEXT_PRIMARY, false)
 
         // Close button
         val closeHover = mouseX >= closeBtnX && mouseX <= closeBtnX + closeBtnSize &&
             mouseY >= closeBtnY && mouseY <= closeBtnY + closeBtnSize
-        RadialRenderUtils.drawPanel(
+        val closeT = hoverAnimator.step("close", closeHover, dt)
+        ModernUiRenderer.drawModernButton(
             guiGraphics = guiGraphics,
+            font = font,
             x = closeBtnX,
             y = closeBtnY,
-            width = closeBtnSize,
-            height = closeBtnSize,
-            fillColor = if (closeHover) 0xCC991B1B.toInt() else 0xAA1E293B.toInt(),
-            borderColor = if (closeHover) 0xFFF87171.toInt() else 0xFF475569.toInt()
+            w = closeBtnSize,
+            h = closeBtnSize,
+            radius = UiTheme.RADIUS_BUTTON,
+            label = "×",
+            hoverT = closeT,
+            fillNormal = UiTheme.CARD_BG_SOFT,
+            fillHover = UiTheme.RED_FILL_HOVER,
+            borderNormal = UiTheme.PANEL_BORDER,
+            borderHover = UiTheme.RED_BORDER,
+            textNormal = UiTheme.TEXT_SECONDARY,
+            textHover = UiTheme.TEXT_PRIMARY,
+            scale = 0.82f
         )
-        guiGraphics.drawCenteredString(font, "x", closeBtnX + closeBtnSize / 2, closeBtnY + 3, 0xFFFFFFFF.toInt())
 
-        // Modifier pill bar
+        // Modifier pill bar with smooth Mth.lerp hover transitions
         for (filter in filterRects) {
             val selected = if (filter.isCustomPill) {
                 state.modifierFilter.isCustom
@@ -347,21 +371,29 @@ class VirtualKeyboardWidget(
                 !state.modifierFilter.isCustom && filter.modifier == state.selectedModifier
             }
             val hovered = filter.contains(mouseX.toDouble(), mouseY.toDouble())
-            val fill = when {
-                filter.isCustomPill && hovered -> 0xFF7E22CE.toInt()
-                filter.isCustomPill -> 0xFF581C87.toInt()
-                selected -> 0xFF1D4ED8.toInt()
-                hovered -> 0xFF283548.toInt()
-                else -> 0xFF192130.toInt()
+            val hoverT = hoverAnimator.step("filter_${filter.modifier}_${filter.isCustomPill}", hovered, dt)
+
+            val (fill, border, textColor) = when {
+                filter.isCustomPill -> Triple(
+                    ModernUiRenderer.lerpColor(hoverT, UiTheme.PURPLE_FILL_SOFT, UiTheme.PURPLE_FILL_HOVER),
+                    ModernUiRenderer.lerpColor(hoverT, UiTheme.PURPLE_BORDER, UiTheme.PURPLE_BRIGHT),
+                    ModernUiRenderer.lerpColor(hoverT, UiTheme.PURPLE_TEXT, UiTheme.TEXT_PRIMARY)
+                )
+                selected -> Triple(
+                    ModernUiRenderer.lerpColor(hoverT, UiTheme.CYAN_FILL_SOFT, UiTheme.CYAN_FILL_HOVER),
+                    ModernUiRenderer.lerpColor(hoverT, UiTheme.CYAN_BORDER, UiTheme.CYAN_ACCENT),
+                    ModernUiRenderer.lerpColor(hoverT, UiTheme.CYAN_TEXT, UiTheme.TEXT_PRIMARY)
+                )
+                else -> Triple(
+                    ModernUiRenderer.lerpColor(hoverT, UiTheme.CARD_BG_SOFT, UiTheme.CARD_BG_HOVER),
+                    ModernUiRenderer.lerpColor(hoverT, UiTheme.PANEL_BORDER, UiTheme.CARD_BORDER_HOVER),
+                    ModernUiRenderer.lerpColor(hoverT, UiTheme.TEXT_SECONDARY, UiTheme.TEXT_PRIMARY)
+                )
             }
-            val border = when {
-                filter.isCustomPill -> 0xFFC084FC.toInt()
-                selected -> 0xFF60A5FA.toInt()
-                hovered -> 0xFF64748B.toInt()
-                else -> 0xFF334155.toInt()
-            }
-            val textColor = if (selected || filter.isCustomPill) 0xFFFFFFFF.toInt() else 0xFFCBD5E1.toInt()
-            RadialRenderUtils.drawPanel(guiGraphics, filter.x, filter.y, filter.width, filter.height, fill, border)
+
+            ModernUiRenderer.drawRoundedRect(guiGraphics, filter.x, filter.y, filter.width, filter.height, UiTheme.RADIUS_BUTTON, fill)
+            ModernUiRenderer.drawRoundedOutline(guiGraphics, filter.x, filter.y, filter.width, filter.height, UiTheme.RADIUS_BUTTON, 1.0f, border)
+
             val rawW = font.width(filter.label).coerceAtLeast(1)
             val fitScale = ((filter.width - 4).toFloat() / rawW.toFloat()).coerceIn(0.45f, 0.78f)
             val clipped = RadialRenderUtils.ellipsize(
@@ -374,7 +406,7 @@ class VirtualKeyboardWidget(
                 font = font,
                 text = clipped,
                 centerX = filter.x + filter.width * 0.5f,
-                centerY = filter.y + filter.height * 0.5f + 0.5f,
+                centerY = filter.y + filter.height * 0.5f + 0.4f,
                 scale = fitScale,
                 color = textColor,
                 shadow = false
@@ -383,14 +415,24 @@ class VirtualKeyboardWidget(
 
         // Subtle Mouse Block frame
         if (mouseBlockBoxW > 0 && mouseBlockBoxH > 0) {
-            RadialRenderUtils.drawPanel(
-                guiGraphics = guiGraphics,
-                x = mouseBlockBoxX,
-                y = mouseBlockBoxY,
-                width = mouseBlockBoxW,
-                height = mouseBlockBoxH,
-                fillColor = 0x44162033,
-                borderColor = 0xAA334155.toInt()
+            ModernUiRenderer.drawRoundedRect(
+                guiGraphics,
+                mouseBlockBoxX,
+                mouseBlockBoxY,
+                mouseBlockBoxW,
+                mouseBlockBoxH,
+                UiTheme.RADIUS_CARD,
+                0x36080C14
+            )
+            ModernUiRenderer.drawRoundedOutline(
+                guiGraphics,
+                mouseBlockBoxX,
+                mouseBlockBoxY,
+                mouseBlockBoxW,
+                mouseBlockBoxH,
+                UiTheme.RADIUS_CARD,
+                1.0f,
+                UiTheme.PANEL_BORDER_SUBTLE
             )
         }
 
@@ -402,41 +444,75 @@ class VirtualKeyboardWidget(
             if (hovered) {
                 hoveredCell = kr to cell
             }
+            val hoverT = hoverAnimator.step("key_${kr.keyDef.inputId}", hovered, dt)
 
             val isCustomModSource = state.modifierFilter.matchesCustomKey(
                 KeyCode(kr.keyDef.inputType, kr.keyDef.glfwCode, kr.nameKey, kr.displayTitle)
             )
             val hasModifierHighlight = cell.isModifierInUse || cell.isActiveModifierFilter || isCustomModSource
-            val (primaryFill, primaryBorder, baseTextColor) = resolveKeyColors(cell, hovered)
-            val modFill = if (hovered) RadialRenderUtils.KEY_MODIFIER_FILL_HOVER else RadialRenderUtils.KEY_MODIFIER_FILL
-            val modBorder = if (hovered) RadialRenderUtils.KEY_MODIFIER_BORDER_HOVER else RadialRenderUtils.KEY_MODIFIER_BORDER
+            val (primaryFill, primaryBorder, primarySkirt, primaryText) = resolveModernKeyColors(cell, hoverT)
+            val modFill = ModernUiRenderer.lerpColor(hoverT, UiTheme.KEYCAP_MOD_TOP, UiTheme.KEYCAP_MOD_HOVER)
+            val modBorder = ModernUiRenderer.lerpColor(hoverT, UiTheme.KEYCAP_MOD_BORDER, UiTheme.KEYCAP_MOD_BORDER_HOVER)
+
+            val badgeDotColor = when {
+                cell.status == VirtualKeyStatus.CONFLICT -> UiTheme.RED_BRIGHT
+                cell.allBindingsForKeyAndModifier.size >= 2 -> UiTheme.TEAL_ACCENT
+                else -> null
+            }
+            val selectedRingColor = when {
+                isCustomModSource || cell.isActiveModifierFilter -> UiTheme.PURPLE_BRIGHT
+                cell.isAssignedToTarget -> UiTheme.KEYCAP_SELECTED_RING
+                else -> 0
+            }
 
             val textColor = if (hasModifierHighlight && cell.status != VirtualKeyStatus.FREE) {
-                RadialRenderUtils.drawDiagonalSplitPanel(
+                ModernUiRenderer.drawModernKeycap(
                     guiGraphics = guiGraphics,
                     x = kr.x,
                     y = kr.y,
-                    width = kr.width,
-                    height = kr.height,
-                    topLeftFill = primaryFill,
-                    bottomRightFill = modFill,
-                    topLeftBorder = primaryBorder,
-                    bottomRightBorder = modBorder
+                    w = kr.width,
+                    h = kr.height,
+                    radius = UiTheme.RADIUS_KEYCAP,
+                    topFill = primaryFill,
+                    skirtFill = primarySkirt,
+                    borderColor = primaryBorder,
+                    isDualSplit = true,
+                    modTopFill = modFill,
+                    modBorderColor = modBorder,
+                    selectedRingColor = selectedRingColor,
+                    badgeDotColor = badgeDotColor
                 )
-                0xFFFFFFFF.toInt()
+                UiTheme.TEXT_PRIMARY
             } else if (hasModifierHighlight) {
-                val pureModFill = if (hovered) RadialRenderUtils.KEY_MODIFIER_FILL_HOVER else RadialRenderUtils.KEY_MODIFIER_PURE_FILL
-                RadialRenderUtils.drawPanel(guiGraphics, kr.x, kr.y, kr.width, kr.height, pureModFill, modBorder)
-                RadialRenderUtils.KEY_MODIFIER_PURE_TEXT
+                ModernUiRenderer.drawModernKeycap(
+                    guiGraphics = guiGraphics,
+                    x = kr.x,
+                    y = kr.y,
+                    w = kr.width,
+                    h = kr.height,
+                    radius = UiTheme.RADIUS_KEYCAP,
+                    topFill = modFill,
+                    skirtFill = UiTheme.KEYCAP_MOD_SKIRT,
+                    borderColor = modBorder,
+                    selectedRingColor = selectedRingColor,
+                    badgeDotColor = badgeDotColor
+                )
+                ModernUiRenderer.lerpColor(hoverT, UiTheme.PURPLE_TEXT, UiTheme.TEXT_PRIMARY)
             } else {
-                RadialRenderUtils.drawPanel(guiGraphics, kr.x, kr.y, kr.width, kr.height, primaryFill, primaryBorder)
-                baseTextColor
-            }
-
-            if (isCustomModSource || cell.isActiveModifierFilter) {
-                guiGraphics.renderOutline(kr.x, kr.y, kr.width, kr.height, RadialRenderUtils.KEY_MODIFIER_BORDER_HOVER)
-            } else if (cell.isAssignedToTarget) {
-                guiGraphics.renderOutline(kr.x + 1, kr.y + 1, kr.width - 2, kr.height - 2, RadialRenderUtils.KEY_SELECTED_BORDER)
+                ModernUiRenderer.drawModernKeycap(
+                    guiGraphics = guiGraphics,
+                    x = kr.x,
+                    y = kr.y,
+                    w = kr.width,
+                    h = kr.height,
+                    radius = UiTheme.RADIUS_KEYCAP,
+                    topFill = primaryFill,
+                    skirtFill = primarySkirt,
+                    borderColor = primaryBorder,
+                    selectedRingColor = selectedRingColor,
+                    badgeDotColor = badgeDotColor
+                )
+                primaryText
             }
 
             val baseScale = when {
@@ -452,10 +528,10 @@ class VirtualKeyboardWidget(
                 font = font,
                 text = clipped,
                 centerX = kr.x + kr.width * 0.5f,
-                centerY = kr.y + kr.height * 0.5f + 0.5f,
+                centerY = kr.y + (kr.height - 2) * 0.5f + 0.5f,
                 scale = fitScale,
                 color = textColor,
-                shadow = hasModifierHighlight && cell.status != VirtualKeyStatus.FREE
+                shadow = false
             )
         }
 
@@ -469,25 +545,35 @@ class VirtualKeyboardWidget(
         }
     }
 
-    private fun resolveKeyColors(
+    private data class KeyVisualColors(
+        val topFill: Int,
+        val borderColor: Int,
+        val skirtFill: Int,
+        val textColor: Int
+    )
+
+    private fun resolveModernKeyColors(
         cell: VirtualKeyCellState,
-        hovered: Boolean
-    ): Triple<Int, Int, Int> {
+        hoverT: Float
+    ): KeyVisualColors {
         return when (cell.status) {
-            VirtualKeyStatus.FREE -> Triple(
-                if (hovered) RadialRenderUtils.KEY_FREE_FILL_HOVER else RadialRenderUtils.KEY_FREE_FILL,
-                if (hovered) RadialRenderUtils.KEY_FREE_BORDER_HOVER else RadialRenderUtils.KEY_FREE_BORDER,
-                if (hovered) RadialRenderUtils.KEY_FREE_TEXT_HOVER else RadialRenderUtils.KEY_FREE_TEXT
+            VirtualKeyStatus.FREE -> KeyVisualColors(
+                topFill = ModernUiRenderer.lerpColor(hoverT, UiTheme.KEYCAP_FREE_TOP, UiTheme.KEYCAP_FREE_HOVER),
+                borderColor = ModernUiRenderer.lerpColor(hoverT, UiTheme.KEYCAP_FREE_BORDER, UiTheme.KEYCAP_FREE_BORDER_HOVER),
+                skirtFill = UiTheme.KEYCAP_FREE_SKIRT,
+                textColor = ModernUiRenderer.lerpColor(hoverT, UiTheme.TEXT_SECONDARY, UiTheme.TEXT_PRIMARY)
             )
-            VirtualKeyStatus.IN_USE -> Triple(
-                if (hovered) RadialRenderUtils.KEY_IN_USE_FILL_HOVER else RadialRenderUtils.KEY_IN_USE_FILL,
-                if (hovered) RadialRenderUtils.KEY_IN_USE_BORDER_HOVER else RadialRenderUtils.KEY_IN_USE_BORDER,
-                RadialRenderUtils.KEY_IN_USE_TEXT
+            VirtualKeyStatus.IN_USE -> KeyVisualColors(
+                topFill = ModernUiRenderer.lerpColor(hoverT, UiTheme.KEYCAP_IN_USE_TOP, UiTheme.KEYCAP_IN_USE_HOVER),
+                borderColor = ModernUiRenderer.lerpColor(hoverT, UiTheme.KEYCAP_IN_USE_BORDER, UiTheme.KEYCAP_IN_USE_BORDER_HOVER),
+                skirtFill = UiTheme.KEYCAP_IN_USE_SKIRT,
+                textColor = ModernUiRenderer.lerpColor(hoverT, UiTheme.TEAL_TEXT, UiTheme.TEXT_PRIMARY)
             )
-            VirtualKeyStatus.CONFLICT -> Triple(
-                if (hovered) RadialRenderUtils.KEY_CONFLICT_FILL_HOVER else RadialRenderUtils.KEY_CONFLICT_FILL,
-                if (hovered) RadialRenderUtils.KEY_CONFLICT_BORDER_HOVER else RadialRenderUtils.KEY_CONFLICT_BORDER,
-                RadialRenderUtils.KEY_CONFLICT_TEXT
+            VirtualKeyStatus.CONFLICT -> KeyVisualColors(
+                topFill = ModernUiRenderer.lerpColor(hoverT, UiTheme.KEYCAP_CONFLICT_TOP, UiTheme.KEYCAP_CONFLICT_HOVER),
+                borderColor = ModernUiRenderer.lerpColor(hoverT, UiTheme.KEYCAP_CONFLICT_BORDER, UiTheme.KEYCAP_CONFLICT_BORDER_HOVER),
+                skirtFill = UiTheme.KEYCAP_CONFLICT_SKIRT,
+                textColor = ModernUiRenderer.lerpColor(hoverT, UiTheme.RED_TEXT, UiTheme.TEXT_PRIMARY)
             )
         }
     }
@@ -500,10 +586,10 @@ class VirtualKeyboardWidget(
         availWidth: Int
     ) {
         val entries = listOf(
-            Triple(RadialRenderUtils.KEY_FREE_FILL, RadialRenderUtils.KEY_FREE_BORDER, Component.translatable("easykeybind.manager.legend.free").string),
-            Triple(RadialRenderUtils.KEY_IN_USE_FILL, RadialRenderUtils.KEY_IN_USE_BORDER, Component.translatable("easykeybind.manager.legend.in_use").string),
-            Triple(RadialRenderUtils.KEY_CONFLICT_FILL, RadialRenderUtils.KEY_CONFLICT_BORDER, Component.translatable("easykeybind.manager.legend.conflict").string),
-            Triple(RadialRenderUtils.KEY_MODIFIER_PURE_FILL, RadialRenderUtils.KEY_MODIFIER_BORDER, Component.translatable("easykeybind.manager.legend.modifier").string)
+            Triple(UiTheme.KEYCAP_FREE_TOP, UiTheme.KEYCAP_FREE_BORDER, Component.translatable("easykeybind.manager.legend.free").string),
+            Triple(UiTheme.KEYCAP_IN_USE_TOP, UiTheme.KEYCAP_IN_USE_BORDER, Component.translatable("easykeybind.manager.legend.in_use").string),
+            Triple(UiTheme.KEYCAP_CONFLICT_TOP, UiTheme.KEYCAP_CONFLICT_BORDER, Component.translatable("easykeybind.manager.legend.conflict").string),
+            Triple(UiTheme.KEYCAP_MOD_TOP, UiTheme.KEYCAP_MOD_BORDER, Component.translatable("easykeybind.manager.legend.modifier").string)
         )
         val baseScale = 0.78f
         val gap = 8
@@ -531,11 +617,21 @@ class VirtualKeyboardWidget(
         label: String,
         scale: Float = 0.78f
     ) {
-        RadialRenderUtils.drawPanel(guiGraphics, lx, ly + 1, 8, 8, fill, border)
+        ModernUiRenderer.drawModernKeycap(
+            guiGraphics = guiGraphics,
+            x = lx,
+            y = ly + 1,
+            w = 8,
+            h = 8,
+            radius = 2.0f,
+            topFill = fill,
+            skirtFill = UiTheme.KEYCAP_FREE_SKIRT,
+            borderColor = border
+        )
         guiGraphics.pose().pushPose()
         guiGraphics.pose().translate((lx + 11).toFloat(), (ly + 1).toFloat(), 0f)
         guiGraphics.pose().scale(scale, scale, 1f)
-        guiGraphics.drawString(font, label, 0, 0, 0xFF94A3B8.toInt(), false)
+        guiGraphics.drawString(font, label, 0, 0, UiTheme.TEXT_MUTED, false)
         guiGraphics.pose().popPose()
     }
 

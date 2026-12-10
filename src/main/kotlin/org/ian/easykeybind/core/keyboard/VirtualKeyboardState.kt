@@ -60,7 +60,7 @@ class VirtualKeyboardState(
     var customModifierKey: KeyCode?
         get() = modifierFilter.customKey
         set(value) {
-            val clean = value?.takeUnless { it.isUnknown }
+            val clean = value?.takeUnless { it.isUnknown || QuickBindPlanner.isSystemSuperOrPrintScreenKey(it) }
             if (clean == null) {
                 modifierFilter = ModifierFilter(standard = modifierFilter.standard, customKey = null)
                 return
@@ -83,7 +83,7 @@ class VirtualKeyboardState(
     }
 
     fun toggleModifierForKey(key: KeyCode) {
-        if (key.isUnknown) return
+        if (key.isUnknown || QuickBindPlanner.isSystemSuperOrPrintScreenKey(key)) return
         if (isModifierActiveForKey(key)) {
             selectedModifier = KeyModifierType.NONE
         } else {
@@ -264,12 +264,13 @@ class VirtualKeyboardState(
             return if (std != null) {
                 ModifierFilter(standard = std, customKey = null)
             } else {
-                ModifierFilter(standard = KeyModifierType.NONE, customKey = key.takeUnless { it.isUnknown })
+                val clean = key.takeUnless { it.isUnknown || QuickBindPlanner.isSystemSuperOrPrintScreenKey(it) }
+                ModifierFilter(standard = KeyModifierType.NONE, customKey = clean)
             }
         }
 
         fun isKeyCompatibleWithModifier(key: KeyCode, targetModifier: ModifierFilter): Boolean {
-            if (key.isUnknown) return false
+            if (key.isUnknown || QuickBindPlanner.isSystemSuperOrPrintScreenKey(key)) return false
             val custom = targetModifier.customKey?.takeUnless { it.isUnknown }
             if (custom != null) {
                 return !(key.type == custom.type && key.value == custom.value)

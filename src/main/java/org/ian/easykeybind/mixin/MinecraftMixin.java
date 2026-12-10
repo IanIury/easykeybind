@@ -11,6 +11,7 @@ import net.minecraft.client.multiplayer.MultiPlayerGameMode;
 import net.minecraft.client.player.LocalPlayer;
 import org.ian.easykeybind.client.ui.RadialKeybindScreen;
 import org.ian.easykeybind.platform.KeyConflictResolver;
+import org.ian.easykeybind.platform.SimulatedKeyDispatcher;
 import org.jetbrains.annotations.Nullable;
 import org.lwjgl.glfw.GLFW;
 import org.spongepowered.asm.mixin.Final;
@@ -80,6 +81,22 @@ public abstract class MinecraftMixin {
         }
     }
 
+    @Inject(method = "setWindowActive(Z)V", at = @At("TAIL"))
+    private void easykeybind$onSetWindowActiveTail(boolean windowActive, CallbackInfo ci) {
+        if (!windowActive) {
+            KeyConflictResolver.INSTANCE.onWindowFocusLost(true);
+        } else {
+            KeyConflictResolver.INSTANCE.onWindowFocusGained();
+        }
+    }
+
+    @Inject(method = "setScreen(Lnet/minecraft/client/gui/screens/Screen;)V", at = @At("HEAD"), cancellable = true)
+    private void easykeybind$onSetScreenHead(@Nullable Screen guiScreen, CallbackInfo ci) {
+        if (KeyConflictResolver.INSTANCE.tryInterceptSetScreenDuringRadial(this.screen, guiScreen)) {
+            ci.cancel();
+        }
+    }
+
     @WrapOperation(
         method = "tick()V",
         at = @At(
@@ -88,9 +105,16 @@ public abstract class MinecraftMixin {
         )
     )
     private void easykeybind$wrapClientTickPre(Operation<Void> original) {
-        if (this.screen instanceof RadialKeybindScreen radial && radial.shouldMaskScreenForGameplayTick()) {
+        if (this.screen instanceof RadialKeybindScreen radial
+            && (radial.shouldMaskScreenForGameplayTick()
+                || (radial.getParentScreenOrNull() == null
+                    && (SimulatedKeyDispatcher.hasActiveWorldIgnoredSession()
+                        || KeyConflictResolver.INSTANCE.hasActiveSecondaryRadialHoldKeys(radial))))) {
+            boolean syncCombatMouse = radial.shouldMaskScreenForGameplayTick();
             this.easykeybind$runWithMaskedScreen(radial, () -> {
-                radial.syncMaskedGameplayMouseMappings();
+                if (syncCombatMouse) {
+                    radial.syncMaskedGameplayMouseMappings();
+                }
                 original.call();
             });
         } else {
@@ -106,9 +130,16 @@ public abstract class MinecraftMixin {
         )
     )
     private void easykeybind$wrapClientTickPost(Operation<Void> original) {
-        if (this.screen instanceof RadialKeybindScreen radial && radial.shouldMaskScreenForGameplayTick()) {
+        if (this.screen instanceof RadialKeybindScreen radial
+            && (radial.shouldMaskScreenForGameplayTick()
+                || (radial.getParentScreenOrNull() == null
+                    && (SimulatedKeyDispatcher.hasActiveWorldIgnoredSession()
+                        || KeyConflictResolver.INSTANCE.hasActiveSecondaryRadialHoldKeys(radial))))) {
+            boolean syncCombatMouse = radial.shouldMaskScreenForGameplayTick();
             this.easykeybind$runWithMaskedScreen(radial, () -> {
-                radial.syncMaskedGameplayMouseMappings();
+                if (syncCombatMouse) {
+                    radial.syncMaskedGameplayMouseMappings();
+                }
                 original.call();
             });
         } else {

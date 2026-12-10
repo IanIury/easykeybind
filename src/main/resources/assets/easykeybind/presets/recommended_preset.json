@@ -1,0 +1,321 @@
+{
+  "schemaVersion": 1,
+  "name": "Recommended Preset",
+  "description": "Curated conflict contexts, smart visibility rules, and essential movement/action ignores for popular mods.",
+  "replaceBinds": false,
+  "replaceContextOverrides": true,
+  "replaceIgnored": true,
+  "replaceSmartRules": true,
+  "contextOverrides": {
+    "iris.keybind.reload": "IN_GAME",
+    "iris.keybind.shaderPackSelection": "IN_GAME",
+    "iris.keybind.toggleShaders": "IN_GAME",
+    "iris.keybind.wireframe": "IN_GAME",
+    "key.curios.open.desc": "UNIVERSAL",
+    "key.disable_voice_chat": "IN_GAME",
+    "key.emi.favorite": "GUI",
+    "key.emi.view_recipes": "GUI",
+    "key.emi.view_uses": "GUI",
+    "key.journeymap.fullscreen_waypoints": "IN_GAME",
+    "key.loadToolbarActivator": "IN_GAME",
+    "key.parcool.breakfall": "IN_GAME",
+    "key.punchy.inspect": "IN_GAME",
+    "key.punchy.open_main_menu": "IN_GAME",
+    "key.punchy.triggerable.punchy_sword_inspect_old": "IN_GAME",
+    "key.punchy.triggerable.punchy_sword_inspect_rework": "IN_GAME",
+    "key.saveToolbarActivator": "IN_GAME",
+    "key.sophisticatedbackpacks.open_backpack": "UNIVERSAL",
+    "key.sophisticatedcore.sort": "GUI",
+    "key.voice_chat": "IN_GAME",
+    "key.voice_chat_group": "IN_GAME",
+    "keybinds.combat_roll.roll": "IN_GAME",
+    "oreexcavation.key.excavate": "IN_GAME",
+    "oreexcavation.key.shape_toggle": "IN_GAME"
+  },
+  "modContextOverrides": {},
+  "ignoredKeyMappings": [
+    "create.keyinfo.ctrl_modifier",
+    "create.keyinfo.shift_modifier",
+    "key.apotheosis.compare_equipment",
+    "key.attack",
+    "key.back",
+    "key.drop",
+    "key.emi.craft_one",
+    "key.emi.delete_cursor_stack",
+    "key.emi.favorite",
+    "key.emi.show_craft",
+    "key.emi.view_recipes",
+    "key.emi.view_uses",
+    "key.epicfight.attack",
+    "key.epicfight.guard",
+    "key.epicfight.mover_skill",
+    "key.epicfight.show_tooltip",
+    "key.epicfight.weapon_innate_skill",
+    "key.forward",
+    "key.hotbar.1",
+    "key.hotbar.2",
+    "key.hotbar.3",
+    "key.hotbar.4",
+    "key.hotbar.5",
+    "key.hotbar.6",
+    "key.hotbar.7",
+    "key.hotbar.8",
+    "key.hotbar.9",
+    "key.inventory",
+    "key.jump",
+    "key.left",
+    "key.loadToolbarActivator",
+    "key.lovecraft.scene_continue",
+    "key.lovecraft.scene_toggle_mode",
+    "key.mekanism.details",
+    "key.mekanism.key_boost",
+    "key.modernfoundry.helmet_interact",
+    "key.parcool.breakfall",
+    "key.parcool.crawl",
+    "key.parcool.dodge",
+    "key.parcool.fast_move",
+    "key.parcool.hang",
+    "key.parcool.hide_in_block",
+    "key.parcool.horizontal_wall_run",
+    "key.parcool.slide_down",
+    "key.pickItem",
+    "key.ponder.ponder",
+    "key.right",
+    "key.saveToolbarActivator",
+    "key.sneak",
+    "key.sophisticatedbackpacks.inventory_interaction",
+    "key.sprint",
+    "key.swapOffhand",
+    "key.tacz.aim.desc",
+    "key.tacz.shoot.desc",
+    "key.use"
+  ],
+  "ignoreTimings": {
+    "create.keyinfo.ctrl_modifier": "ALWAYS_ON_PRESS",
+    "create.keyinfo.shift_modifier": "ALWAYS_ON_PRESS",
+    "key.apotheosis.compare_equipment": "ALWAYS_ON_PRESS",
+    "key.attack": "ALWAYS_ON_PRESS",
+    "key.back": "ALWAYS_ON_PRESS",
+    "key.emi.craft_one": "ALWAYS_ON_PRESS",
+    "key.emi.delete_cursor_stack": "ALWAYS_ON_PRESS",
+    "key.emi.favorite": "ALWAYS_ON_PRESS",
+    "key.emi.show_craft": "ALWAYS_ON_PRESS",
+    "key.emi.view_recipes": "ALWAYS_ON_PRESS",
+    "key.emi.view_uses": "ALWAYS_ON_PRESS",
+    "key.epicfight.attack": "ALWAYS_ON_PRESS",
+    "key.epicfight.guard": "ALWAYS_ON_PRESS",
+    "key.epicfight.mover_skill": "ALWAYS_ON_PRESS",
+    "key.epicfight.show_tooltip": "ALWAYS_ON_PRESS",
+    "key.epicfight.weapon_innate_skill": "ALWAYS_ON_PRESS",
+    "key.forward": "ALWAYS_ON_PRESS",
+    "key.jump": "ALWAYS_ON_PRESS",
+    "key.left": "ALWAYS_ON_PRESS",
+    "key.loadToolbarActivator": "ALWAYS_ON_PRESS",
+    "key.lovecraft.scene_continue": "ALWAYS_ON_PRESS",
+    "key.lovecraft.scene_toggle_mode": "ALWAYS_ON_PRESS",
+    "key.mekanism.details": "ALWAYS_ON_PRESS",
+    "key.mekanism.key_boost": "ALWAYS_ON_PRESS",
+    "key.modernfoundry.helmet_interact": "ALWAYS_ON_PRESS",
+    "key.parcool.breakfall": "ALWAYS_ON_PRESS",
+    "key.parcool.crawl": "ALWAYS_ON_PRESS",
+    "key.parcool.dodge": "ALWAYS_ON_PRESS",
+    "key.parcool.fast_move": "ALWAYS_ON_PRESS",
+    "key.parcool.hang": "ALWAYS_ON_PRESS",
+    "key.parcool.hide_in_block": "ALWAYS_ON_PRESS",
+    "key.parcool.horizontal_wall_run": "ALWAYS_ON_PRESS",
+    "key.parcool.slide_down": "ALWAYS_ON_PRESS",
+    "key.ponder.ponder": "ALWAYS_ON_PRESS",
+    "key.right": "ALWAYS_ON_PRESS",
+    "key.saveToolbarActivator": "ALWAYS_ON_PRESS",
+    "key.sneak": "ALWAYS_ON_PRESS",
+    "key.sophisticatedbackpacks.inventory_interaction": "ALWAYS_ON_PRESS",
+    "key.sprint": "ALWAYS_ON_PRESS",
+    "key.tacz.aim.desc": "ALWAYS_ON_PRESS",
+    "key.tacz.shoot.desc": "ALWAYS_ON_PRESS",
+    "key.use": "ALWAYS_ON_PRESS"
+  },
+  "smartRules": {
+    "group:AUTO:MAIN:NONE:KEYBOARD:86|tacz|KEYBOARD:86:NONE": {
+      "groups": [
+        {
+          "scope": "IN_GAME",
+          "conditions": [
+            {
+              "type": "HOLDING_ITEM",
+              "targets": ["tacz:modern_kinetic_gun"],
+              "inverted": false,
+              "handFilter": "EITHER_HAND"
+            }
+          ]
+        }
+      ]
+    },
+    "key.curios.open.desc": {
+      "groups": [
+        {
+          "scope": "IN_GAME",
+          "conditions": [
+            {
+              "type": "GUI_SCREEN",
+              "targets": ["#empty"],
+              "inverted": false
+            }
+          ]
+        },
+        {
+          "scope": "GUI",
+          "conditions": [
+            {
+              "type": "GUI_SCREEN",
+              "targets": ["CuriosScreen"],
+              "inverted": false
+            }
+          ]
+        }
+      ]
+    },
+    "key.immersive_aircraft.boost": {
+      "groups": [
+        {
+          "scope": "IN_GAME",
+          "conditions": [
+            {
+              "type": "RIDING_ENTITY",
+              "targets": ["#immersive_aircraft"],
+              "inverted": false
+            }
+          ]
+        }
+      ]
+    },
+    "key.immersive_aircraft.dismount": {
+      "groups": [
+        {
+          "scope": "IN_GAME",
+          "conditions": [
+            {
+              "type": "RIDING_ENTITY",
+              "targets": ["#immersive_aircraft"],
+              "inverted": false
+            }
+          ]
+        }
+      ]
+    },
+    "key.punchy.inspect": {
+      "groups": [
+        {
+          "scope": "IN_GAME",
+          "conditions": [
+            {
+              "type": "HOLDING_ITEM",
+              "targets": ["#c:tools", "#c:tools/melee_weapon"],
+              "inverted": false,
+              "handFilter": "EITHER_HAND"
+            }
+          ]
+        }
+      ]
+    },
+    "key.sophisticatedbackpacks.open_backpack": {
+      "groups": [
+        {
+          "scope": "IN_GAME",
+          "conditions": [
+            {
+              "type": "INVENTORY_CURIOS",
+              "targets": ["#sophisticatedbackpacks"],
+              "inverted": false,
+              "inventoryScope": "INVENTORY_AND_CURIOS"
+            }
+          ]
+        },
+        {
+          "scope": "GUI",
+          "conditions": [
+            {
+              "type": "GUI_SCREEN",
+              "targets": ["#sophisticatedbackpacks"],
+              "inverted": false
+            }
+          ]
+        },
+        {
+          "scope": "GUI",
+          "conditions": [
+            {
+              "type": "INVENTORY_CURIOS",
+              "targets": ["#sophisticatedbackpacks"],
+              "inverted": false,
+              "inventoryScope": "HOVERED_SLOT_GUI"
+            }
+          ]
+        }
+      ]
+    },
+    "key.tacz.interact.desc": {
+      "groups": [
+        {
+          "scope": "IN_GAME",
+          "conditions": [
+            {
+              "type": "HOLDING_ITEM",
+              "targets": ["tacz:modern_kinetic_gun"],
+              "inverted": false,
+              "handFilter": "EITHER_HAND"
+            }
+          ]
+        }
+      ]
+    },
+    "key.tacz.refit.desc": {
+      "groups": [
+        {
+          "scope": "IN_GAME",
+          "conditions": [
+            {
+              "type": "HOLDING_ITEM",
+              "targets": ["tacz:modern_kinetic_gun"],
+              "inverted": false,
+              "handFilter": "EITHER_HAND"
+            }
+          ]
+        }
+      ]
+    },
+    "key.tacz.reload.desc": {
+      "groups": [
+        {
+          "scope": "IN_GAME",
+          "conditions": [
+            {
+              "type": "HOLDING_ITEM",
+              "targets": ["tacz:modern_kinetic_gun"],
+              "inverted": false,
+              "handFilter": "EITHER_HAND"
+            }
+          ]
+        }
+      ]
+    },
+    "key.toms_storage.open_terminal": {
+      "groups": [
+        {
+          "scope": "ANY",
+          "conditions": [
+            {
+              "type": "INVENTORY_CURIOS",
+              "targets": [
+                "toms_storage:wireless_terminal",
+                "toms_storage:adv_wireless_terminal"
+              ],
+              "inverted": false,
+              "inventoryScope": "INVENTORY_AND_CURIOS"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "autoGroupSameModDefaultKey": true
+}

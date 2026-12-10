@@ -87,4 +87,10 @@ class RadialMouseHoldTracker(
         }
         return preserved
     }
+
+    fun clearAll() {
+        preHeldButtons.clear()
+        pressedAfterOpenButtons.clear()
+        uiConsumedMouseButtons.clear()
+    }
 }

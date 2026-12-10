@@ -2,6 +2,7 @@ package org.ian.easykeybind.client.ui
 
 import com.mojang.blaze3d.platform.InputConstants
 import com.mojang.blaze3d.systems.RenderSystem
+import com.mojang.blaze3d.vertex.BufferUploader
 import net.minecraft.ChatFormatting
 import net.minecraft.client.KeyMapping
 import net.minecraft.client.Minecraft
@@ -9,6 +10,7 @@ import net.minecraft.client.gui.GuiGraphics
 import net.minecraft.client.gui.screens.Screen
 import net.minecraft.client.resources.language.I18n
 import net.minecraft.network.chat.Component
+import net.minecraft.util.Mth
 import org.ian.easykeybind.core.config.KeybindConfigStore
 import org.ian.easykeybind.core.conflict.ConflictDetectionResult
 import org.ian.easykeybind.core.conflict.ConflictDetector
@@ -16,16 +18,24 @@ import org.ian.easykeybind.core.conflict.QuickAssignPlan
 import org.ian.easykeybind.core.conflict.RadialMouseHoldTracker
 import org.ian.easykeybind.core.conflict.RememberChoiceTracker
 import org.ian.easykeybind.core.keyboard.KeyboardLayout
+import org.ian.easykeybind.core.model.ActionGroupDefinition
 import org.ian.easykeybind.core.model.ContextMenuActionType
 import org.ian.easykeybind.core.model.ContextMenuState
+import org.ian.easykeybind.core.model.ContextOverrideMode
 import org.ian.easykeybind.core.model.KeyBindingSnapshot
 import org.ian.easykeybind.core.model.KeyCode
 import org.ian.easykeybind.core.model.KeyInputType
 import org.ian.easykeybind.core.model.KeyModifierType
+import org.ian.easykeybind.core.model.RadialEntry
 import org.ian.easykeybind.core.model.RadialSlice
 import org.ian.easykeybind.core.radial.RadialGeometry
+import org.ian.easykeybind.core.radial.RadialScrollTarget
+import org.ian.easykeybind.core.radial.RadialScrollTargetKind
+import org.ian.easykeybind.core.radial.RadialSliceOrderHelper
+import org.ian.easykeybind.core.theme.ThemeBorderStyle
 import org.ian.easykeybind.mixin.MinecraftAccessor
 import org.ian.easykeybind.mixin.MouseHandlerAccessor
+import org.ian.easykeybind.platform.ClientPlatformAdapter
 import org.ian.easykeybind.platform.CombatMouseAccess
 import org.ian.easykeybind.platform.KeyConflictResolver
 import org.ian.easykeybind.platform.KeybindPlatformBridge
@@ -59,8 +69,30 @@ class RadialKeybindScreen(
     private val pressedScanCode: Int = 0,
     private val pressedModifiers: Int = 0,
     private val isDefaultLookupMode: Boolean = false,
-    private val isForcedInspectMode: Boolean = false
+    private val isForcedInspectMode: Boolean = false,
+    private val onCloseIgnoredBindings: List<KeyBindingSnapshot> = emptyList(),
+    initialBackgroundModScreen: Screen? = null,
+    initialBackgroundModScreenHoldKey: KeyCode = KeyCode.UNKNOWN,
+    private val initialShowIgnoredOnly: Boolean = false,
+    private val isPreviewMode: Boolean = false
 ) : Screen(Component.translatable("easykeybind.screen.radial.title")) {
+
+    companion object {
+        private const val HOLD_TO_GROUP_MS = 400L
+    }
+
+    private data class PendingBackgroundHandoff(
+        val screen: Screen,
+        val holdKey: KeyCode,
+        val parentScreen: Screen?
+    )
+
+    private data class PendingOnCloseIgnoredAction(
+        val binding: KeyBindingSnapshot,
+        val physicalKey: KeyCode,
+        val scanCode: Int,
+        val modifiers: Int
+    )
 
     private data class CombatButtonRect(
         val x: Int,
@@ -72,7 +104,67 @@ class RadialKeybindScreen(
             mx >= x && mx <= x + width && my >= y && my <= y + height
     }
 
+    private data class SliceDragState(
+        val isSatellite: Boolean,
+        val sourceIndex: Int,
+        val binding: KeyBindingSnapshot,
+        val entry: RadialEntry? = null,
+        val startX: Double,
+        val startY: Double,
+        var currentX: Double,
+        var currentY: Double,
+        var hasDragged: Boolean = false,
+        var hoverTargetIndex: Int = -1,
+        var hoverStartedAtMs: Long = 0L
+    )
+
     private val parentScreen: Screen? = parentScreen?.takeUnless { it is RadialKeybindScreen }
+    private var backgroundModScreen: Screen? =
+        initialBackgroundModScreen?.takeUnless { it is RadialKeybindScreen || it === this.parentScreen }
+    private var backgroundModScreenHoldKey: KeyCode =
+        if (backgroundModScreen != null) initialBackgroundModScreenHoldKey else KeyCode.UNKNOWN
+    private var backgroundModScreenInitialized: Boolean = backgroundModScreen != null
+
+    @Volatile
+    private var isClosingRadial: Boolean = false
+
+    @Volatile
+    private var updatingBackgroundModScreen: Boolean = false
+
+    private var handingOffBackgroundModScreen: Boolean = false
+    private val pendingOnCloseIgnoredActions = ArrayList<PendingOnCloseIgnoredAction>()
+
+    fun enqueuePendingOnCloseIgnoredActions(
+        bindings: List<KeyBindingSnapshot>,
+        physicalKey: KeyCode,
+        scanCode: Int,
+        modifiers: Int
+    ) {
+        if (bindings.isEmpty() || physicalKey.isUnknown) return
+        for (binding in bindings) {
+            if (pendingOnCloseIgnoredActions.none { it.binding.id == binding.id }) {
+                pendingOnCloseIgnoredActions.add(
+                    PendingOnCloseIgnoredAction(
+                        binding = binding,
+                        physicalKey = physicalKey,
+                        scanCode = scanCode,
+                        modifiers = modifiers
+                    )
+                )
+            }
+        }
+    }
+
+    private inline fun runBackgroundModScreenAction(block: () -> Unit) {
+        val previous = updatingBackgroundModScreen
+        updatingBackgroundModScreen = true
+        try {
+            block()
+        } finally {
+            updatingBackgroundModScreen = previous
+        }
+    }
+
     private val initialMouseX: Double
     private val initialMouseY: Double
     private val initialScaledMouseX: Double
@@ -97,38 +189,105 @@ class RadialKeybindScreen(
         }
     }
 
-    private var activeBindings: MutableList<KeyBindingSnapshot> =
-        conflictResult.conflictingBindings.toMutableList()
-    private var allBindingsSnapshot: List<KeyBindingSnapshot> = bridge.snapshotAllBindings()
     private val conflictedKey = conflictResult.pressedKey
     private val conflictedModifier = conflictResult.activeModifier
     private val conflictedCustomModifier = conflictResult.activeCustomModifier
+    private val initialLookupIds: Set<String> = conflictResult.conflictingBindings.map { it.id }.toSet()
+    private var showIgnoredOnly: Boolean = initialShowIgnoredOnly
+    private var openingChildSmartRulesScreen: Boolean = false
+    private var allBindingsSnapshot: List<KeyBindingSnapshot> = bridge.snapshotAllBindings()
     private val mouseHoldTracker = RadialMouseHoldTracker(detectCurrentlyPressedMouseButtons())
 
-    private var slices: List<RadialSlice> = RadialGeometry.buildSlices(activeBindings)
+    private fun mainOrderTriggerKey(): String =
+        RadialSliceOrderHelper.mainTriggerKey(conflictedKey, conflictedModifier, conflictedCustomModifier)
+
+    private fun satelliteOrderTriggerKey(): String =
+        RadialSliceOrderHelper.satelliteTriggerKey(conflictedKey)
+
+    private fun resolveMainEntries(rawBindings: List<KeyBindingSnapshot>): MutableList<RadialEntry> {
+        if (isDefaultLookupMode) {
+            val sorted = RadialSliceOrderHelper.sortBindings(
+                bindings = rawBindings,
+                savedOrder = bridge.getCustomSliceOrder(mainOrderTriggerKey())
+            )
+            return sorted.map { b ->
+                RadialEntry(
+                    entryId = b.id,
+                    primaryBinding = b,
+                    members = listOf(b)
+                )
+            }.toMutableList()
+        }
+        return bridge.resolveRadialEntries(mainOrderTriggerKey(), rawBindings).toMutableList()
+    }
+
+    private fun computeInitialEntries(initialBindings: List<KeyBindingSnapshot>): MutableList<RadialEntry> {
+        val filtered = when {
+            showIgnoredOnly -> initialBindings.filter { it.isIgnored }
+            isPreviewMode -> initialBindings.filter { !it.isIgnored }
+            !isDefaultLookupMode && !isForcedInspectMode && bridge.isSmartRulesEnabled() -> {
+                val hiddenByGroup = bridge.collectHiddenBindingIdsByGroupSmartRules(mainOrderTriggerKey(), initialBindings)
+                if (hiddenByGroup.isEmpty()) initialBindings else initialBindings.filter { it.id !in hiddenByGroup }
+            }
+            else -> initialBindings
+        }
+        return resolveMainEntries(filtered)
+    }
+
+    private var activeEntries: MutableList<RadialEntry> = computeInitialEntries(conflictResult.conflictingBindings)
+    private var activeBindings: MutableList<KeyBindingSnapshot> = activeEntries.flatMap { it.members }.toMutableList()
+
+    private var slices: List<RadialSlice> = RadialGeometry.buildGroupedSlices(activeEntries)
     private var satelliteBindings: List<KeyBindingSnapshot> = computeSatelliteBindings()
     private var satelliteSlices: List<RadialSlice> = RadialGeometry.buildSlices(satelliteBindings)
+    private var mainCenterIgnoredBindings: List<KeyBindingSnapshot> = computeMainCenterIgnoredBindings()
+    private var satelliteCenterIgnoredBindings: List<KeyBindingSnapshot> = computeSatelliteCenterIgnoredBindings()
     private var contextMenu: ContextMenuOverlay? = null
     private var ignoredTriggersOverlay: IgnoredTriggersOverlay? = null
+    private var groupEditorOverlay: GroupEditorOverlay? = null
     private var virtualKeyboard: VirtualKeyboardWidget? = null
 
     private var openTimestampMs: Long = System.currentTimeMillis()
-    private val initialRememberedIndex: Int? = RememberChoiceTracker.resolveInitialRememberedIndex(
-        rememberChoiceEnabled = bridge.isRememberChoice(),
-        rememberedIndex = bridge.getRememberedSliceIndex(conflictedKey, slices.size),
-        sliceCount = slices.size
-    )
-    private var hasRememberedPreselection: Boolean = initialRememberedIndex != null
+    private val initialRememberedUnifiedIndex: Int? = if (!isDefaultLookupMode && !isForcedInspectMode && !isPreviewMode) {
+        RememberChoiceTracker.resolveRememberedTargetIndex(
+            rememberChoiceEnabled = bridge.isRememberChoice(),
+            rememberedChoiceId = bridge.getRememberedChoice(mainOrderTriggerKey()),
+            targets = buildScrollTargets()
+        )
+    } else {
+        null
+    }
+    private val initialRememberedTarget: RadialScrollTarget? =
+        initialRememberedUnifiedIndex?.let { buildScrollTargets().getOrNull(it) }
+    private var hasRememberedPreselection: Boolean = initialRememberedUnifiedIndex != null
     private var hasExplicitSelection: Boolean = hasRememberedPreselection
-    private var combatSelectedIndex: Int = initialRememberedIndex ?: 0
-    private var lastRenderedMainHoverIndex: Int = initialRememberedIndex ?: -1
-    private var lastRenderedSatHoverIndex: Int = -1
+    private var combatSelectedIndex: Int = initialRememberedUnifiedIndex ?: 0
+    private var lastRenderedMainHoverIndex: Int =
+        if (initialRememberedTarget?.kind == RadialScrollTargetKind.MAIN_SLICE) initialRememberedTarget.sliceIndex else -1
+    private var lastRenderedSatHoverIndex: Int =
+        if (initialRememberedTarget?.kind == RadialScrollTargetKind.SATELLITE_SLICE) initialRememberedTarget.sliceIndex else -1
+    private var lastRenderedMainCenterHovered: Boolean =
+        initialRememberedTarget?.kind == RadialScrollTargetKind.MAIN_CENTER
+    private var lastRenderedSatCenterHovered: Boolean =
+        initialRememberedTarget?.kind == RadialScrollTargetKind.SATELLITE_CENTER
+    @Volatile
+    private var retriggerTriggeredCenter: Boolean = false
     private var hasScrolledInCombat: Boolean = false
     private var hasMouseMovedSinceOpen: Boolean = false
     private var initialPointerX: Double = Double.NaN
     private var initialPointerY: Double = Double.NaN
+    private val frameTimer = ModernUiRenderer.FrameTimer()
+    private val hoverAnimator = ModernUiRenderer.HoverAnimator(speed = 20f)
+    private val particleSystem = ThemeParticleSystem()
     private var combatToggleRect: CombatButtonRect? = null
     private var rememberToggleRect: CombatButtonRect? = null
+    private var smartRulesToggleRect: CombatButtonRect? = null
+    private var editLayoutToggleRect: CombatButtonRect? = null
+    private var ignoredToggleRect: CombatButtonRect? = null
+    private var themesToggleRect: CombatButtonRect? = null
+    private var themeOverlay: ThemeAppearanceOverlay? = null
+    private var isLayoutEditMode: Boolean = false
+    private var activeSliceDrag: SliceDragState? = null
     private var restoredLeftPressedByRadial: Boolean = false
     private var restoredRightPressedByRadial: Boolean = false
 
@@ -152,38 +311,79 @@ class RadialKeybindScreen(
         if (conflictedKey.isUnknown) return false
         val mc = Minecraft.getInstance()
         val window = mc.window?.window ?: 0L
-        if (window == 0L || !mc.isWindowActive) return false
+        if (window == 0L || !KeyConflictResolver.isWindowActiveAndFocused(mc)) return false
         return KeyConflictResolver.isInputKeyPhysicallyDown(
             window,
             KeyConflictResolver.bridge.toInputKey(conflictedKey)
         )
     }
 
-    private fun totalSelectableCount(): Int =
-        slices.size + if (hasSatellite) satelliteSlices.size else 0
+    private fun computeMainCenterIgnoredBindings(): List<KeyBindingSnapshot> {
+        if (isDefaultLookupMode || conflictedKey.isUnknown) return emptyList()
+        val eligible = ConflictDetector.collectEligibleIgnoredBindings(
+            pressedKey = conflictedKey,
+            activeModifier = conflictedModifier,
+            allBindings = allBindingsSnapshot,
+            isScreenOpen = parentScreen != null,
+            activeCustomModifier = conflictedCustomModifier
+        )
+        return RadialGeometry.filterCenterTriggerableIgnored(eligible)
+    }
 
-    private fun resolveUnifiedSlice(unifiedIndex: Int): Pair<Boolean, RadialSlice>? {
-        if (unifiedIndex in slices.indices) {
-            return false to slices[unifiedIndex]
+    private fun computeSatelliteCenterIgnoredBindings(): List<KeyBindingSnapshot> {
+        if (isDefaultLookupMode || conflictedCustomModifier != null || conflictedKey.isUnknown || satelliteSlices.isEmpty()) {
+            return emptyList()
         }
-        if (hasSatellite) {
-            val satIdx = unifiedIndex - slices.size
-            if (satIdx in satelliteSlices.indices) {
-                return true to satelliteSlices[satIdx]
-            }
-        }
-        return null
+        val eligible = ConflictDetector.collectEligibleIgnoredModifierChords(
+            modifierKey = conflictedKey,
+            allBindings = allBindingsSnapshot,
+            isScreenOpen = parentScreen != null
+        )
+        return RadialGeometry.filterCenterTriggerableIgnored(eligible)
+    }
+
+    private fun recomputeCenterIgnoredBindings() {
+        mainCenterIgnoredBindings = computeMainCenterIgnoredBindings()
+        satelliteCenterIgnoredBindings = computeSatelliteCenterIgnoredBindings()
+    }
+
+    private fun buildScrollTargets(): List<RadialScrollTarget> {
+        return RadialGeometry.buildUnifiedScrollTargets(
+            mainCount = slices.size,
+            includeMainCenter = !isDefaultLookupMode && mainCenterIgnoredBindings.isNotEmpty(),
+            satelliteCount = if (hasSatellite) satelliteSlices.size else 0,
+            includeSatelliteCenter = !isDefaultLookupMode && hasSatellite && satelliteCenterIgnoredBindings.isNotEmpty()
+        )
+    }
+
+    private fun totalSelectableCount(): Int = buildScrollTargets().size
+
+    private fun resolveUnifiedTarget(unifiedIndex: Int): RadialScrollTarget? {
+        return buildScrollTargets().getOrNull(unifiedIndex)
     }
 
     private fun computeSatelliteBindings(): List<KeyBindingSnapshot> {
         if (conflictedCustomModifier != null || isDefaultLookupMode || conflictedKey.isUnknown) {
             return emptyList()
         }
-        return ConflictDetector.collectModifierChords(
+        val raw = ConflictDetector.collectModifierChords(
             modifierKey = conflictedKey,
             allBindings = allBindingsSnapshot,
             isScreenOpen = parentScreen != null,
-            includeIgnored = isForcedInspectMode
+            includeIgnored = isForcedInspectMode || showIgnoredOnly
+        ).let { list ->
+            if (showIgnoredOnly) {
+                list.filter { b ->
+                    b.isIgnored &&
+                        (isForcedInspectMode || isPreviewMode || (b.isActiveInCurrentState && ConflictDetector.isContextCompatibleWithScreenState(b, parentScreen != null)))
+                }
+            } else {
+                list
+            }
+        }
+        return RadialSliceOrderHelper.sortBindings(
+            bindings = raw,
+            savedOrder = bridge.getCustomSliceOrder(satelliteOrderTriggerKey())
         )
     }
 
@@ -191,19 +391,105 @@ class RadialKeybindScreen(
 
     fun getTriggerKeyCode(): KeyCode = conflictedKey
 
+    fun getConflictedModifier(): KeyModifierType = conflictedModifier
+
+    fun getConflictedCustomModifier(): KeyCode? = conflictedCustomModifier
+
     fun getParentScreenOrNull(): Screen? = parentScreen
+
+    fun isInLayoutEditMode(): Boolean = isLayoutEditMode
+
+    fun isModalTextInputActive(): Boolean = groupEditorOverlay != null || themeOverlay?.hasTextFieldFocused() == true
+
+    fun allowsSecondaryKeyPassThrough(): Boolean = !isModalTextInputActive()
+
+    fun isClosingForExternal(): Boolean = isClosingRadial
+
+    fun isUpdatingBackgroundModScreen(): Boolean = updatingBackgroundModScreen
+
+    fun attachBackgroundModScreen(screen: Screen, holdKey: KeyCode = KeyCode.UNKNOWN) {
+        if (screen === this || screen === parentScreen || screen === backgroundModScreen) {
+            if (screen === backgroundModScreen && backgroundModScreenHoldKey.isUnknown && !holdKey.isUnknown) {
+                backgroundModScreenHoldKey = holdKey
+            }
+            return
+        }
+        val previous = backgroundModScreen
+        backgroundModScreen = screen
+        backgroundModScreenHoldKey = holdKey
+        backgroundModScreenInitialized = true
+        if (previous != null && previous !== screen) {
+            runCatching {
+                runBackgroundModScreenAction {
+                    previous.removed()
+                }
+            }
+        }
+        val mc = Minecraft.getInstance()
+        val win = mc.window
+        val targetW = width.takeIf { it > 0 } ?: win.guiScaledWidth
+        val targetH = height.takeIf { it > 0 } ?: win.guiScaledHeight
+        runCatching {
+            runBackgroundModScreenAction {
+                screen.added()
+                screen.init(mc, targetW, targetH)
+            }
+        }
+    }
+
+    fun detachAndRemoveBackgroundModScreen() {
+        val old = backgroundModScreen ?: return
+        backgroundModScreen = null
+        backgroundModScreenHoldKey = KeyCode.UNKNOWN
+        backgroundModScreenInitialized = false
+        runCatching {
+            runBackgroundModScreenAction {
+                old.removed()
+            }
+        }
+    }
+
+    fun onIgnoredHoldKeyReleased(
+        inputType: KeyInputType,
+        physicalKeyCode: Int,
+        scanCode: Int,
+        modifiers: Int
+    ) {
+        val bg = backgroundModScreen ?: return
+        runCatching {
+            runBackgroundModScreenAction {
+                if (inputType == KeyInputType.MOUSE) {
+                    val (mx, my) = currentScaledMousePosition()
+                    ClientPlatformAdapter.dispatchBackgroundScreenMouseReleased(bg, mx, my, physicalKeyCode)
+                } else {
+                    val glfwKey = if (inputType == KeyInputType.KEYBOARD) physicalKeyCode else GLFW.GLFW_KEY_UNKNOWN
+                    ClientPlatformAdapter.dispatchBackgroundScreenKeyReleased(bg, glfwKey, scanCode, modifiers)
+                }
+            }
+        }
+    }
 
     fun canHandleHeldChord(): Boolean {
         return !isDefaultLookupMode &&
             !isForcedInspectMode &&
+            !isLayoutEditMode &&
             conflictedCustomModifier == null &&
             virtualKeyboard == null &&
             contextMenu == null &&
-            ignoredTriggersOverlay == null
+            ignoredTriggersOverlay == null &&
+            groupEditorOverlay == null &&
+            themeOverlay == null
     }
 
     fun markTriggerKeyReleased() {
         isTriggerKeyHeld = false
+    }
+
+    fun onWindowFocusLost() {
+        isTriggerKeyHeld = false
+        mouseHoldTracker.clearAll()
+        restoredLeftPressedByRadial = false
+        restoredRightPressedByRadial = false
     }
 
     fun isTriggerKeyPhysicallyHeld(window: Long): Boolean {
@@ -220,8 +506,7 @@ class RadialKeybindScreen(
         val relevantBits = modifiers and (
             GLFW.GLFW_MOD_SHIFT or
                 GLFW.GLFW_MOD_CONTROL or
-                GLFW.GLFW_MOD_ALT or
-                GLFW.GLFW_MOD_SUPER
+                GLFW.GLFW_MOD_ALT
             )
         var expectedBits = when (conflictedModifier) {
             KeyModifierType.NONE -> 0
@@ -271,23 +556,77 @@ class RadialKeybindScreen(
     private fun isBlockingOverlayAt(mouseX: Double, mouseY: Double): Boolean {
         return contextMenu?.isMouseOver(mouseX, mouseY) == true ||
             ignoredTriggersOverlay?.isMouseOver(mouseX, mouseY) == true ||
+            groupEditorOverlay?.isMouseOver(mouseX, mouseY) == true ||
+            themeOverlay?.isMouseOver(mouseX, mouseY) == true ||
             virtualKeyboard?.isMouseOver(mouseX, mouseY) == true ||
             combatToggleRect?.contains(mouseX, mouseY) == true ||
-            rememberToggleRect?.contains(mouseX, mouseY) == true
+            rememberToggleRect?.contains(mouseX, mouseY) == true ||
+            smartRulesToggleRect?.contains(mouseX, mouseY) == true ||
+            editLayoutToggleRect?.contains(mouseX, mouseY) == true ||
+            ignoredToggleRect?.contains(mouseX, mouseY) == true ||
+            themesToggleRect?.contains(mouseX, mouseY) == true
     }
 
-    private fun resolveExplicitRetriggerSelection(): Pair<Boolean, RadialSlice>? {
+    fun isMouseOverBlockingOverlayAtCurrentPos(): Boolean {
+        val (mx, my) = currentScaledMousePosition()
+        return isBlockingOverlayAt(mx, my)
+    }
+
+    fun consumeRetriggerTriggeredCenter(): Boolean {
+        val triggered = retriggerTriggeredCenter
+        retriggerTriggeredCenter = false
+        return triggered
+    }
+
+    fun willMiddleClickConfirmSlice(): Boolean {
+        if (isLayoutEditMode || totalSelectableCount() <= 0) return false
+        if (isCombatMouseGrabActive()) {
+            return hasScrolledInCombat || hasRememberedPreselection
+        }
+        return (isCombatScrollActive() && hasScrolledInCombat) || (!hasMouseMovedSinceOpen && hasRememberedPreselection)
+    }
+
+    private fun confirmScrollTarget(target: RadialScrollTarget, forceSinglePulse: Boolean = true, holdOverride: KeyCode? = null): Boolean {
+        return when (target.kind) {
+            RadialScrollTargetKind.MAIN_SLICE -> {
+                val slice = slices.getOrNull(target.sliceIndex) ?: return false
+                confirmSelection(slice, forceSinglePulse = forceSinglePulse)
+                true
+            }
+            RadialScrollTargetKind.SATELLITE_SLICE -> {
+                val slice = satelliteSlices.getOrNull(target.sliceIndex) ?: return false
+                confirmSatelliteSelection(
+                    slice = slice,
+                    forceSinglePulse = forceSinglePulse,
+                    holdPhysicalKeyOverride = holdOverride
+                )
+                true
+            }
+            RadialScrollTargetKind.MAIN_CENTER -> {
+                if (mainCenterIgnoredBindings.isEmpty()) return false
+                confirmMainCenterIgnored()
+                true
+            }
+            RadialScrollTargetKind.SATELLITE_CENTER -> {
+                if (!hasSatellite || satelliteCenterIgnoredBindings.isEmpty()) return false
+                confirmSatelliteCenterIgnored()
+                true
+            }
+        }
+    }
+
+    private fun resolveExplicitRetriggerTarget(): RadialScrollTarget? {
         val totalCount = totalSelectableCount()
         if (totalCount <= 0) return null
 
         val combatGrabbed = isCombatMouseGrabActive()
         if (combatGrabbed) {
             if (!hasScrolledInCombat && !hasRememberedPreselection) return null
-            return resolveUnifiedSlice(combatSelectedIndex)
+            return resolveUnifiedTarget(combatSelectedIndex)
         }
 
         if (isCombatScrollActive() && hasScrolledInCombat) {
-            return resolveUnifiedSlice(combatSelectedIndex)
+            return resolveUnifiedTarget(combatSelectedIndex)
         }
 
         if (hasMouseMovedSinceOpen) {
@@ -307,7 +646,19 @@ class RadialKeybindScreen(
                 )
             }
             if (liveMainIdx in slices.indices) {
-                return false to slices[liveMainIdx]
+                return RadialScrollTarget(RadialScrollTargetKind.MAIN_SLICE, liveMainIdx)
+            }
+            if (!isDefaultLookupMode &&
+                mainCenterIgnoredBindings.isNotEmpty() &&
+                RadialGeometry.isPointInCenterHub(
+                    centerX = radialCenterX.toDouble(),
+                    centerY = radialCenterY.toDouble(),
+                    innerRadius = innerRadius.toDouble(),
+                    mouseX = mx,
+                    mouseY = my
+                )
+            ) {
+                return RadialScrollTarget(RadialScrollTargetKind.MAIN_CENTER)
             }
             if (hasSatellite) {
                 val liveSatIdx = RadialGeometry.hitTestSlice(
@@ -320,45 +671,57 @@ class RadialKeybindScreen(
                     mouseY = my
                 )
                 if (liveSatIdx in satelliteSlices.indices) {
-                    return true to satelliteSlices[liveSatIdx]
+                    return RadialScrollTarget(RadialScrollTargetKind.SATELLITE_SLICE, liveSatIdx)
+                }
+                if (!isDefaultLookupMode &&
+                    satelliteCenterIgnoredBindings.isNotEmpty() &&
+                    RadialGeometry.isPointInCenterHub(
+                        centerX = satCenterX.toDouble(),
+                        centerY = satCenterY.toDouble(),
+                        innerRadius = satInnerRadius.toDouble(),
+                        mouseX = mx,
+                        mouseY = my
+                    )
+                ) {
+                    return RadialScrollTarget(RadialScrollTargetKind.SATELLITE_CENTER)
                 }
             }
             return null
         }
 
         if (!hasRememberedPreselection) return null
-        val targetMainIdx = RememberChoiceTracker.resolveRetriggerSliceIndex(
+        return RememberChoiceTracker.resolveRetriggerTarget(
             rememberChoiceEnabled = bridge.isRememberChoice(),
-            rememberedIndex = bridge.getRememberedSliceIndex(conflictedKey, slices.size),
-            explicitlyHighlightedIndex = lastRenderedMainHoverIndex.takeIf { hasExplicitSelection && it in slices.indices },
-            sliceCount = slices.size
-        ) ?: return null
-        return false to slices[targetMainIdx]
+            rememberedChoiceId = bridge.getRememberedChoice(mainOrderTriggerKey()),
+            explicitTarget = null,
+            targets = buildScrollTargets()
+        )
     }
 
     fun tryHandleSameKeyRetrigger(): Boolean {
+        retriggerTriggeredCenter = false
         KeyConflictResolver.markKeyTriggeredCooldownAndSuppressRepeat(conflictedKey)
-        if (isDefaultLookupMode || isForcedInspectMode || totalSelectableCount() <= 0) {
+        if (isLayoutEditMode) {
+            return false
+        }
+        if (isDefaultLookupMode || isForcedInspectMode || isPreviewMode || totalSelectableCount() <= 0) {
             onClose()
             return false
         }
-        val selected = resolveExplicitRetriggerSelection()
+        val selected = resolveExplicitRetriggerTarget()
         if (selected == null) {
             hasExplicitSelection = false
             onClose()
             return false
         }
-        val (isSat, targetSlice) = selected
-        if (isSat) {
-            confirmSatelliteSelection(
-                slice = targetSlice,
-                forceSinglePulse = false,
-                holdPhysicalKeyOverride = conflictedKey
-            )
-        } else {
-            confirmSelection(targetSlice, forceSinglePulse = false)
+        if (selected.kind == RadialScrollTargetKind.MAIN_CENTER || selected.kind == RadialScrollTargetKind.SATELLITE_CENTER) {
+            retriggerTriggeredCenter = true
         }
-        return true
+        return confirmScrollTarget(
+            target = selected,
+            forceSinglePulse = false,
+            holdOverride = conflictedKey
+        )
     }
 
     fun isTriggeredByInputKey(inputKey: InputConstants.Key): Boolean {
@@ -374,7 +737,7 @@ class RadialKeybindScreen(
     private fun detectCurrentlyPressedMouseButtons(): Set<Int> {
         val mc = Minecraft.getInstance()
         val window = mc.window?.window ?: 0L
-        if (window == 0L || !mc.isWindowActive) return emptySet()
+        if (window == 0L || !KeyConflictResolver.isWindowActiveAndFocused(mc)) return emptySet()
         val held = LinkedHashSet<Int>()
         for (button in GLFW.GLFW_MOUSE_BUTTON_1..GLFW.GLFW_MOUSE_BUTTON_8) {
             if (GLFW.glfwGetMouseButton(window, button) == GLFW.GLFW_PRESS) {
@@ -393,8 +756,16 @@ class RadialKeybindScreen(
     }
 
     fun consumeUiConsumedMouseRelease(button: Int): Boolean {
+        if (button == GLFW.GLFW_MOUSE_BUTTON_LEFT) {
+            themeOverlay?.mouseReleased(button)
+        }
         val consumed = mouseHoldTracker.consumeUiConsumedRelease(button)
         if (consumed) {
+            themeOverlay?.mouseReleased(button)
+            if (button == GLFW.GLFW_MOUSE_BUTTON_LEFT && activeSliceDrag != null) {
+                val (mx, my) = currentScaledMousePosition()
+                finishSliceDrag(mx, my)
+            }
             val accessor = Minecraft.getInstance().mouseHandler as? MouseHandlerAccessor
             if (button == GLFW.GLFW_MOUSE_BUTTON_LEFT) {
                 restoredLeftPressedByRadial = false
@@ -428,7 +799,7 @@ class RadialKeybindScreen(
         val accessor = mc.mouseHandler as? MouseHandlerAccessor ?: return
         if (parentScreen != null) return
         val window = mc.window?.window ?: 0L
-        val active = window != 0L && mc.isWindowActive
+        val active = window != 0L && KeyConflictResolver.isWindowActiveAndFocused(mc)
         val excludedTrigger = conflictedKey.takeIf { it.type == KeyInputType.MOUSE }?.value
 
         val shouldHoldLeft = active &&
@@ -472,7 +843,7 @@ class RadialKeybindScreen(
         if (!isTrackedPreHeld && !isActiveFreeLookGameplay) return false
         val mc = Minecraft.getInstance()
         val window = mc.window?.window ?: 0L
-        if (window == 0L || !mc.isWindowActive ||
+        if (window == 0L || !KeyConflictResolver.isWindowActiveAndFocused(mc) ||
             GLFW.glfwGetMouseButton(window, button) != GLFW.GLFW_PRESS
         ) {
             mouseHoldTracker.onRawRelease(button)
@@ -487,9 +858,7 @@ class RadialKeybindScreen(
         if (SimulatedKeyDispatcher.isSuppressedConflicting(mapping)) return false
         if (!RightAltRegistry.isModifierAndChordSatisfied(mapping)) return false
         if (RightAltRegistry.isSuppressedByActiveChordOrRightSide(mapping)) return false
-        if (mapping.keyModifier != net.neoforged.neoforge.client.settings.KeyModifier.NONE &&
-            !mapping.keyModifier.isActive(net.neoforged.neoforge.client.settings.KeyConflictContext.UNIVERSAL)
-        ) {
+        if (!ClientPlatformAdapter.isMappingModifierActive(mapping)) {
             return false
         }
         if (!RightAltRegistry.isCompatibleWithScreen(mapping, parentScreen)) {
@@ -501,7 +870,7 @@ class RadialKeybindScreen(
     fun restorePreHeldMouseMappings() {
         val mc = Minecraft.getInstance()
         val window = mc.window?.window ?: 0L
-        if (window == 0L || !mc.isWindowActive) {
+        if (window == 0L || !KeyConflictResolver.isWindowActiveAndFocused(mc)) {
             mouseHoldTracker.pruneReleasedButtons(emptySet())
             restorePreHeldMouseHandlerButtons()
             return
@@ -528,7 +897,7 @@ class RadialKeybindScreen(
         if (parentScreen != null) return
         val mc = Minecraft.getInstance()
         val window = mc.window?.window ?: 0L
-        if (window == 0L || !mc.isWindowActive || mc.overlay != null) {
+        if (window == 0L || !KeyConflictResolver.isWindowActiveAndFocused(mc) || mc.overlay != null) {
             mouseHoldTracker.pruneReleasedButtons(emptySet())
             restorePreHeldMouseHandlerButtons()
             return
@@ -575,9 +944,12 @@ class RadialKeybindScreen(
 
     fun isCombatMouseGrabActive(): Boolean {
         return bridge.isCombatScrollMode() &&
+            !isLayoutEditMode &&
             parentScreen == null &&
             contextMenu == null &&
             ignoredTriggersOverlay == null &&
+            groupEditorOverlay == null &&
+            themeOverlay == null &&
             virtualKeyboard == null
     }
 
@@ -604,7 +976,7 @@ class RadialKeybindScreen(
         if (isTriggeredByInputKey(key)) return false
         if (mouseHoldTracker.isUiConsumedButton(key.value)) return false
         val window = mc.window?.window ?: 0L
-        return window != 0L && mc.isWindowActive &&
+        return window != 0L && KeyConflictResolver.isWindowActiveAndFocused(mc) &&
             GLFW.glfwGetMouseButton(window, key.value) == GLFW.GLFW_PRESS
     }
 
@@ -617,7 +989,7 @@ class RadialKeybindScreen(
         if (isTriggeredByInputKey(key)) return false
         if (mouseHoldTracker.isUiConsumedButton(key.value)) return false
         val window = mc.window?.window ?: 0L
-        return window != 0L && mc.isWindowActive &&
+        return window != 0L && KeyConflictResolver.isWindowActiveAndFocused(mc) &&
             GLFW.glfwGetMouseButton(window, key.value) == GLFW.GLFW_PRESS
     }
 
@@ -630,7 +1002,7 @@ class RadialKeybindScreen(
         if (snapshot.isEmpty()) return false
         val mc = Minecraft.getInstance()
         val window = mc.window?.window ?: 0L
-        if (window == 0L || !mc.isWindowActive) return false
+        if (window == 0L || !KeyConflictResolver.isWindowActiveAndFocused(mc)) return false
         val excludedTrigger = conflictedKey.takeIf { it.type == KeyInputType.MOUSE }?.value
         for (button in snapshot) {
             if (button == excludedTrigger) continue
@@ -655,17 +1027,67 @@ class RadialKeybindScreen(
             parentScreen == null &&
             contextMenu != null &&
             ignoredTriggersOverlay == null &&
+            groupEditorOverlay == null &&
+            themeOverlay == null &&
             virtualKeyboard == null
     }
 
     fun openContextMenuForActiveCombatSlice(): Boolean {
         if (!isCombatMouseGrabActive()) return false
-        val chosenPair = resolveUnifiedSlice(combatSelectedIndex) ?: return false
-        val (isSat, chosen) = chosenPair
-        val anchorX = ((if (isSat) satCenterX else radialCenterX) + 16).toInt()
-        val anchorY = ((if (isSat) satCenterY else radialCenterY) - 20).toInt()
-        openContextMenuForSlice(chosen, anchorX, anchorY)
-        return true
+        val target = resolveUnifiedTarget(combatSelectedIndex) ?: return false
+        return when (target.kind) {
+            RadialScrollTargetKind.MAIN_SLICE -> {
+                val chosen = slices.getOrNull(target.sliceIndex) ?: return false
+                val anchorX = (radialCenterX + 16).toInt()
+                val anchorY = (radialCenterY - 20).toInt()
+                openContextMenuForSlice(chosen, anchorX, anchorY, isSatellite = false)
+                true
+            }
+            RadialScrollTargetKind.SATELLITE_SLICE -> {
+                val chosen = satelliteSlices.getOrNull(target.sliceIndex) ?: return false
+                val anchorX = (satCenterX + 16).toInt()
+                val anchorY = (satCenterY - 20).toInt()
+                openContextMenuForSlice(chosen, anchorX, anchorY, isSatellite = true)
+                true
+            }
+            RadialScrollTargetKind.MAIN_CENTER,
+            RadialScrollTargetKind.SATELLITE_CENTER -> {
+                if (conflictedKey.isUnknown) return false
+                val latest = bridge.snapshotAllBindings()
+                allBindingsSnapshot = latest
+                val ignoredList = getIgnoredBindingsForKey(latest, conflictedKey)
+                if (ignoredList.isEmpty()) return false
+                ignoredTriggersOverlay = IgnoredTriggersOverlay(
+                    key = conflictedKey,
+                    initialIgnoredBindings = ignoredList,
+                    screenWidth = width,
+                    screenHeight = height,
+                    onUnignoreSingle = { item ->
+                        bridge.setIgnored(item.id, false)
+                        val updatedAll = bridge.snapshotAllBindings()
+                        allBindingsSnapshot = updatedAll
+                        ignoredTriggersOverlay?.updateBindings(getIgnoredBindingsForKey(updatedAll, conflictedKey))
+                        refreshBindingsAfterEdit(item.id, removeIfResolved = false, addIfMissingForKey = true)
+                    },
+                    onUnignoreAll = { items ->
+                        bridge.unignoreAll(items.map { it.id })
+                        ignoredTriggersOverlay = null
+                        val updatedAll = bridge.snapshotAllBindings()
+                        allBindingsSnapshot = updatedAll
+                        for (item in items) {
+                            refreshBindingsAfterEdit(item.id, removeIfResolved = false, addIfMissingForKey = true)
+                        }
+                        syncMouseGrabState()
+                    },
+                    onClose = {
+                        ignoredTriggersOverlay = null
+                        syncMouseGrabState()
+                    }
+                )
+                syncMouseGrabState()
+                true
+            }
+        }
     }
 
     fun closeContextMenuFromShortcut(): Boolean {
@@ -677,8 +1099,11 @@ class RadialKeybindScreen(
 
     fun isCombatScrollActive(): Boolean {
         return bridge.isCombatScrollMode() &&
+            !isLayoutEditMode &&
             contextMenu == null &&
             ignoredTriggersOverlay == null &&
+            groupEditorOverlay == null &&
+            themeOverlay == null &&
             virtualKeyboard == null &&
             totalSelectableCount() > 0
     }
@@ -686,17 +1111,15 @@ class RadialKeybindScreen(
     fun handleCombatScroll(yOffset: Double): Boolean {
         if (!isCombatScrollActive()) return false
         if (yOffset == 0.0) return true
-        val satCount = if (hasSatellite) satelliteSlices.size else 0
-        val totalCount = slices.size + satCount
-        if (totalCount <= 0) return true
+        val targets = buildScrollTargets()
+        if (targets.isEmpty()) return true
         combatSelectedIndex = if (!hasScrolledInCombat && !hasRememberedPreselection) {
-            if (yOffset < 0.0) 0 else totalCount - 1
+            if (yOffset < 0.0) 0 else targets.lastIndex
         } else {
-            RadialGeometry.stepUnifiedIndex(
-                currentIndex = combatSelectedIndex,
+            RadialGeometry.stepUnifiedTargetIndex(
+                currentIndex = combatSelectedIndex.coerceIn(0, targets.lastIndex),
                 scrollYOffset = yOffset,
-                mainCount = slices.size,
-                satelliteCount = satCount
+                targets = targets
             )
         }
         hasScrolledInCombat = true
@@ -704,36 +1127,133 @@ class RadialKeybindScreen(
         return true
     }
 
-    fun onTriggerKeyReleased(glfwKey: Int, scanCode: Int): Boolean {
-        if (!isTriggeredByKey(glfwKey, scanCode)) return false
-        markTriggerKeyReleased()
-        if (!isCombatMouseGrabActive() || totalSelectableCount() == 0) return false
+    private fun handleTriggerInputReleased(): Boolean {
+        if (isLayoutEditMode || isDefaultLookupMode || isForcedInspectMode || isPreviewMode) return false
+        if (isModalTextInputActive() ||
+            contextMenu != null ||
+            ignoredTriggersOverlay != null ||
+            groupEditorOverlay != null ||
+            themeOverlay != null ||
+            virtualKeyboard != null
+        ) {
+            return false
+        }
+        val targets = buildScrollTargets()
+        if (targets.isEmpty()) return false
         val heldMs = System.currentTimeMillis() - openTimestampMs
-        if (heldMs >= 220L && hasScrolledInCombat) {
-            val (isSat, targetSlice) = resolveUnifiedSlice(combatSelectedIndex) ?: return false
-            if (isSat) {
-                confirmSatelliteSelection(targetSlice)
-            } else {
-                confirmSelection(targetSlice)
+        if (isCombatMouseGrabActive()) {
+            if (heldMs >= 220L && hasScrolledInCombat) {
+                val target = resolveUnifiedTarget(combatSelectedIndex) ?: return false
+                return confirmScrollTarget(target)
             }
-            return true
+            return false
+        }
+        if (isCombatScrollActive() && hasScrolledInCombat && heldMs >= 220L) {
+            val target = resolveUnifiedTarget(combatSelectedIndex)
+            if (target != null && (target.kind == RadialScrollTargetKind.MAIN_CENTER || target.kind == RadialScrollTargetKind.SATELLITE_CENTER)) {
+                return confirmScrollTarget(target)
+            }
+        }
+        if (hasMouseMovedSinceOpen) {
+            val (mx, my) = currentScaledMousePosition()
+            if (isBlockingOverlayAt(mx, my)) return false
+            if (mainCenterIgnoredBindings.isNotEmpty() &&
+                RadialGeometry.isPointInCenterHub(
+                    centerX = radialCenterX.toDouble(),
+                    centerY = radialCenterY.toDouble(),
+                    innerRadius = innerRadius.toDouble(),
+                    mouseX = mx,
+                    mouseY = my
+                )
+            ) {
+                confirmMainCenterIgnored()
+                return true
+            }
+            if (hasSatellite &&
+                satelliteCenterIgnoredBindings.isNotEmpty() &&
+                RadialGeometry.isPointInCenterHub(
+                    centerX = satCenterX.toDouble(),
+                    centerY = satCenterY.toDouble(),
+                    innerRadius = satInnerRadius.toDouble(),
+                    mouseX = mx,
+                    mouseY = my
+                )
+            ) {
+                confirmSatelliteCenterIgnored()
+                return true
+            }
         }
         return false
     }
 
+    fun onTriggerKeyReleased(glfwKey: Int, scanCode: Int): Boolean {
+        if (!isTriggeredByKey(glfwKey, scanCode)) return false
+        markTriggerKeyReleased()
+        return handleTriggerInputReleased()
+    }
+
+    fun onTriggerMouseReleased(button: Int): Boolean {
+        if (!isTriggeredByMouseButton(button)) return false
+        markTriggerKeyReleased()
+        return handleTriggerInputReleased()
+    }
+
     override fun init() {
         super.init()
+        openingChildSmartRulesScreen = false
         allBindingsSnapshot = bridge.snapshotAllBindings()
         satelliteBindings = computeSatelliteBindings()
         satelliteSlices = RadialGeometry.buildSlices(satelliteBindings)
+        recomputeCenterIgnoredBindings()
         if (totalSelectableCount() > 0) {
             combatSelectedIndex = combatSelectedIndex.coerceIn(0, totalSelectableCount() - 1)
         } else {
             combatSelectedIndex = 0
         }
         recomputeLayout()
+        backgroundModScreen?.let { bg ->
+            val mc = Minecraft.getInstance()
+            if (!backgroundModScreenInitialized) {
+                backgroundModScreenInitialized = true
+                runCatching {
+                    runBackgroundModScreenAction {
+                        bg.added()
+                        bg.init(mc, width, height)
+                    }
+                }
+            } else if (bg.width != width || bg.height != height) {
+                runCatching {
+                    runBackgroundModScreenAction {
+                        bg.resize(mc, width, height)
+                    }
+                }
+            }
+        }
         syncMouseGrabState()
         restorePreHeldMouseMappings()
+    }
+
+    override fun resize(minecraft: Minecraft, width: Int, height: Int) {
+        super.resize(minecraft, width, height)
+        themeOverlay?.updateScreenSize(width, height)
+        backgroundModScreen?.let { bg ->
+            runCatching {
+                runBackgroundModScreenAction {
+                    bg.resize(minecraft, width, height)
+                }
+            }
+        }
+    }
+
+    override fun tick() {
+        super.tick()
+        backgroundModScreen?.let { bg ->
+            runCatching {
+                runBackgroundModScreenAction {
+                    bg.tick()
+                }
+            }
+        }
     }
 
     private fun syncMouseGrabState() {
@@ -777,7 +1297,7 @@ class RadialKeybindScreen(
             radialCenterY = centerY
 
             val rightEdgeReserve = 10f
-            val topRightPillsBottom = if (width < 760) 48f else 30f
+            val topRightPillsBottom = 68f
             val satGap = if (width < 540) 14f else 22f
             val maxSatRByHeight = ((height - max(topRightPillsBottom + 24f, 46f) - 16f) * 0.5f)
                 .coerceAtMost(outerRadius * 0.76f)
@@ -815,6 +1335,7 @@ class RadialKeybindScreen(
 
     override fun renderBackground(guiGraphics: GuiGraphics, mouseX: Int, mouseY: Int, partialTick: Float) {
         val parent = parentScreen
+        val bgScreen = backgroundModScreen
         if (parent != null) {
             guiGraphics.flush()
             guiGraphics.pose().pushPose()
@@ -823,15 +1344,29 @@ class RadialKeybindScreen(
             guiGraphics.flush()
             RenderSystem.clear(GL11.GL_DEPTH_BUFFER_BIT, Minecraft.ON_OSX)
             this.renderBlurredBackground(partialTick)
-            guiGraphics.fill(0, 0, width, height, 0x6C080B12)
-        } else {
-            guiGraphics.fill(0, 0, width, height, 0x36080B12)
+            guiGraphics.fill(0, 0, width, height, UiTheme.BACKDROP_SCRIM)
+        }
+        if (bgScreen != null) {
+            guiGraphics.flush()
+            guiGraphics.pose().pushPose()
+            runCatching {
+                runBackgroundModScreenAction {
+                    bgScreen.render(guiGraphics, -1, -1, partialTick)
+                }
+            }
+            guiGraphics.pose().popPose()
+            guiGraphics.flush()
+            RenderSystem.clear(GL11.GL_DEPTH_BUFFER_BIT, Minecraft.ON_OSX)
+        }
+        if (parent == null) {
+            guiGraphics.fill(0, 0, width, height, ModernUiRenderer.withAlpha(UiTheme.BACKDROP_SCRIM, 0.28f))
         }
     }
 
     override fun render(guiGraphics: GuiGraphics, mouseX: Int, mouseY: Int, partialTick: Float) {
         super.render(guiGraphics, mouseX, mouseY, partialTick)
 
+        val dt = frameTimer.nextDeltaSeconds()
         val elapsed = (System.currentTimeMillis() - openTimestampMs).coerceIn(0L, 140L)
         val rawT = elapsed / 140f
         val animScale = 0.86f + 0.14f * (1f - (1f - rawT) * (1f - rawT))
@@ -842,17 +1377,90 @@ class RadialKeybindScreen(
         val curSatOuter = satOuterRadius * animScale
         val satActive = hasSatellite
 
+        activeSliceDrag?.let { drag ->
+            drag.currentX = mouseX.toDouble()
+            drag.currentY = mouseY.toDouble()
+            if (!drag.hasDragged && hypot(drag.currentX - drag.startX, drag.currentY - drag.startY) > 4.0) {
+                drag.hasDragged = true
+            }
+        }
+
         val combatGrabbed = isCombatMouseGrabActive()
         val blockingOverlayHovered =
             contextMenu?.isMouseOver(mouseX.toDouble(), mouseY.toDouble()) == true ||
                 ignoredTriggersOverlay?.isMouseOver(mouseX.toDouble(), mouseY.toDouble()) == true ||
+                groupEditorOverlay?.isMouseOver(mouseX.toDouble(), mouseY.toDouble()) == true ||
+                themeOverlay?.isMouseOver(mouseX.toDouble(), mouseY.toDouble()) == true ||
                 virtualKeyboard?.isMouseOver(mouseX.toDouble(), mouseY.toDouble()) == true ||
                 combatToggleRect?.contains(mouseX.toDouble(), mouseY.toDouble()) == true ||
-                rememberToggleRect?.contains(mouseX.toDouble(), mouseY.toDouble()) == true
+                rememberToggleRect?.contains(mouseX.toDouble(), mouseY.toDouble()) == true ||
+                smartRulesToggleRect?.contains(mouseX.toDouble(), mouseY.toDouble()) == true ||
+                editLayoutToggleRect?.contains(mouseX.toDouble(), mouseY.toDouble()) == true ||
+                ignoredToggleRect?.contains(mouseX.toDouble(), mouseY.toDouble()) == true ||
+                themesToggleRect?.contains(mouseX.toDouble(), mouseY.toDouble()) == true
+
+        val dragState = activeSliceDrag
+        val dragTargetMainIdx = if (dragState != null && !dragState.isSatellite && slices.size > 1 && !blockingOverlayHovered) {
+            val hit = RadialGeometry.hitTestSlice(
+                centerX = radialCenterX.toDouble(),
+                centerY = radialCenterY.toDouble(),
+                innerRadius = curInner.toDouble(),
+                outerRadius = (curOuter * 1.18f).toDouble(),
+                sliceCount = slices.size,
+                mouseX = mouseX.toDouble(),
+                mouseY = mouseY.toDouble()
+            )
+            if (hit in slices.indices && hit != dragState.sourceIndex) hit else -1
+        } else {
+            -1
+        }
+        val dragTargetSatIdx = if (dragState != null && dragState.isSatellite && satActive && satelliteSlices.size > 1 && !blockingOverlayHovered) {
+            val hit = RadialGeometry.hitTestSlice(
+                centerX = satCenterX.toDouble(),
+                centerY = satCenterY.toDouble(),
+                innerRadius = curSatInner.toDouble(),
+                outerRadius = (curSatOuter * 1.18f).toDouble(),
+                sliceCount = satelliteSlices.size,
+                mouseX = mouseX.toDouble(),
+                mouseY = mouseY.toDouble()
+            )
+            if (hit in satelliteSlices.indices && hit != dragState.sourceIndex) hit else -1
+        } else {
+            -1
+        }
+
+        val nowMs = System.currentTimeMillis()
+        val canGroupDraggedPair = !isDefaultLookupMode &&
+            dragState != null &&
+            !dragState.isSatellite &&
+            dragTargetMainIdx in slices.indices
+        if (dragState != null && !dragState.isSatellite) {
+            if (canGroupDraggedPair) {
+                if (dragState.hoverTargetIndex != dragTargetMainIdx) {
+                    dragState.hoverTargetIndex = dragTargetMainIdx
+                    dragState.hoverStartedAtMs = nowMs
+                }
+            } else if (dragState.hoverTargetIndex != -1) {
+                dragState.hoverTargetIndex = -1
+                dragState.hoverStartedAtMs = 0L
+            }
+        }
+        val holdToGroupElapsedMs = if (canGroupDraggedPair && dragState.hoverStartedAtMs > 0L) {
+            (nowMs - dragState.hoverStartedAtMs).coerceAtLeast(0L)
+        } else {
+            0L
+        }
+        val isHoldToGroupReady = canGroupDraggedPair && holdToGroupElapsedMs >= HOLD_TO_GROUP_MS
+        val holdToGroupProgress = if (canGroupDraggedPair) {
+            (holdToGroupElapsedMs.toFloat() / HOLD_TO_GROUP_MS.toFloat()).coerceIn(0f, 1f)
+        } else {
+            0f
+        }
 
         val mouseHoverAllowed = hasMouseMovedSinceOpen || hasRememberedPreselection
         val mouseHoverMainIndex = when {
             slices.isEmpty() -> -1
+            dragState != null -> dragTargetMainIdx
             combatGrabbed || blockingOverlayHovered || !mouseHoverAllowed -> -1
             else -> RadialGeometry.hitTestSlice(
                 centerX = radialCenterX.toDouble(),
@@ -867,6 +1475,7 @@ class RadialKeybindScreen(
 
         val mouseHoverSatIndex = when {
             !satActive -> -1
+            dragState != null -> dragTargetSatIdx
             combatGrabbed || blockingOverlayHovered || !mouseHoverAllowed -> -1
             else -> RadialGeometry.hitTestSlice(
                 centerX = satCenterX.toDouble(),
@@ -879,9 +1488,44 @@ class RadialKeybindScreen(
             )
         }
 
+        val mainCenterInteractive = !isDefaultLookupMode && mainCenterIgnoredBindings.isNotEmpty()
+        val satCenterInteractive = !isDefaultLookupMode && satActive && satelliteCenterIgnoredBindings.isNotEmpty()
+
+        val mouseHoverMainCenter = mainCenterInteractive &&
+            dragState == null &&
+            !combatGrabbed &&
+            !blockingOverlayHovered &&
+            hasMouseMovedSinceOpen &&
+            mouseHoverMainIndex < 0 &&
+            mouseHoverSatIndex < 0 &&
+            RadialGeometry.isPointInCenterHub(
+                centerX = radialCenterX.toDouble(),
+                centerY = radialCenterY.toDouble(),
+                innerRadius = curInner.toDouble(),
+                mouseX = mouseX.toDouble(),
+                mouseY = mouseY.toDouble()
+            )
+
+        val mouseHoverSatCenter = satCenterInteractive &&
+            dragState == null &&
+            !combatGrabbed &&
+            !blockingOverlayHovered &&
+            hasMouseMovedSinceOpen &&
+            mouseHoverMainIndex < 0 &&
+            mouseHoverSatIndex < 0 &&
+            !mouseHoverMainCenter &&
+            RadialGeometry.isPointInCenterHub(
+                centerX = satCenterX.toDouble(),
+                centerY = satCenterY.toDouble(),
+                innerRadius = curSatInner.toDouble(),
+                mouseX = mouseX.toDouble(),
+                mouseY = mouseY.toDouble()
+            )
+
         val totalCount = totalSelectableCount()
         val usePreselectedInNormalMode =
-            totalCount > 0 &&
+            dragState == null &&
+                totalCount > 0 &&
                 !combatGrabbed &&
                 !blockingOverlayHovered &&
                 ((isCombatScrollActive() && hasScrolledInCombat) ||
@@ -889,37 +1533,62 @@ class RadialKeybindScreen(
 
         var hoveredIndex = -1
         var hoveredSatelliteIndex = -1
-        if (combatGrabbed) {
+        var hoveredMainCenter = false
+        var hoveredSatCenter = false
+        if (dragState != null) {
+            hoveredIndex = dragTargetMainIdx
+            hoveredSatelliteIndex = dragTargetSatIdx
+        } else if (combatGrabbed) {
             if (hasScrolledInCombat || hasRememberedPreselection) {
-                val resolved = resolveUnifiedSlice(combatSelectedIndex)
-                if (resolved != null) {
-                    if (resolved.first) {
-                        hoveredSatelliteIndex = resolved.second.index
-                    } else {
-                        hoveredIndex = resolved.second.index
+                when (val resolved = resolveUnifiedTarget(combatSelectedIndex)) {
+                    null -> Unit
+                    else -> when (resolved.kind) {
+                        RadialScrollTargetKind.MAIN_SLICE -> hoveredIndex = resolved.sliceIndex
+                        RadialScrollTargetKind.MAIN_CENTER -> hoveredMainCenter = true
+                        RadialScrollTargetKind.SATELLITE_SLICE -> hoveredSatelliteIndex = resolved.sliceIndex
+                        RadialScrollTargetKind.SATELLITE_CENTER -> hoveredSatCenter = true
                     }
                 }
             }
         } else if (usePreselectedInNormalMode) {
-            val resolved = resolveUnifiedSlice(combatSelectedIndex)
-            if (resolved != null) {
-                if (resolved.first) {
-                    hoveredSatelliteIndex = resolved.second.index
-                } else {
-                    hoveredIndex = resolved.second.index
+            when (val resolved = resolveUnifiedTarget(combatSelectedIndex)) {
+                null -> Unit
+                else -> when (resolved.kind) {
+                    RadialScrollTargetKind.MAIN_SLICE -> hoveredIndex = resolved.sliceIndex
+                    RadialScrollTargetKind.MAIN_CENTER -> hoveredMainCenter = true
+                    RadialScrollTargetKind.SATELLITE_SLICE -> hoveredSatelliteIndex = resolved.sliceIndex
+                    RadialScrollTargetKind.SATELLITE_CENTER -> hoveredSatCenter = true
                 }
             }
         } else if (!blockingOverlayHovered) {
             hoveredIndex = mouseHoverMainIndex
             hoveredSatelliteIndex = if (hoveredIndex >= 0) -1 else mouseHoverSatIndex
+            hoveredMainCenter = mouseHoverMainCenter
+            hoveredSatCenter = mouseHoverSatCenter
         }
         lastRenderedMainHoverIndex = hoveredIndex
         lastRenderedSatHoverIndex = hoveredSatelliteIndex
-        hasExplicitSelection = (hoveredIndex in slices.indices) || (satActive && hoveredSatelliteIndex in satelliteSlices.indices)
+        lastRenderedMainCenterHovered = hoveredMainCenter
+        lastRenderedSatCenterHovered = hoveredSatCenter
+        hasExplicitSelection = (hoveredIndex in slices.indices) ||
+            (satActive && hoveredSatelliteIndex in satelliteSlices.indices) ||
+            hoveredMainCenter ||
+            hoveredSatCenter
 
         val freeLookEnabled = bridge.isCombatScrollMode()
 
-        // 1. Layer 1: Soft outer drop shadow + Slices (or empty ring when forced open on an unbound key)
+        // 0. Optional Theme Particle Engine (O(1) pre-allocated <= 24 particles behind radial disc)
+        particleSystem.updateAndRender(
+            guiGraphics = guiGraphics,
+            screenWidth = width,
+            screenHeight = height,
+            centerX = radialCenterX,
+            centerY = radialCenterY,
+            outerRadius = curOuter,
+            dt = dt
+        )
+
+        // 1. Layer 1: Soft outer drop shadow + Slices (with smooth Mth.lerp hover brightness & radius expansion)
         RadialRenderUtils.drawRadialDropShadow(
             guiGraphics = guiGraphics,
             centerX = radialCenterX,
@@ -936,19 +1605,36 @@ class RadialKeybindScreen(
                 outerRadius = curOuter,
                 startAngleRad = 0.0,
                 endAngleRad = PI * 2.0,
-                argbColor = 0xAA101725.toInt()
+                argbColor = UiTheme.RADIAL_SLICE_BG
             )
         } else {
             for (slice in slices) {
-                val isHovered = slice.index == hoveredIndex
-                val isIgnored = slice.binding.isIgnored
-                val sliceOuter = if (isHovered) curOuter + 4f else curOuter
-                val fillColor = when {
-                    isIgnored && isHovered -> 0xD44A3216.toInt()
-                    isIgnored -> 0xC4221B14.toInt()
-                    isHovered -> 0xD41E3A5F.toInt()
-                    else -> 0xC4101725.toInt()
+                val isDragSource = dragState != null && !dragState.isSatellite && slice.index == dragState.sourceIndex
+                val isDragTarget = dragState != null && !dragState.isSatellite && slice.index == dragTargetMainIdx
+                val isHovered = if (dragState != null) isDragTarget else slice.index == hoveredIndex
+                val isIgnored = if (slice.isGroup) slice.members.all { it.isIgnored } else slice.binding.isIgnored
+                val hoverT = hoverAnimator.step("main_slice_${slice.index}", isHovered, dt)
+                val sliceOuter = when {
+                    isDragSource -> curOuter
+                    isDragTarget -> curOuter + 5.5f
+                    else -> curOuter + 4.5f * hoverT
                 }
+
+                val normalFill = when {
+                    isDragSource -> ModernUiRenderer.withAlpha(UiTheme.PANEL_BG_BASE, 0.48f)
+                    isIgnored -> UiTheme.RADIAL_SLICE_IGNORED_BG
+                    slice.isGroup -> UiTheme.RADIAL_SLICE_GROUP_BG
+                    else -> UiTheme.RADIAL_SLICE_BG
+                }
+                val hoverFill = when {
+                    isDragTarget && isHoldToGroupReady -> 0xE60B3B2E.toInt()
+                    isDragTarget -> 0xE22A1B4A.toInt()
+                    isIgnored -> 0xDA4A3216.toInt()
+                    freeLookEnabled -> 0xDA382214.toInt()
+                    slice.isGroup -> UiTheme.RADIAL_SLICE_GROUP_HOVER
+                    else -> UiTheme.RADIAL_SLICE_HOVER
+                }
+                val fillColor = ModernUiRenderer.lerpColor(hoverT, normalFill, hoverFill)
 
                 RadialRenderUtils.drawSmoothAnnularSector(
                     guiGraphics = guiGraphics,
@@ -961,7 +1647,39 @@ class RadialKeybindScreen(
                     argbColor = fillColor
                 )
 
-                if (isHovered) {
+                if (isDragTarget) {
+                    val ringColor = if (isHoldToGroupReady) UiTheme.EMERALD_BRIGHT else UiTheme.PURPLE_BRIGHT
+                    RadialRenderUtils.drawSmoothArcRing(
+                        guiGraphics = guiGraphics,
+                        centerX = radialCenterX,
+                        centerY = radialCenterY,
+                        radius = sliceOuter,
+                        coreThickness = if (isHoldToGroupReady) 3.0f else 2.6f,
+                        startAngleRad = slice.startAngleRad,
+                        endAngleRad = slice.endAngleRad,
+                        argbColor = ringColor
+                    )
+                    if (!isHoldToGroupReady && holdToGroupProgress > 0.06f) {
+                        val progEnd = slice.startAngleRad + (slice.endAngleRad - slice.startAngleRad) * holdToGroupProgress
+                        RadialRenderUtils.drawSmoothArcRing(
+                            guiGraphics = guiGraphics,
+                            centerX = radialCenterX,
+                            centerY = radialCenterY,
+                            radius = sliceOuter - 2.6f,
+                            coreThickness = 2.0f,
+                            startAngleRad = slice.startAngleRad,
+                            endAngleRad = progEnd,
+                            argbColor = UiTheme.EMERALD_BRIGHT
+                        )
+                    }
+                } else if (hoverT > 0.02f && !isDragSource) {
+                    val accent = when {
+                        isIgnored -> UiTheme.GOLD_ACCENT
+                        isLayoutEditMode -> UiTheme.PURPLE_ACCENT
+                        freeLookEnabled -> UiTheme.AMBER_ACCENT
+                        slice.isGroup -> UiTheme.PURPLE_BRIGHT
+                        else -> UiTheme.CYAN_ACCENT
+                    }
                     RadialRenderUtils.drawSmoothArcRing(
                         guiGraphics = guiGraphics,
                         centerX = radialCenterX,
@@ -970,7 +1688,7 @@ class RadialKeybindScreen(
                         coreThickness = 2.0f,
                         startAngleRad = slice.startAngleRad,
                         endAngleRad = slice.endAngleRad,
-                        argbColor = if (isIgnored) 0xFFF59E0B.toInt() else 0xFF38BDF8.toInt()
+                        argbColor = ModernUiRenderer.withAlpha(accent, hoverT)
                     )
                 }
             }
@@ -986,40 +1704,146 @@ class RadialKeybindScreen(
                     innerRadius = curInner,
                     outerRadius = curOuter,
                     angleRad = slice.startAngleRad,
-                    coreThickness = 1.1f,
-                    argbColor = 0xBB334155.toInt()
+                    coreThickness = 1.0f,
+                    argbColor = UiTheme.RADIAL_DIVIDER
                 )
             }
         }
 
-        // 3. Layer 3: Outer ring & Center Hub ring overlay (mode-aware accent: Cyan standard vs Orange Free Look)
+        // 3. Layer 3: Outer ring, optional custom radial_overlay.png, & Center Hub ring overlay
+        val pulseWave = if (UiTheme.PULSE_ANIMATION && !isLayoutEditMode) {
+            ((sin((nowMs / 1000.0) * 2.6) + 1.0) * 0.5).toFloat()
+        } else {
+            0.5f
+        }
+        val mainRingThickness = when (UiTheme.BORDER_STYLE) {
+            ThemeBorderStyle.THIN -> 1.1f
+            ThemeBorderStyle.MEDIUM -> 1.65f
+            ThemeBorderStyle.GLOW -> 1.95f
+        }
+        val mainRingColor = if (isLayoutEditMode) 0x88C084FC.toInt() else UiTheme.RADIAL_OUTER_RING
+        if (UiTheme.BORDER_GLOW && !isLayoutEditMode) {
+            val glowHue = if (freeLookEnabled) UiTheme.AMBER_ACCENT else UiTheme.CYAN_ACCENT
+            RadialRenderUtils.drawSmoothArcRing(
+                guiGraphics = guiGraphics,
+                centerX = radialCenterX,
+                centerY = radialCenterY,
+                radius = curOuter + 0.8f,
+                coreThickness = 3.8f,
+                startAngleRad = 0.0,
+                endAngleRad = PI * 2.0,
+                argbColor = ModernUiRenderer.withAlpha(glowHue, 0.24f)
+            )
+        }
         RadialRenderUtils.drawSmoothArcRing(
             guiGraphics = guiGraphics,
             centerX = radialCenterX,
             centerY = radialCenterY,
             radius = curOuter,
-            coreThickness = 1.5f,
+            coreThickness = mainRingThickness,
             startAngleRad = 0.0,
             endAngleRad = PI * 2.0,
-            argbColor = 0xAA64748B.toInt()
+            argbColor = mainRingColor
         )
+        if (UiTheme.PULSE_ANIMATION && !isLayoutEditMode) {
+            val outerGlowColor = if (freeLookEnabled) UiTheme.AMBER_ACCENT else UiTheme.CYAN_ACCENT
+            RadialRenderUtils.drawSmoothArcRing(
+                guiGraphics = guiGraphics,
+                centerX = radialCenterX,
+                centerY = radialCenterY,
+                radius = curOuter + 2.2f,
+                coreThickness = 1.1f,
+                startAngleRad = 0.0,
+                endAngleRad = PI * 2.0,
+                argbColor = ModernUiRenderer.withAlpha(outerGlowColor, 0.12f + 0.18f * pulseWave)
+            )
+        }
+
+        if (isLayoutEditMode) {
+            val nowSec = nowMs / 1000.0
+            val pulseAlpha = (0.58f + 0.34f * ((sin(nowSec * 3.8) + 1.0) * 0.5).toFloat()).coerceIn(0.4f, 0.95f)
+            RadialRenderUtils.drawSmoothDashedArcRing(
+                guiGraphics = guiGraphics,
+                centerX = radialCenterX,
+                centerY = radialCenterY,
+                radius = curOuter + 5.0f,
+                coreThickness = 1.6f,
+                dashCount = 30,
+                dutyCycle = 0.52f,
+                rotationOffsetRad = (nowSec * 0.15) % (PI * 2.0),
+                argbColor = ModernUiRenderer.withAlpha(UiTheme.PURPLE_BRIGHT, pulseAlpha)
+            )
+        }
+
+        // Optional custom theme radial overlay texture (zero per-frame disk I/O via ThemeTextureCache)
+        ThemeTextureCache.getTexture(UiTheme.ACTIVE_THEME.baseThemeId, ThemeTextureSlot.RADIAL_OVERLAY)?.let { overlayTex ->
+            ThemeTextureCache.blitCentered(
+                guiGraphics = guiGraphics,
+                tex = overlayTex,
+                centerX = radialCenterX,
+                centerY = radialCenterY,
+                targetWidth = curOuter * 2.15f,
+                targetHeight = curOuter * 2.15f,
+                alpha = 0.92f
+            )
+        }
+
+        val mainCenterHoverT = hoverAnimator.step("main_center_hub", hoveredMainCenter && mainCenterInteractive, dt)
+        val centerHubRadius = curInner * Mth.lerp(mainCenterHoverT, 1.0f, 1.08f)
+
+        val baseHubFill = when {
+            isLayoutEditMode -> 0xF2190E2B.toInt()
+            freeLookEnabled -> 0xF21B110A.toInt()
+            else -> UiTheme.RADIAL_HUB_BG
+        }
+        val hubFill = if (mainCenterHoverT > 0.01f) {
+            ModernUiRenderer.lerpColor(mainCenterHoverT, baseHubFill, 0xF22D210B.toInt())
+        } else {
+            baseHubFill
+        }
+        val baseHubBorder = when {
+            isLayoutEditMode -> 0xEEC084FC.toInt()
+            freeLookEnabled -> 0xEEFB923C.toInt()
+            else -> ModernUiRenderer.withAlpha(
+                UiTheme.CYAN_ACCENT,
+                if (UiTheme.PULSE_ANIMATION) (0.74f + 0.22f * pulseWave) else 0.92f
+            )
+        }
+        val hubBorder = if (mainCenterHoverT > 0.01f) {
+            ModernUiRenderer.lerpColor(mainCenterHoverT, baseHubBorder, UiTheme.GOLD_ACCENT)
+        } else {
+            baseHubBorder
+        }
+
+        if (mainCenterHoverT > 0.04f) {
+            RadialRenderUtils.drawSmoothArcRing(
+                guiGraphics = guiGraphics,
+                centerX = radialCenterX,
+                centerY = radialCenterY,
+                radius = centerHubRadius + 2.4f,
+                coreThickness = 2.0f,
+                startAngleRad = 0.0,
+                endAngleRad = PI * 2.0,
+                argbColor = ModernUiRenderer.withAlpha(UiTheme.GOLD_ACCENT, 0.34f * mainCenterHoverT)
+            )
+        }
 
         RadialRenderUtils.drawSmoothCircle(
             guiGraphics = guiGraphics,
             centerX = radialCenterX,
             centerY = radialCenterY,
-            radius = curInner,
-            argbColor = if (freeLookEnabled) 0xF21B110A.toInt() else 0xF20D2342.toInt()
+            radius = centerHubRadius,
+            argbColor = hubFill
         )
         RadialRenderUtils.drawSmoothArcRing(
             guiGraphics = guiGraphics,
             centerX = radialCenterX,
             centerY = radialCenterY,
-            radius = curInner,
-            coreThickness = 1.7f,
+            radius = centerHubRadius,
+            coreThickness = 1.7f + 0.8f * mainCenterHoverT,
             startAngleRad = 0.0,
             endAngleRad = PI * 2.0,
-            argbColor = if (freeLookEnabled) 0xEEFB923C.toInt() else 0xEE38BDF8.toInt()
+            argbColor = hubBorder
         )
 
         // Smooth pointer indicator arc right inside the center hub edge
@@ -1029,25 +1853,31 @@ class RadialKeybindScreen(
             } else {
                 val dx = (mouseX - radialCenterX).toDouble()
                 val dy = (mouseY - radialCenterY).toDouble()
-                if (hypot(dx, dy) >= curInner * 0.45) atan2(dy, dx) else null
+                if (hypot(dx, dy) >= centerHubRadius * 0.45) atan2(dy, dx) else null
             }
             if (pointerAngle != null) {
                 RadialRenderUtils.drawSmoothArcRing(
                     guiGraphics = guiGraphics,
                     centerX = radialCenterX,
                     centerY = radialCenterY,
-                    radius = curInner - 3.2f,
+                    radius = centerHubRadius - 3.2f,
                     coreThickness = 2.0f,
                     startAngleRad = pointerAngle - 0.36,
                     endAngleRad = pointerAngle + 0.36,
-                    argbColor = if (freeLookEnabled || combatGrabbed) 0xFFFDBA74.toInt() else 0xFF7DD3FC.toInt()
+                    argbColor = when {
+                        isLayoutEditMode -> 0xFFE9D5FF.toInt()
+                        freeLookEnabled || combatGrabbed -> 0xFFFDBA74.toInt()
+                        else -> UiTheme.CYAN_TEXT
+                    }
                 )
             }
         }
 
-        // 4. Layer 4: Slice icons, 2-line wrapped full labels (0.8f scale), [Ignored] tag & Center Keycap/Mouse
+        // 4. Layer 4: Slice icons (stacked for groups), 2-line wrapped full labels, [xN] / [Ignored] tags & Center Keycap/Mouse
         if (slices.isEmpty()) {
-            val emptyMsg = Component.translatable("easykeybind.radial.empty_forced").string
+            val emptyMsg = Component.translatable(
+                if (showIgnoredOnly) "easykeybind.radial.empty_ignored" else "easykeybind.radial.empty_forced"
+            ).string
             RadialRenderUtils.drawScaledCenteredText(
                 guiGraphics = guiGraphics,
                 font = font,
@@ -1055,7 +1885,7 @@ class RadialKeybindScreen(
                 centerX = radialCenterX,
                 centerY = radialCenterY + (curInner + curOuter) * 0.5f,
                 scale = 0.85f,
-                color = 0xFF94A3B8.toInt(),
+                color = UiTheme.TEXT_MUTED,
                 shadow = true
             )
         } else {
@@ -1074,8 +1904,11 @@ class RadialKeybindScreen(
             val maxWrapUnscaled = (targetScreenW / baseScale).roundToInt().coerceAtLeast(42)
 
             for (slice in slices) {
-                val isHovered = slice.index == hoveredIndex
-                val isIgnored = slice.binding.isIgnored
+                val isDragSource = dragState != null && !dragState.isSatellite && slice.index == dragState.sourceIndex
+                val isDragTarget = dragState != null && !dragState.isSatellite && slice.index == dragTargetMainIdx
+                val isHovered = if (dragState != null) isDragTarget else slice.index == hoveredIndex
+                val isIgnored = if (slice.isGroup) slice.members.all { it.isIgnored } else slice.binding.isIgnored
+                val hasBottomBadge = slice.isGroup || isIgnored
                 val (lx, ly) = RadialGeometry.pointOnCircle(
                     radialCenterX.toDouble(),
                     radialCenterY.toDouble(),
@@ -1083,37 +1916,50 @@ class RadialKeybindScreen(
                     slice.midAngleRad
                 )
 
-                val fullTitle = Component.translatable(slice.binding.id).string
+                val fullTitle = formatSliceDisplayTitle(slice)
                 val lines = RadialRenderUtils.wrapTwoLines(font, fullTitle, maxWrapUnscaled)
                 val maxLineW = lines.maxOfOrNull { font.width(it) }?.coerceAtLeast(1) ?: 1
                 val textScale = min(baseScale, targetScreenW / maxLineW.toFloat()).coerceAtLeast(0.48f)
 
-                val icon = ModIconCache.getIcon(slice.binding.modId)
                 val maxIconSize = ((curOuter - curInner) * 0.34f).toInt().coerceIn(11, 22)
                 val iconOffsetY = when {
-                    lines.size >= 2 && isIgnored -> 11.5f
+                    lines.size >= 2 && hasBottomBadge -> 12.0f
                     lines.size >= 2 -> 9.5f
-                    isIgnored -> 8.5f
+                    hasBottomBadge -> 9.0f
                     else -> 6.5f
                 }
-                RadialRenderUtils.drawInscribedModIcon(
-                    guiGraphics = guiGraphics,
-                    icon = icon,
-                    centerX = lx.toInt(),
-                    centerY = (ly - iconOffsetY).toInt(),
-                    maxBoxW = maxIconSize,
-                    maxBoxH = maxIconSize,
-                    alpha = when {
-                        isIgnored -> if (isHovered) 0.78f else 0.48f
-                        isHovered -> 0.98f
-                        else -> 0.82f
-                    }
-                )
+                val iconAlpha = when {
+                    isDragSource -> 0.25f
+                    isIgnored -> if (isHovered) 0.78f else 0.48f
+                    isHovered -> 0.98f
+                    else -> 0.84f
+                }
+                if (slice.isGroup) {
+                    renderStackedModIcons(
+                        guiGraphics = guiGraphics,
+                        members = slice.members,
+                        centerX = lx.toInt(),
+                        centerY = (ly - iconOffsetY).toInt(),
+                        maxBoxSize = maxIconSize,
+                        alpha = iconAlpha
+                    )
+                } else {
+                    RadialRenderUtils.drawInscribedModIcon(
+                        guiGraphics = guiGraphics,
+                        icon = ModIconCache.getIcon(slice.binding.modId),
+                        centerX = lx.toInt(),
+                        centerY = (ly - iconOffsetY).toInt(),
+                        maxBoxW = maxIconSize,
+                        maxBoxH = maxIconSize,
+                        alpha = iconAlpha
+                    )
+                }
 
                 val textColor = when {
-                    isIgnored -> if (isHovered) 0xFFFDE68A.toInt() else 0xFFCBD5E1.toInt()
-                    isHovered -> 0xFFFFFFFF.toInt()
-                    else -> 0xFFE2E8F0.toInt()
+                    isDragSource -> ModernUiRenderer.withAlpha(UiTheme.TEXT_MUTED, 0.35f)
+                    isIgnored -> if (isHovered) UiTheme.GOLD_TEXT else UiTheme.TEXT_SECONDARY
+                    isHovered -> UiTheme.TEXT_PRIMARY
+                    else -> ModernUiRenderer.lerpColor(0.35f, UiTheme.TEXT_PRIMARY, UiTheme.TEXT_SECONDARY)
                 }
                 if (lines.size == 1) {
                     RadialRenderUtils.drawScaledCenteredText(
@@ -1121,13 +1967,13 @@ class RadialKeybindScreen(
                         font = font,
                         text = lines[0],
                         centerX = lx.toFloat(),
-                        centerY = (ly + if (isIgnored) 5.5f else 7.5f).toFloat(),
+                        centerY = (ly + if (hasBottomBadge) 4.8f else 7.5f).toFloat(),
                         scale = textScale,
                         color = textColor,
-                        shadow = true
+                        shadow = !isDragSource
                     )
                 } else if (lines.size >= 2) {
-                    val firstLineY = (ly + if (isIgnored) 2f else 4f).toFloat()
+                    val firstLineY = (ly + if (hasBottomBadge) 1.2f else 4f).toFloat()
                     val lineStep = (font.lineHeight * textScale + 0.8f).coerceIn(6.2f, 8.2f)
                     RadialRenderUtils.drawScaledCenteredText(
                         guiGraphics = guiGraphics,
@@ -1137,7 +1983,7 @@ class RadialKeybindScreen(
                         centerY = firstLineY,
                         scale = textScale,
                         color = textColor,
-                        shadow = true
+                        shadow = !isDragSource
                     )
                     RadialRenderUtils.drawScaledCenteredText(
                         guiGraphics = guiGraphics,
@@ -1147,11 +1993,61 @@ class RadialKeybindScreen(
                         centerY = firstLineY + lineStep,
                         scale = textScale,
                         color = textColor,
-                        shadow = true
+                        shadow = !isDragSource
                     )
                 }
 
-                if (isIgnored) {
+                if (slice.isGroup && !isDragSource) {
+                    val countText = "x${slice.members.size}"
+                    val badgeScale = 0.56f
+                    val badgeW = max(16, (font.width(countText) * badgeScale).roundToInt() + 7)
+                    val badgeH = 9
+                    val badgeY = if (lines.size >= 2) (ly + 14.5f).roundToInt() else (ly + 10.5f).roundToInt()
+                    if (isIgnored) {
+                        val tagScale = 0.54f
+                        val tagW = (font.width(ignoredTag) * tagScale).roundToInt()
+                        val gap = 3
+                        val totalW = badgeW + gap + tagW
+                        val startX = (lx - totalW * 0.5f).roundToInt()
+                        ModernUiRenderer.drawPillBadge(
+                            guiGraphics = guiGraphics,
+                            font = font,
+                            text = countText,
+                            x = startX,
+                            y = badgeY,
+                            w = badgeW,
+                            h = badgeH,
+                            bgColor = UiTheme.PURPLE_FILL_SOFT,
+                            borderColor = if (isHovered) UiTheme.PURPLE_BRIGHT else UiTheme.PURPLE_BORDER,
+                            textColor = UiTheme.PURPLE_TEXT,
+                            scale = badgeScale
+                        )
+                        RadialRenderUtils.drawScaledCenteredText(
+                            guiGraphics = guiGraphics,
+                            font = font,
+                            text = ignoredTag,
+                            centerX = (startX + badgeW + gap + tagW * 0.5f),
+                            centerY = badgeY + badgeH * 0.5f,
+                            scale = tagScale,
+                            color = UiTheme.GOLD_ACCENT,
+                            shadow = true
+                        )
+                    } else {
+                        ModernUiRenderer.drawPillBadge(
+                            guiGraphics = guiGraphics,
+                            font = font,
+                            text = countText,
+                            x = (lx - badgeW * 0.5f).roundToInt(),
+                            y = badgeY,
+                            w = badgeW,
+                            h = badgeH,
+                            bgColor = UiTheme.PURPLE_FILL_SOFT,
+                            borderColor = if (isHovered) UiTheme.PURPLE_BRIGHT else UiTheme.PURPLE_BORDER,
+                            textColor = UiTheme.PURPLE_TEXT,
+                            scale = badgeScale
+                        )
+                    }
+                } else if (isIgnored && !isDragSource) {
                     val tagY = if (lines.size >= 2) (ly + 17.5f).toFloat() else (ly + 14.5f).toFloat()
                     RadialRenderUtils.drawScaledCenteredText(
                         guiGraphics = guiGraphics,
@@ -1160,15 +2056,58 @@ class RadialKeybindScreen(
                         centerX = lx.toFloat(),
                         centerY = tagY,
                         scale = 0.60f,
-                        color = 0xFFFBBF24.toInt(),
+                        color = UiTheme.GOLD_ACCENT,
                         shadow = true
+                    )
+                }
+
+                if (isLayoutEditMode && !isDragSource) {
+                    val (hx, hy) = RadialGeometry.pointOnCircle(
+                        radialCenterX.toDouble(),
+                        radialCenterY.toDouble(),
+                        (curInner + 8.5f).toDouble(),
+                        slice.midAngleRad
+                    )
+                    val handleColor = if (isHovered || isDragTarget) {
+                        UiTheme.PURPLE_TEXT
+                    } else {
+                        ModernUiRenderer.withAlpha(UiTheme.PURPLE_BRIGHT, 0.78f)
+                    }
+                    RadialRenderUtils.drawScaledCenteredText(
+                        guiGraphics = guiGraphics,
+                        font = font,
+                        text = "✥",
+                        centerX = hx.toFloat(),
+                        centerY = hy.toFloat(),
+                        scale = 0.65f,
+                        color = handleColor,
+                        shadow = false
                     )
                 }
             }
         }
 
+        // Optional custom center frame texture behind keycap/mouse icon
+        ThemeTextureCache.getTexture(UiTheme.ACTIVE_THEME.baseThemeId, ThemeTextureSlot.CENTER_FRAME)?.let { frameTex ->
+            ThemeTextureCache.blitCentered(
+                guiGraphics = guiGraphics,
+                tex = frameTex,
+                centerX = radialCenterX,
+                centerY = radialCenterY,
+                targetWidth = centerHubRadius * 2.25f,
+                targetHeight = centerHubRadius * 2.25f,
+                alpha = 0.94f
+            )
+        }
+
         // Center Hub: Stylized vector Mouse Icon when key is a mouse button, else 3D physical keycap badge
-        renderCenterHubKey(guiGraphics, curInner, freeLookEnabled)
+        renderCenterHubKey(
+            guiGraphics = guiGraphics,
+            curInner = curInner,
+            freeLookEnabled = freeLookEnabled,
+            centerHoverT = mainCenterHoverT,
+            centerIgnoredCount = if (isDefaultLookupMode) 0 else mainCenterIgnoredBindings.size
+        )
 
         // 5. Right-Side Modifier Chords Satellite (when active key is also used as custom modifier)
         if (satActive) {
@@ -1180,57 +2119,149 @@ class RadialKeybindScreen(
                 curSatInner = curSatInner,
                 curSatOuter = curSatOuter,
                 hoveredSatelliteIndex = hoveredSatelliteIndex,
+                hoveredSatCenter = hoveredSatCenter,
+                dragState = dragState,
+                dragTargetSatIdx = dragTargetSatIdx,
                 combatGrabbed = combatGrabbed,
                 freeLookEnabled = freeLookEnabled,
-                usePreselectedInNormalMode = usePreselectedInNormalMode
+                usePreselectedInNormalMode = usePreselectedInNormalMode,
+                dt = dt
             )
         }
 
-        // Top-Center Compact Pill + Left-Side Description Panel when hovering a main or satellite slice
-        val inspectedBinding = slices.getOrNull(hoveredIndex)?.binding
-            ?: (if (satActive) satelliteSlices.getOrNull(hoveredSatelliteIndex)?.binding else null)
-            ?: contextMenu?.binding
-        val topBounds = if (inspectedBinding != null) {
-            renderTopHoverInfoCard(guiGraphics, inspectedBinding, freeLookEnabled)
-        } else {
-            null
+        // Top-Center Compact Pill + Left-Side Description Panel when hovering a main/satellite slice or center ignored button
+        val inspectedSlice = when {
+            dragTargetMainIdx in slices.indices -> slices[dragTargetMainIdx]
+            satActive && dragTargetSatIdx in satelliteSlices.indices -> satelliteSlices[dragTargetSatIdx]
+            dragState != null -> {
+                if (dragState.isSatellite) {
+                    satelliteSlices.getOrNull(dragState.sourceIndex)
+                } else {
+                    slices.getOrNull(dragState.sourceIndex)
+                }
+            }
+            else -> slices.getOrNull(hoveredIndex)
+                ?: (if (satActive) satelliteSlices.getOrNull(hoveredSatelliteIndex) else null)
+                ?: contextMenu?.slice
         }
-        if (inspectedBinding != null && virtualKeyboard == null && topBounds != null) {
-            renderLeftDescriptionPanel(guiGraphics, inspectedBinding, curOuter, topBounds, freeLookEnabled)
+        val inspectedCenterBindings: List<KeyBindingSnapshot>?
+        val inspectedCenterIsSat: Boolean
+        if (inspectedSlice == null && dragState == null) {
+            when {
+                hoveredMainCenter && mainCenterIgnoredBindings.isNotEmpty() -> {
+                    inspectedCenterBindings = mainCenterIgnoredBindings
+                    inspectedCenterIsSat = false
+                }
+                satActive && hoveredSatCenter && satelliteCenterIgnoredBindings.isNotEmpty() -> {
+                    inspectedCenterBindings = satelliteCenterIgnoredBindings
+                    inspectedCenterIsSat = true
+                }
+                else -> {
+                    inspectedCenterBindings = null
+                    inspectedCenterIsSat = false
+                }
+            }
+        } else {
+            inspectedCenterBindings = null
+            inspectedCenterIsSat = false
         }
 
-        // Top-right discrete Free Look & Remember Choice toggle pills
+        val topBounds = when {
+            inspectedSlice != null -> renderTopHoverInfoCard(guiGraphics, inspectedSlice, freeLookEnabled)
+            inspectedCenterBindings != null -> renderCenterIgnoredTopCard(
+                guiGraphics = guiGraphics,
+                ignoredBindings = inspectedCenterBindings,
+                isSatelliteCenter = inspectedCenterIsSat,
+                freeLookEnabled = freeLookEnabled
+            )
+            else -> null
+        }
+        if (virtualKeyboard == null && topBounds != null) {
+            if (inspectedSlice != null) {
+                renderLeftDescriptionPanel(guiGraphics, inspectedSlice, curOuter, topBounds, freeLookEnabled)
+            } else if (inspectedCenterBindings != null) {
+                renderCenterIgnoredDetailsPanel(
+                    guiGraphics = guiGraphics,
+                    ignoredBindings = inspectedCenterBindings,
+                    curOuterRadius = curOuter,
+                    topCard = topBounds,
+                    isSatelliteCenter = inspectedCenterIsSat,
+                    freeLookEnabled = freeLookEnabled
+                )
+            }
+        }
+
+        // Top-right 2x2 discrete toggle pills (Smart Rules / Free Look / Edit Layout / Remember Choice)
         renderTopRightToggleButtons(
             guiGraphics = guiGraphics,
             mouseX = mouseX,
             mouseY = mouseY,
             combatGrabbed = combatGrabbed,
-            topCardRight = topBounds?.let { it.x + it.width }
+            topCardRight = topBounds?.let { it.x + it.width },
+            dt = dt
         )
 
-        // Bottom hint
-        val triggerHintLabel = formatTriggerKeyHintLabel()
-        val hintText = if (combatGrabbed) {
-            Component.translatable(
-                "easykeybind.screen.radial.hint_combat",
-                triggerHintLabel,
-                KeyConflictResolver.getModShortcutDisplayLabel()
-            ).string
-        } else if (isForcedInspectMode) {
-            Component.translatable("easykeybind.screen.radial.hint_forced").string
+        // Bottom hint or Edit Layout Mode banner
+        val hintCenterY = min((height - 9).toFloat(), radialCenterY + curOuter + 15f)
+        if (isLayoutEditMode) {
+            val bannerText = Component.translatable("easykeybind.radial.edit_layout.banner").string
+            val bannerScale = if (width < 520) 0.68f else 0.76f
+            val bannerW = min(width - 16, (font.width(bannerText) * bannerScale).roundToInt() + 18)
+            val bannerH = 15
+            val bannerX = (radialCenterX - bannerW * 0.5f).roundToInt().coerceIn(8, (width - bannerW - 8).coerceAtLeast(8))
+            val bannerY = (hintCenterY - bannerH * 0.5f).roundToInt().coerceAtMost(height - bannerH - 3)
+            ModernUiRenderer.drawFloatingPanel(
+                guiGraphics = guiGraphics,
+                x = bannerX,
+                y = bannerY,
+                w = bannerW,
+                h = bannerH,
+                radius = UiTheme.RADIUS_PILL,
+                fillColor = 0xD81E1035.toInt(),
+                borderColor = UiTheme.PURPLE_BORDER,
+                shadowSpread = 6f,
+                shadowAlpha = 0.34f,
+                topHighlight = false
+            )
+            val clippedBanner = RadialRenderUtils.ellipsize(
+                font,
+                bannerText,
+                ((bannerW - 12) / bannerScale).toInt().coerceAtLeast(40)
+            )
+            RadialRenderUtils.drawScaledCenteredText(
+                guiGraphics = guiGraphics,
+                font = font,
+                text = clippedBanner,
+                centerX = bannerX + bannerW * 0.5f,
+                centerY = bannerY + bannerH * 0.5f + 0.3f,
+                scale = bannerScale,
+                color = UiTheme.PURPLE_TEXT,
+                shadow = false
+            )
         } else {
-            Component.translatable("easykeybind.screen.radial.hint", triggerHintLabel).string
+            val triggerHintLabel = formatTriggerKeyHintLabel()
+            val hintText = if (combatGrabbed) {
+                Component.translatable(
+                    "easykeybind.screen.radial.hint_combat",
+                    triggerHintLabel,
+                    KeyConflictResolver.getModShortcutDisplayLabel()
+                ).string
+            } else if (isForcedInspectMode) {
+                Component.translatable("easykeybind.screen.radial.hint_forced").string
+            } else {
+                Component.translatable("easykeybind.screen.radial.hint", triggerHintLabel).string
+            }
+            RadialRenderUtils.drawScaledCenteredText(
+                guiGraphics = guiGraphics,
+                font = font,
+                text = hintText,
+                centerX = radialCenterX,
+                centerY = hintCenterY,
+                scale = if (width < 520) 0.72f else 0.80f,
+                color = UiTheme.TEXT_SECONDARY,
+                shadow = true
+            )
         }
-        RadialRenderUtils.drawScaledCenteredText(
-            guiGraphics = guiGraphics,
-            font = font,
-            text = hintText,
-            centerX = radialCenterX,
-            centerY = min((height - 9).toFloat(), radialCenterY + curOuter + 14f),
-            scale = if (width < 520) 0.72f else 0.80f,
-            color = 0xFFCBD5E1.toInt(),
-            shadow = true
-        )
 
         // 7. Virtual Keyboard widget (if open)
         virtualKeyboard?.render(guiGraphics, font, mouseX, mouseY)
@@ -1238,12 +2269,31 @@ class RadialKeybindScreen(
         // 8. Floating Ignored Triggers Overlay (Z = 400f)
         ignoredTriggersOverlay?.render(guiGraphics, font, mouseX, mouseY)
 
+        // 8.5 Floating Group Editor Overlay (Z = 415f)
+        groupEditorOverlay?.render(guiGraphics, mouseX, mouseY)
+
         // 9. Right-click Context Menu (Z = 400f)
         contextMenu?.render(guiGraphics, font, mouseX, mouseY)
 
+        // 9.2 Floating Theme & Appearance Modal
+        themeOverlay?.render(guiGraphics, font, mouseX, mouseY)
+
+        // 9.5 Floating Drag Ghost Card while reordering or grouping slices (Z = 440f)
+        if (dragState != null) {
+            val targetSlice = when {
+                !dragState.isSatellite && dragTargetMainIdx in slices.indices -> slices[dragTargetMainIdx]
+                dragState.isSatellite && satActive && dragTargetSatIdx in satelliteSlices.indices -> satelliteSlices[dragTargetSatIdx]
+                else -> null
+            }
+            renderSliceDragGhost(guiGraphics, dragState, targetSlice, isHoldToGroupReady, holdToGroupProgress)
+        }
+
         // 10. Top-right toggle tooltips (Z = 450f)
         if (!combatGrabbed &&
+            dragState == null &&
+            themeOverlay == null &&
             ignoredTriggersOverlay == null &&
+            groupEditorOverlay == null &&
             contextMenu?.isMouseOver(mouseX.toDouble(), mouseY.toDouble()) != true
         ) {
             when {
@@ -1251,8 +2301,213 @@ class RadialKeybindScreen(
                     renderFreeLookTooltip(guiGraphics, mouseX, mouseY)
                 rememberToggleRect?.contains(mouseX.toDouble(), mouseY.toDouble()) == true ->
                     renderRememberChoiceTooltip(guiGraphics, mouseX, mouseY)
+                smartRulesToggleRect?.contains(mouseX.toDouble(), mouseY.toDouble()) == true ->
+                    renderSmartRulesTooltip(guiGraphics, mouseX, mouseY)
+                editLayoutToggleRect?.contains(mouseX.toDouble(), mouseY.toDouble()) == true ->
+                    renderEditLayoutTooltip(guiGraphics, mouseX, mouseY)
+                ignoredToggleRect?.contains(mouseX.toDouble(), mouseY.toDouble()) == true ->
+                    renderIgnoredFilterTooltip(guiGraphics, mouseX, mouseY)
+                themesToggleRect?.contains(mouseX.toDouble(), mouseY.toDouble()) == true ->
+                    renderThemesTooltip(guiGraphics, mouseX, mouseY)
             }
         }
+    }
+
+    private fun formatSliceDisplayTitle(slice: RadialSlice): String {
+        if (!slice.isGroup) {
+            return Component.translatable(slice.binding.id).string
+        }
+        if (slice.customGroupName.isNotBlank()) {
+            return slice.customGroupName
+        }
+        val combined = slice.members.take(2).joinToString(" + ") { Component.translatable(it.id).string }
+        return if (slice.members.size > 2) "$combined..." else combined
+    }
+
+    private fun pickStackedMembers(members: List<KeyBindingSnapshot>, maxIcons: Int = 3): List<KeyBindingSnapshot> {
+        if (members.size <= 1) return members
+        val picked = ArrayList<KeyBindingSnapshot>(min(maxIcons, members.size))
+        val seenMods = HashSet<String>()
+        for (member in members) {
+            if (seenMods.add(member.modId)) {
+                picked.add(member)
+                if (picked.size >= maxIcons) return picked
+            }
+        }
+        for (member in members) {
+            if (member !in picked) {
+                picked.add(member)
+                if (picked.size >= maxIcons) break
+            }
+        }
+        return picked
+    }
+
+    private fun renderStackedModIcons(
+        guiGraphics: GuiGraphics,
+        members: List<KeyBindingSnapshot>,
+        centerX: Int,
+        centerY: Int,
+        maxBoxSize: Int,
+        alpha: Float
+    ) {
+        val picked = pickStackedMembers(members, 3)
+        if (picked.size <= 1) {
+            val modId = picked.firstOrNull()?.modId ?: return
+            RadialRenderUtils.drawInscribedModIcon(
+                guiGraphics = guiGraphics,
+                icon = ModIconCache.getIcon(modId),
+                centerX = centerX,
+                centerY = centerY,
+                maxBoxW = maxBoxSize,
+                maxBoxH = maxBoxSize,
+                alpha = alpha
+            )
+            return
+        }
+        val layerSize = (maxBoxSize * 0.78f).roundToInt().coerceIn(9, maxBoxSize)
+        val stepX = (maxBoxSize * 0.22f).roundToInt().coerceIn(2, 4)
+        val stepY = (stepX * 0.65f).roundToInt().coerceIn(1, 3)
+        val midIdx = (picked.size - 1) * 0.5f
+        for (idx in picked.lastIndex downTo 0) {
+            val member = picked[idx]
+            val dx = ((idx - midIdx) * stepX).roundToInt()
+            val dy = ((idx - midIdx) * stepY).roundToInt()
+            val cx = centerX + dx
+            val cy = centerY + dy
+            val bgX = cx - layerSize / 2 - 1
+            val bgY = cy - layerSize / 2 - 1
+            val bgS = layerSize + 2
+            val layerFade = if (idx == 0) 1.0f else (1.0f - idx * 0.10f).coerceAtLeast(0.76f)
+            ModernUiRenderer.drawRoundedRect(
+                guiGraphics,
+                bgX,
+                bgY,
+                bgS,
+                bgS,
+                2.5f,
+                ModernUiRenderer.withAlpha(0xEA090D16.toInt(), alpha)
+            )
+            ModernUiRenderer.drawRoundedOutline(
+                guiGraphics,
+                bgX,
+                bgY,
+                bgS,
+                bgS,
+                2.5f,
+                1.0f,
+                ModernUiRenderer.withAlpha(if (idx == 0) UiTheme.PURPLE_BORDER else UiTheme.PANEL_BORDER, alpha)
+            )
+            RadialRenderUtils.drawInscribedModIcon(
+                guiGraphics = guiGraphics,
+                icon = ModIconCache.getIcon(member.modId),
+                centerX = cx,
+                centerY = cy,
+                maxBoxW = layerSize,
+                maxBoxH = layerSize,
+                alpha = (alpha * layerFade).coerceIn(0f, 1f)
+            )
+        }
+    }
+
+    private fun renderSliceDragGhost(
+        guiGraphics: GuiGraphics,
+        drag: SliceDragState,
+        targetSlice: RadialSlice?,
+        isHoldToGroupReady: Boolean,
+        holdToGroupProgress: Float
+    ) {
+        val actionTitle = drag.entry?.let { entry ->
+            if (entry.isGroup) {
+                entry.customName.ifBlank {
+                    entry.members.take(2).joinToString(" + ") { Component.translatable(it.id).string } +
+                        if (entry.members.size > 2) "..." else ""
+                }
+            } else {
+                Component.translatable(entry.primaryBinding.id).string
+            }
+        } ?: Component.translatable(drag.binding.id).string
+        val titleScale = 0.82f
+        val maxTextW = 156
+        val clippedTitle = RadialRenderUtils.ellipsize(font, actionTitle, (maxTextW / titleScale).toInt())
+        val titleW = (font.width(clippedTitle) * titleScale).roundToInt()
+
+        val hintText = when {
+            targetSlice == null -> null
+            !drag.isSatellite && isHoldToGroupReady ->
+                Component.translatable("easykeybind.radial.edit_layout.group_hint").string
+            else -> {
+                val targetTitle = formatSliceDisplayTitle(targetSlice)
+                Component.translatable("easykeybind.radial.edit_layout.swap_hint", targetTitle).string
+            }
+        }
+        val swapScale = 0.68f
+        val clippedHint = hintText?.let { RadialRenderUtils.ellipsize(font, it, (maxTextW / swapScale).toInt()) }
+        val hintW = clippedHint?.let { (font.width(it) * swapScale).roundToInt() } ?: 0
+
+        val iconSize = 14
+        val padX = 8
+        val padY = 6
+        val contentW = max(titleW, hintW)
+        val cardW = (padX + iconSize + 6 + contentW + padX).coerceIn(96, 224)
+        val cardH = if (clippedHint != null) 34 else 24
+        val cardX = (drag.currentX - cardW * 0.5).roundToInt().coerceIn(6, (width - cardW - 6).coerceAtLeast(6))
+        val cardY = (drag.currentY - cardH - 12).roundToInt().coerceIn(6, (height - cardH - 6).coerceAtLeast(6))
+
+        guiGraphics.flush()
+        guiGraphics.pose().pushPose()
+        guiGraphics.pose().translate(0f, 0f, 440f)
+        val cardBorder = when {
+            targetSlice != null && !drag.isSatellite && isHoldToGroupReady -> UiTheme.EMERALD_BRIGHT
+            targetSlice != null -> UiTheme.CYAN_ACCENT
+            else -> UiTheme.PURPLE_BRIGHT
+        }
+        val cardFill = if (!drag.isSatellite && isHoldToGroupReady) 0xEA0B2620.toInt() else 0xEA130F24.toInt()
+        ModernUiRenderer.drawFloatingPanel(
+            guiGraphics = guiGraphics,
+            x = cardX,
+            y = cardY,
+            w = cardW,
+            h = cardH,
+            radius = UiTheme.RADIUS_CARD,
+            fillColor = cardFill,
+            borderColor = cardBorder,
+            shadowSpread = 10f,
+            shadowAlpha = 0.50f,
+            topHighlight = true
+        )
+        val sourceMembers = drag.entry?.members ?: listOf(drag.binding)
+        renderStackedModIcons(
+            guiGraphics = guiGraphics,
+            members = sourceMembers,
+            centerX = cardX + padX + iconSize / 2,
+            centerY = cardY + cardH / 2,
+            maxBoxSize = iconSize,
+            alpha = 1.0f
+        )
+        val textX = cardX + padX + iconSize + 6
+        val titleY = if (clippedHint != null) cardY + padY + 4f else cardY + cardH * 0.5f
+        guiGraphics.pose().pushPose()
+        guiGraphics.pose().translate(textX.toFloat(), titleY - font.lineHeight * titleScale * 0.5f, 0f)
+        guiGraphics.pose().scale(titleScale, titleScale, 1f)
+        guiGraphics.drawString(font, clippedTitle, 0, 0, UiTheme.TEXT_PRIMARY, false)
+        guiGraphics.pose().popPose()
+        if (clippedHint != null) {
+            val hintColor = if (!drag.isSatellite && isHoldToGroupReady) UiTheme.EMERALD_TEXT else UiTheme.CYAN_TEXT
+            guiGraphics.pose().pushPose()
+            guiGraphics.pose().translate(textX.toFloat(), cardY + padY + 13f, 0f)
+            guiGraphics.pose().scale(swapScale, swapScale, 1f)
+            guiGraphics.drawString(font, clippedHint, 0, 0, hintColor, false)
+            guiGraphics.pose().popPose()
+
+            // Subtle progress bar at bottom of drag card when charging Hold-to-Group (< 400ms)
+            if (!drag.isSatellite && !isHoldToGroupReady && holdToGroupProgress > 0.05f) {
+                val barW = ((cardW - padX * 2) * holdToGroupProgress).roundToInt().coerceAtLeast(2)
+                guiGraphics.fill(cardX + padX, cardY + cardH - 3, cardX + padX + barW, cardY + cardH - 2, UiTheme.EMERALD_BRIGHT)
+            }
+        }
+        guiGraphics.flush()
+        guiGraphics.pose().popPose()
     }
 
     private fun renderModifierSatellite(
@@ -1263,9 +2518,13 @@ class RadialKeybindScreen(
         curSatInner: Float,
         curSatOuter: Float,
         hoveredSatelliteIndex: Int,
+        hoveredSatCenter: Boolean,
+        dragState: SliceDragState?,
+        dragTargetSatIdx: Int,
         combatGrabbed: Boolean,
         freeLookEnabled: Boolean,
-        usePreselectedInNormalMode: Boolean
+        usePreselectedInNormalMode: Boolean,
+        dt: Float
     ) {
         val modLabel = if (conflictedKey.type == KeyInputType.MOUSE) {
             KeyboardKeyInfoResolver.compactMouseLabel(conflictedKey.value, conflictedKey.displayLabel)
@@ -1284,7 +2543,7 @@ class RadialKeybindScreen(
             val by1 = radialCenterY + uy * (curOuter + 2f)
             val bx2 = satCenterX - ux * (curSatOuter + 2f)
             val by2 = satCenterY - uy * (curSatOuter + 2f)
-            val mainAccent = if (freeLookEnabled) 0x88FB923C.toInt() else 0x8838BDF8.toInt()
+            val mainAccent = if (freeLookEnabled) 0x88FB923C.toInt() else ModernUiRenderer.withAlpha(UiTheme.CYAN_ACCENT, 0.55f)
             val satAccent = 0xAAA855F7.toInt()
             RadialRenderUtils.drawSmoothSegment(
                 guiGraphics = guiGraphics,
@@ -1311,43 +2570,59 @@ class RadialKeybindScreen(
             maxAlpha = 0x68
         )
 
-        // Header above satellite: "Hold [M] + Key" inside a dark semi-transparent contrast pill
+        // Header above satellite: "Hold [M] + Key" inside a dark glass rounded pill
         val headerText = Component.translatable("easykeybind.radial.satellite.header", modLabel).string
         val headerScale = if (width < 520) 0.68f else 0.74f
         val headerCenterY = satCenterY - curSatOuter - 12f
-        val headerPillW = (font.width(headerText) * headerScale).roundToInt() + 14
-        val headerPillH = 14
-        RadialRenderUtils.drawSoftCard(
+        val headerPillW = (font.width(headerText) * headerScale).roundToInt() + 16
+        val headerPillH = 15
+        ModernUiRenderer.drawFloatingPanel(
             guiGraphics = guiGraphics,
             x = (satCenterX - headerPillW * 0.5f).roundToInt(),
             y = (headerCenterY - headerPillH * 0.5f).roundToInt(),
-            width = headerPillW,
-            height = headerPillH,
-            fillColor = 0xD80B0F1A.toInt(),
-            borderColor = 0x99A855F7.toInt()
+            w = headerPillW,
+            h = headerPillH,
+            radius = UiTheme.RADIUS_PILL,
+            fillColor = UiTheme.PANEL_BG,
+            borderColor = UiTheme.PURPLE_BORDER,
+            shadowSpread = 6f,
+            shadowAlpha = 0.34f,
+            topHighlight = false
         )
         RadialRenderUtils.drawScaledCenteredText(
             guiGraphics = guiGraphics,
             font = font,
             text = headerText,
             centerX = satCenterX,
-            centerY = headerCenterY,
+            centerY = headerCenterY + 0.3f,
             scale = headerScale,
-            color = 0xFFE9D5FF.toInt(),
-            shadow = true
+            color = UiTheme.PURPLE_TEXT,
+            shadow = false
         )
 
-        // Satellite slices
+        // Satellite slices with smooth Mth.lerp hover brightness & radius expansion
         for (slice in satelliteSlices) {
-            val isHovered = slice.index == hoveredSatelliteIndex
+            val isDragSource = dragState != null && dragState.isSatellite && slice.index == dragState.sourceIndex
+            val isDragTarget = dragState != null && dragState.isSatellite && slice.index == dragTargetSatIdx
+            val isHovered = if (dragState != null) isDragTarget else slice.index == hoveredSatelliteIndex
             val isIgnored = slice.binding.isIgnored
-            val sliceOuter = if (isHovered) curSatOuter + 3.5f else curSatOuter
-            val fillColor = when {
-                isIgnored && isHovered -> 0xD44A3216.toInt()
-                isIgnored -> 0xC4221B14.toInt()
-                isHovered -> 0xDC4C1D95.toInt()
-                else -> 0xC419132B.toInt()
+            val hoverT = hoverAnimator.step("sat_slice_${slice.index}", isHovered, dt)
+            val sliceOuter = when {
+                isDragSource -> curSatOuter
+                isDragTarget -> curSatOuter + 5.0f
+                else -> curSatOuter + 4.0f * hoverT
             }
+            val normalFill = when {
+                isDragSource -> 0x7A0E0B18.toInt()
+                isIgnored -> 0xC41D1712.toInt()
+                else -> 0xC6131020.toInt()
+            }
+            val hoverFill = when {
+                isDragTarget -> 0xE65B21B6.toInt()
+                isIgnored -> 0xDA4A3216.toInt()
+                else -> 0xDC4C1D95.toInt()
+            }
+            val fillColor = ModernUiRenderer.lerpColor(hoverT, normalFill, hoverFill)
 
             RadialRenderUtils.drawSmoothAnnularSector(
                 guiGraphics = guiGraphics,
@@ -1360,7 +2635,19 @@ class RadialKeybindScreen(
                 argbColor = fillColor
             )
 
-            if (isHovered) {
+            if (isDragTarget) {
+                RadialRenderUtils.drawSmoothArcRing(
+                    guiGraphics = guiGraphics,
+                    centerX = satCenterX,
+                    centerY = satCenterY,
+                    radius = sliceOuter,
+                    coreThickness = 2.6f,
+                    startAngleRad = slice.startAngleRad,
+                    endAngleRad = slice.endAngleRad,
+                    argbColor = UiTheme.CYAN_ACCENT
+                )
+            } else if (hoverT > 0.02f && !isDragSource) {
+                val accent = if (isIgnored) UiTheme.GOLD_ACCENT else UiTheme.PURPLE_ACCENT
                 RadialRenderUtils.drawSmoothArcRing(
                     guiGraphics = guiGraphics,
                     centerX = satCenterX,
@@ -1369,7 +2656,7 @@ class RadialKeybindScreen(
                     coreThickness = 2.0f,
                     startAngleRad = slice.startAngleRad,
                     endAngleRad = slice.endAngleRad,
-                    argbColor = if (isIgnored) 0xFFF59E0B.toInt() else 0xFFA855F7.toInt()
+                    argbColor = ModernUiRenderer.withAlpha(accent, hoverT)
                 )
             }
         }
@@ -1385,38 +2672,101 @@ class RadialKeybindScreen(
                     outerRadius = curSatOuter,
                     angleRad = slice.startAngleRad,
                     coreThickness = 1.0f,
-                    argbColor = 0xBB4C1D95.toInt()
+                    argbColor = 0x77581C87.toInt()
                 )
             }
         }
 
         // Outer ring & Center purple hub
+        val satRingThickness = when (UiTheme.BORDER_STYLE) {
+            ThemeBorderStyle.THIN -> 1.1f
+            ThemeBorderStyle.MEDIUM -> 1.65f
+            ThemeBorderStyle.GLOW -> 1.95f
+        }
+        if (UiTheme.BORDER_GLOW && !isLayoutEditMode) {
+            RadialRenderUtils.drawSmoothArcRing(
+                guiGraphics = guiGraphics,
+                centerX = satCenterX,
+                centerY = satCenterY,
+                radius = curSatOuter + 0.7f,
+                coreThickness = 3.4f,
+                startAngleRad = 0.0,
+                endAngleRad = PI * 2.0,
+                argbColor = ModernUiRenderer.withAlpha(UiTheme.SECONDARY_ACCENT, 0.24f)
+            )
+        }
         RadialRenderUtils.drawSmoothArcRing(
             guiGraphics = guiGraphics,
             centerX = satCenterX,
             centerY = satCenterY,
             radius = curSatOuter,
-            coreThickness = 1.4f,
+            coreThickness = satRingThickness,
             startAngleRad = 0.0,
             endAngleRad = PI * 2.0,
-            argbColor = 0xAA9333EA.toInt()
+            argbColor = if (isLayoutEditMode) 0xCCBF84FC.toInt() else 0xAA9333EA.toInt()
         )
+        if (isLayoutEditMode) {
+            val nowSec = System.currentTimeMillis() / 1000.0
+            val pulseAlpha = (0.58f + 0.34f * ((sin(nowSec * 3.8) + 1.0) * 0.5).toFloat()).coerceIn(0.4f, 0.95f)
+            RadialRenderUtils.drawSmoothDashedArcRing(
+                guiGraphics = guiGraphics,
+                centerX = satCenterX,
+                centerY = satCenterY,
+                radius = curSatOuter + 4.5f,
+                coreThickness = 1.5f,
+                dashCount = 22,
+                dutyCycle = 0.52f,
+                rotationOffsetRad = (nowSec * 0.15) % (PI * 2.0),
+                argbColor = ModernUiRenderer.withAlpha(UiTheme.PURPLE_BRIGHT, pulseAlpha)
+            )
+        }
+        val satCenterInteractive = !isDefaultLookupMode && satelliteCenterIgnoredBindings.isNotEmpty()
+        val satCenterHoverT = hoverAnimator.step("sat_center_hub", hoveredSatCenter && satCenterInteractive, dt)
+        val satHubRadius = curSatInner * Mth.lerp(satCenterHoverT, 1.0f, 1.09f)
+        val baseSatHubFill = 0xF2190E2B.toInt()
+        val satHubFill = if (satCenterHoverT > 0.01f) {
+            ModernUiRenderer.lerpColor(satCenterHoverT, baseSatHubFill, 0xF22D210B.toInt())
+        } else {
+            baseSatHubFill
+        }
+        val baseSatHubBorder = if ((freeLookEnabled || combatGrabbed) && hoveredSatelliteIndex >= 0) {
+            0xEEFB923C.toInt()
+        } else {
+            0xEEA855F7.toInt()
+        }
+        val satHubBorder = if (satCenterHoverT > 0.01f) {
+            ModernUiRenderer.lerpColor(satCenterHoverT, baseSatHubBorder, UiTheme.GOLD_ACCENT)
+        } else {
+            baseSatHubBorder
+        }
+        if (satCenterHoverT > 0.04f) {
+            RadialRenderUtils.drawSmoothArcRing(
+                guiGraphics = guiGraphics,
+                centerX = satCenterX,
+                centerY = satCenterY,
+                radius = satHubRadius + 2.2f,
+                coreThickness = 1.8f,
+                startAngleRad = 0.0,
+                endAngleRad = PI * 2.0,
+                argbColor = ModernUiRenderer.withAlpha(UiTheme.GOLD_ACCENT, 0.34f * satCenterHoverT)
+            )
+        }
         RadialRenderUtils.drawSmoothCircle(
             guiGraphics = guiGraphics,
             centerX = satCenterX,
             centerY = satCenterY,
-            radius = curSatInner,
-            argbColor = 0xF21E1035.toInt()
+            radius = satHubRadius,
+            argbColor = satHubFill
         )
         RadialRenderUtils.drawSmoothArcRing(
             guiGraphics = guiGraphics,
             centerX = satCenterX,
             centerY = satCenterY,
-            radius = curSatInner,
-            coreThickness = 1.5f,
+            radius = satHubRadius,
+            coreThickness = 1.5f + 0.8f * satCenterHoverT,
             startAngleRad = 0.0,
             endAngleRad = PI * 2.0,
-            argbColor = if ((freeLookEnabled || combatGrabbed) && hoveredSatelliteIndex >= 0) 0xEEFB923C.toInt() else 0xEEA855F7.toInt()
+            argbColor = satHubBorder
         )
 
         if (hoveredSatelliteIndex >= 0) {
@@ -1425,14 +2775,14 @@ class RadialKeybindScreen(
             } else {
                 val dx = (mouseX - satCenterX).toDouble()
                 val dy = (mouseY - satCenterY).toDouble()
-                if (hypot(dx, dy) >= curSatInner * 0.45) atan2(dy, dx) else null
+                if (hypot(dx, dy) >= satHubRadius * 0.45) atan2(dy, dx) else null
             }
             if (pointerAngle != null) {
                 RadialRenderUtils.drawSmoothArcRing(
                     guiGraphics = guiGraphics,
                     centerX = satCenterX,
                     centerY = satCenterY,
-                    radius = curSatInner - 2.6f,
+                    radius = satHubRadius - 2.6f,
                     coreThickness = 1.8f,
                     startAngleRad = pointerAngle - 0.38,
                     endAngleRad = pointerAngle + 0.38,
@@ -1444,7 +2794,12 @@ class RadialKeybindScreen(
         // Center Hub compact label: "[M] +"
         val hubText = RadialRenderUtils.ellipsize(font, "$modLabel +", (curSatInner * 1.65f).toInt().coerceAtLeast(18))
         val rawHubW = font.width(hubText).coerceAtLeast(1)
-        val hubScale = ((curSatInner * 1.45f) / rawHubW.toFloat()).coerceIn(0.62f, 1.05f)
+        val hubScale = ((curSatInner * 1.45f) / rawHubW.toFloat()).coerceIn(0.62f, 1.05f) * Mth.lerp(satCenterHoverT, 1.0f, 1.09f)
+        val hubTextColor = if (satCenterHoverT > 0.01f) {
+            ModernUiRenderer.lerpColor(satCenterHoverT, 0xFFE9D5FF.toInt(), UiTheme.GOLD_TEXT)
+        } else {
+            0xFFE9D5FF.toInt()
+        }
         RadialRenderUtils.drawScaledCenteredComponent(
             guiGraphics = guiGraphics,
             font = font,
@@ -1452,9 +2807,36 @@ class RadialKeybindScreen(
             centerX = satCenterX,
             centerY = satCenterY,
             scale = hubScale,
-            color = 0xFFE9D5FF.toInt(),
+            color = hubTextColor,
             shadow = true
         )
+        if (satCenterInteractive) {
+            val countLabel = "x${satelliteCenterIgnoredBindings.size}"
+            val pillScale = 0.46f
+            val pillW = (font.width(countLabel) * pillScale).roundToInt() + 6
+            val pillH = 8
+            val pillCenterX = satCenterX + satHubRadius * 0.58f
+            val pillCenterY = satCenterY - satHubRadius * 0.58f
+            val pillFill = if (satCenterHoverT > 0.1f) {
+                ModernUiRenderer.withAlpha(UiTheme.GOLD_ACCENT, 0.36f)
+            } else {
+                UiTheme.GOLD_FILL_SOFT
+            }
+            val pillBorder = if (satCenterHoverT > 0.1f) UiTheme.GOLD_ACCENT else UiTheme.GOLD_BORDER
+            ModernUiRenderer.drawPillBadge(
+                guiGraphics = guiGraphics,
+                font = font,
+                text = countLabel,
+                x = (pillCenterX - pillW * 0.5f).roundToInt(),
+                y = (pillCenterY - pillH * 0.5f).roundToInt(),
+                w = pillW,
+                h = pillH,
+                bgColor = pillFill,
+                borderColor = pillBorder,
+                textColor = UiTheme.GOLD_TEXT,
+                scale = pillScale
+            )
+        }
 
         // Satellite slice icons, compact 2-line wrapped action title (0.65f-0.68f, ellipsis only if >2 lines), and secondary key badge (+ K)
         val bandThickness = (curSatOuter - curSatInner).coerceAtLeast(18f)
@@ -1471,7 +2853,9 @@ class RadialKeybindScreen(
         val satBaseScale = if (bandThickness < 42f) 0.65f else 0.68f
 
         for (slice in satelliteSlices) {
-            val isHovered = slice.index == hoveredSatelliteIndex
+            val isDragSource = dragState != null && dragState.isSatellite && slice.index == dragState.sourceIndex
+            val isDragTarget = dragState != null && dragState.isSatellite && slice.index == dragTargetSatIdx
+            val isHovered = if (dragState != null) isDragTarget else slice.index == hoveredSatelliteIndex
             val isIgnored = slice.binding.isIgnored
             val (lx, ly) = RadialGeometry.pointOnCircle(
                 satCenterX.toDouble(),
@@ -1525,6 +2909,7 @@ class RadialKeybindScreen(
                 maxBoxW = maxIconSize,
                 maxBoxH = maxIconSize,
                 alpha = when {
+                    isDragSource -> 0.25f
                     isIgnored -> if (isHovered) 0.78f else 0.48f
                     isHovered -> 0.98f
                     else -> 0.84f
@@ -1533,6 +2918,7 @@ class RadialKeybindScreen(
             curY += maxIconSize + gapIconToText
 
             val textColor = when {
+                isDragSource -> 0x5594A3B8
                 isIgnored -> if (isHovered) 0xFFFDE68A.toInt() else 0xFFCBD5E1.toInt()
                 isHovered -> 0xFFFFFFFF.toInt()
                 else -> 0xFFE2E8F0.toInt()
@@ -1546,7 +2932,7 @@ class RadialKeybindScreen(
                     centerY = curY + lineH * 0.5f,
                     scale = titleScale,
                     color = textColor,
-                    shadow = true
+                    shadow = !isDragSource
                 )
             } else if (lines.size >= 2) {
                 RadialRenderUtils.drawScaledCenteredText(
@@ -1557,7 +2943,7 @@ class RadialKeybindScreen(
                     centerY = curY + lineH * 0.5f,
                     scale = titleScale,
                     color = textColor,
-                    shadow = true
+                    shadow = !isDragSource
                 )
                 RadialRenderUtils.drawScaledCenteredText(
                     guiGraphics = guiGraphics,
@@ -1567,7 +2953,7 @@ class RadialKeybindScreen(
                     centerY = curY + lineH * 1.5f + lineGap,
                     scale = titleScale,
                     color = textColor,
-                    shadow = true
+                    shadow = !isDragSource
                 )
             }
             curY += textBlockH + gapTextToBadge
@@ -1579,11 +2965,11 @@ class RadialKeybindScreen(
                 centerX = lx.toFloat(),
                 centerY = curY + badgeH * 0.5f,
                 scale = keyBadgeScale,
-                color = if (isHovered) 0xFFF3E8FF.toInt() else 0xFFD8B4FE.toInt(),
-                shadow = true
+                color = if (isDragSource) 0x5594A3B8 else if (isHovered) 0xFFF3E8FF.toInt() else 0xFFD8B4FE.toInt(),
+                shadow = !isDragSource
             )
 
-            if (isIgnored) {
+            if (isIgnored && !isDragSource) {
                 curY += badgeH + gapBadgeToIgnored
                 RadialRenderUtils.drawScaledCenteredText(
                     guiGraphics = guiGraphics,
@@ -1596,25 +2982,67 @@ class RadialKeybindScreen(
                     shadow = true
                 )
             }
+
+            if (isLayoutEditMode && !isDragSource) {
+                val (hx, hy) = RadialGeometry.pointOnCircle(
+                    satCenterX.toDouble(),
+                    satCenterY.toDouble(),
+                    (curSatInner + 6.5f).toDouble(),
+                    slice.midAngleRad
+                )
+                val handleColor = if (isHovered || isDragTarget) {
+                    UiTheme.PURPLE_TEXT
+                } else {
+                    ModernUiRenderer.withAlpha(UiTheme.PURPLE_BRIGHT, 0.78f)
+                }
+                RadialRenderUtils.drawScaledCenteredText(
+                    guiGraphics = guiGraphics,
+                    font = font,
+                    text = "✥",
+                    centerX = hx.toFloat(),
+                    centerY = hy.toFloat(),
+                    scale = 0.54f,
+                    color = handleColor,
+                    shadow = false
+                )
+            }
         }
     }
 
-    private fun renderCenterHubKey(guiGraphics: GuiGraphics, curInner: Float, freeLookEnabled: Boolean) {
+    private fun renderCenterHubKey(
+        guiGraphics: GuiGraphics,
+        curInner: Float,
+        freeLookEnabled: Boolean,
+        centerHoverT: Float = 0f,
+        centerIgnoredCount: Int = 0
+    ) {
         val subtitle = when {
             isDefaultLookupMode -> Component.translatable("easykeybind.radial.default_lookup_subtitle").string
             isForcedInspectMode -> Component.translatable(
                 "easykeybind.radial.forced_lookup_subtitle",
-                "R-Alt + ${KeyConflictResolver.getModShortcutDisplayLabel()}"
+                KeyConflictResolver.getModShortcutDisplayLabel()
             ).string
             conflictedCustomModifier != null && !conflictedCustomModifier.isUnknown ->
                 "${conflictedCustomModifier.displayLabel} +"
             conflictedModifier != KeyModifierType.NONE -> Component.translatable(conflictedModifier.translationKey).string
+            isPreviewMode -> Component.translatable("easykeybind.radial.preview_subtitle").string
             else -> null
         }
-        val subtitleColor = if (freeLookEnabled) 0xFFFDBA74.toInt() else 0xFF7DD3FC.toInt()
+        val baseSubtitleColor = if (freeLookEnabled) UiTheme.AMBER_TEXT else UiTheme.CYAN_TEXT
+        val subtitleColor = if (centerHoverT > 0.01f) {
+            ModernUiRenderer.lerpColor(centerHoverT, baseSubtitleColor, UiTheme.GOLD_TEXT)
+        } else {
+            baseSubtitleColor
+        }
+        val labelColor = if (centerHoverT > 0.01f) {
+            ModernUiRenderer.lerpColor(centerHoverT, 0xFFFFFFFF.toInt(), UiTheme.GOLD_TEXT)
+        } else {
+            0xFFFFFFFF.toInt()
+        }
+        val hubScaleFactor = Mth.lerp(centerHoverT, 1.0f, 1.08f)
 
         if (conflictedKey.type == KeyInputType.MOUSE) {
-            val iconSize = (curInner * 0.90f).coerceIn(16f, 28f)
+            val iconSize = (curInner * 0.90f * hubScaleFactor).coerceIn(16f, 30f)
             val iconCenterY = radialCenterY - if (subtitle != null) 6.5f else 4.5f
             RadialRenderUtils.drawMouseIcon(
                 guiGraphics = guiGraphics,
@@ -1622,7 +3050,9 @@ class RadialKeybindScreen(
                 centerY = iconCenterY,
                 size = iconSize,
                 mouseButton = conflictedKey.value,
-                freeLookActive = freeLookEnabled
+                freeLookActive = freeLookEnabled,
+                highlightT = centerHoverT,
+                highlightColor = UiTheme.GOLD_ACCENT
             )
             val shortMouseLabel = KeyboardKeyInfoResolver.compactMouseLabel(
                 button = conflictedKey.value,
@@ -1634,8 +3064,8 @@ class RadialKeybindScreen(
                 component = Component.literal(shortMouseLabel).withStyle(ChatFormatting.BOLD),
                 centerX = radialCenterX,
                 centerY = iconCenterY + iconSize * 0.5f + 5.5f,
-                scale = 0.72f,
-                color = 0xFFFFFFFF.toInt(),
+                scale = 0.72f * hubScaleFactor,
+                color = labelColor,
                 shadow = true
             )
             if (subtitle != null) {
@@ -1651,52 +3081,82 @@ class RadialKeybindScreen(
                     shadow = true
                 )
             }
-            return
-        }
+        } else {
+            val keyTitle = conflictedKey.displayLabel.ifBlank { "?" }
+            val boldKeyComp = Component.literal(keyTitle).withStyle(ChatFormatting.BOLD)
+            val rawKeyWidth = font.width(boldKeyComp).coerceAtLeast(1)
+            val maxInsideHub = curInner * 1.52f * hubScaleFactor
+            val keyScale = ((curInner * 1.15f) / rawKeyWidth.toFloat()).coerceIn(0.65f, 1.38f) * hubScaleFactor
+            val keyCenterY = if (subtitle != null) radialCenterY - 4.0f else radialCenterY
+            val capW = max(curInner * 0.92f * hubScaleFactor, rawKeyWidth * keyScale + 10f).coerceAtMost(maxInsideHub)
+            val capH = max(16f, font.lineHeight * keyScale + 9f)
+                .coerceAtMost(curInner * hubScaleFactor * if (subtitle != null) 0.90f else 1.12f)
 
-        val keyTitle = conflictedKey.displayLabel.ifBlank { "?" }
-        val boldKeyComp = Component.literal(keyTitle).withStyle(ChatFormatting.BOLD)
-        val rawKeyWidth = font.width(boldKeyComp).coerceAtLeast(1)
-        val maxInsideHub = curInner * 1.52f
-        val keyScale = ((curInner * 1.15f) / rawKeyWidth.toFloat()).coerceIn(0.65f, 1.38f)
-        val keyCenterY = if (subtitle != null) radialCenterY - 4.0f else radialCenterY
-        val capW = max(curInner * 0.92f, rawKeyWidth * keyScale + 10f).coerceAtMost(maxInsideHub)
-        val capH = max(16f, font.lineHeight * keyScale + 9f)
-            .coerceAtMost(curInner * if (subtitle != null) 0.90f else 1.12f)
+            RadialRenderUtils.drawKeycapBadge(
+                guiGraphics = guiGraphics,
+                centerX = radialCenterX,
+                centerY = keyCenterY,
+                capWidth = capW,
+                capHeight = capH,
+                freeLookActive = freeLookEnabled,
+                highlightT = centerHoverT,
+                highlightColor = UiTheme.GOLD_ACCENT
+            )
 
-        RadialRenderUtils.drawKeycapBadge(
-            guiGraphics = guiGraphics,
-            centerX = radialCenterX,
-            centerY = keyCenterY,
-            capWidth = capW,
-            capHeight = capH,
-            freeLookActive = freeLookEnabled
-        )
-
-        val finalKeyScale = min(keyScale, (capW - 6f).coerceAtLeast(10f) / rawKeyWidth.toFloat()).coerceAtLeast(0.52f)
-        RadialRenderUtils.drawScaledCenteredComponent(
-            guiGraphics = guiGraphics,
-            font = font,
-            component = boldKeyComp,
-            centerX = radialCenterX,
-            centerY = keyCenterY - 1.0f,
-            scale = finalKeyScale,
-            color = 0xFFFFFFFF.toInt(),
-            shadow = true
-        )
-
-        if (subtitle != null) {
-            val clippedSub = RadialRenderUtils.ellipsize(font, subtitle, (curInner * 1.58f).toInt())
-            val subY = min(radialCenterY + curInner - 5.5f, max(keyCenterY + capH * 0.5f + 5.0f, radialCenterY + 11.5f))
-            RadialRenderUtils.drawScaledCenteredText(
+            val finalKeyScale = min(keyScale, (capW - 6f).coerceAtLeast(10f) / rawKeyWidth.toFloat()).coerceAtLeast(0.52f)
+            RadialRenderUtils.drawScaledCenteredComponent(
                 guiGraphics = guiGraphics,
                 font = font,
-                text = clippedSub,
+                component = boldKeyComp,
                 centerX = radialCenterX,
-                centerY = subY,
-                scale = 0.62f,
-                color = subtitleColor,
+                centerY = keyCenterY - 1.0f,
+                scale = finalKeyScale,
+                color = labelColor,
                 shadow = true
+            )
+
+            if (subtitle != null) {
+                val clippedSub = RadialRenderUtils.ellipsize(font, subtitle, (curInner * 1.58f).toInt())
+                val subY = min(radialCenterY + curInner - 5.5f, max(keyCenterY + capH * 0.5f + 5.0f, radialCenterY + 11.5f))
+                RadialRenderUtils.drawScaledCenteredText(
+                    guiGraphics = guiGraphics,
+                    font = font,
+                    text = clippedSub,
+                    centerX = radialCenterX,
+                    centerY = subY,
+                    scale = 0.62f,
+                    color = subtitleColor,
+                    shadow = true
+                )
+            }
+        }
+
+        if (centerIgnoredCount > 0 && !isDefaultLookupMode) {
+            val countLabel = "x$centerIgnoredCount"
+            val pillScale = 0.50f
+            val pillW = (font.width(countLabel) * pillScale).roundToInt() + 7
+            val pillH = 9
+            val hubR = curInner * hubScaleFactor
+            val pillCenterX = radialCenterX + hubR * 0.58f
+            val pillCenterY = radialCenterY - hubR * 0.58f
+            val pillFill = if (centerHoverT > 0.1f) {
+                ModernUiRenderer.withAlpha(UiTheme.GOLD_ACCENT, 0.36f)
+            } else {
+                UiTheme.GOLD_FILL_SOFT
+            }
+            val pillBorder = if (centerHoverT > 0.1f) UiTheme.GOLD_ACCENT else UiTheme.GOLD_BORDER
+            ModernUiRenderer.drawPillBadge(
+                guiGraphics = guiGraphics,
+                font = font,
+                text = countLabel,
+                x = (pillCenterX - pillW * 0.5f).roundToInt(),
+                y = (pillCenterY - pillH * 0.5f).roundToInt(),
+                w = pillW,
+                h = pillH,
+                bgColor = pillFill,
+                borderColor = pillBorder,
+                textColor = UiTheme.GOLD_TEXT,
+                scale = pillScale
             )
         }
     }
@@ -1706,88 +3166,287 @@ class RadialKeybindScreen(
         mouseX: Int,
         mouseY: Int,
         combatGrabbed: Boolean,
-        topCardRight: Int? = null
+        topCardRight: Int? = null,
+        dt: Float
     ) {
-        val scale = if (width < 520) 0.72f else 0.78f
-        val bh = 16
+        var scale = if (width < 520) 0.72f else 0.78f
+        val bh = 17
+        val marginR = 8
+        val colGap = 5
+        val rowGap = 4
 
         val freeLookEnabled = bridge.isCombatScrollMode()
         val freeLookLabel = Component.translatable(
             if (freeLookEnabled) "easykeybind.radial.combat_mode.on" else "easykeybind.radial.combat_mode.off"
         ).string
-        val freeLookW = (font.width(freeLookLabel) * scale).roundToInt() + 12
-        val freeLookX = width - freeLookW - 8
-        val freeLookY = 8
-        combatToggleRect = CombatButtonRect(freeLookX, freeLookY, freeLookW, bh)
-
         val rememberEnabled = bridge.isRememberChoice()
         val rememberLabel = Component.translatable(
             if (rememberEnabled) "easykeybind.radial.remember_choice.on" else "easykeybind.radial.remember_choice.off"
         ).string
-        val rememberW = (font.width(rememberLabel) * scale).roundToInt() + 12
+        val smartRulesEnabled = bridge.isSmartRulesEnabled()
+        val smartRulesLabel = Component.translatable(
+            if (smartRulesEnabled) "easykeybind.radial.smart_rules.on" else "easykeybind.radial.smart_rules.off"
+        ).string
+        val editLayoutLabel = Component.translatable(
+            if (isLayoutEditMode) "easykeybind.radial.edit_layout.on" else "easykeybind.radial.edit_layout.off"
+        ).string
+        val ignoredLabel = Component.translatable(
+            if (showIgnoredOnly) "easykeybind.radial.ignored_filter.on" else "easykeybind.radial.ignored_filter.off"
+        ).string
+        val themesLabel = Component.translatable("easykeybind.radial.themes.btn").string
 
+        var pad = 16
+        var freeLookW = (font.width(freeLookLabel) * scale).roundToInt() + pad
+        var rememberW = (font.width(rememberLabel) * scale).roundToInt() + pad
+        var smartRulesW = (font.width(smartRulesLabel) * scale).roundToInt() + pad
+        var editLayoutW = (font.width(editLayoutLabel) * scale).roundToInt() + pad
+        var ignoredW = (font.width(ignoredLabel) * scale).roundToInt() + pad
+        var themesW = (font.width(themesLabel) * scale).roundToInt() + pad + 10
+
+        var col1W = max(max(freeLookW, rememberW), ignoredW)
+        var col0W = max(max(smartRulesW, editLayoutW), themesW)
         val reservedRightEdge = topCardRight ?: ((width + min(260, (width * 0.54f).toInt().coerceAtLeast(180))) / 2)
-        val sideBySideX = freeLookX - 6 - rememberW
-        val (rememberX, rememberY) = if (sideBySideX >= reservedRightEdge + 6) {
-            sideBySideX to freeLookY
-        } else {
-            (width - rememberW - 8) to (freeLookY + bh + 4)
+        if (width - marginR - col1W - colGap - col0W < reservedRightEdge + 4) {
+            scale = 0.66f
+            pad = 12
+            freeLookW = (font.width(freeLookLabel) * scale).roundToInt() + pad
+            rememberW = (font.width(rememberLabel) * scale).roundToInt() + pad
+            smartRulesW = (font.width(smartRulesLabel) * scale).roundToInt() + pad
+            editLayoutW = (font.width(editLayoutLabel) * scale).roundToInt() + pad
+            ignoredW = (font.width(ignoredLabel) * scale).roundToInt() + pad
+            themesW = (font.width(themesLabel) * scale).roundToInt() + pad + 10
+            col1W = max(max(freeLookW, rememberW), ignoredW)
+            col0W = max(max(smartRulesW, editLayoutW), themesW)
         }
-        rememberToggleRect = CombatButtonRect(rememberX, rememberY, rememberW, bh)
+
+        val col1X = (width - marginR - col1W).coerceAtLeast(8)
+        val col0X = (col1X - colGap - col0W).coerceAtLeast(8)
+        val row1Y = 8
+        val row2Y = row1Y + bh + rowGap
+        val row3Y = row2Y + bh + rowGap
+
+        // Aligned Grid:
+        // [ Smart Rules ]   [ Free Look ]
+        // [ Edit Layout ]   [ Remember Choice ]
+        // [ Themes      ]   [ Ignored: Hide/Show ]
+        smartRulesToggleRect = CombatButtonRect(col0X, row1Y, col0W, bh)
+        combatToggleRect = CombatButtonRect(col1X, row1Y, col1W, bh)
+        editLayoutToggleRect = CombatButtonRect(col0X, row2Y, col0W, bh)
+        rememberToggleRect = CombatButtonRect(col1X, row2Y, col1W, bh)
+        themesToggleRect = CombatButtonRect(col0X, row3Y, col0W, bh)
+        ignoredToggleRect = CombatButtonRect(col1X, row3Y, col1W, bh)
 
         val freeLookHovered = !combatGrabbed && combatToggleRect?.contains(mouseX.toDouble(), mouseY.toDouble()) == true
-        val freeLookFill = when {
-            freeLookEnabled -> if (freeLookHovered) 0xDD9A3412.toInt() else 0xCC7C2D12.toInt()
-            freeLookHovered -> 0xDD1E3A5F.toInt()
-            else -> 0xBB0F172A.toInt()
+        val freeLookHoverT = hoverAnimator.step("toggle_free_look", freeLookHovered, dt)
+        val freeLookFill = if (freeLookEnabled) {
+            ModernUiRenderer.lerpColor(freeLookHoverT, 0xCC3B1D0A.toInt(), 0xE054280D.toInt())
+        } else {
+            ModernUiRenderer.lerpColor(freeLookHoverT, UiTheme.PANEL_BG, UiTheme.CARD_BG_HOVER)
         }
-        val freeLookBorder = when {
-            freeLookEnabled -> 0xFFFB923C.toInt()
-            freeLookHovered -> 0xFF38BDF8.toInt()
-            else -> 0xFF334155.toInt()
+        val freeLookBorder = if (freeLookEnabled) {
+            UiTheme.AMBER_ACCENT
+        } else {
+            ModernUiRenderer.lerpColor(freeLookHoverT, UiTheme.PANEL_BORDER, UiTheme.CYAN_BORDER)
         }
-        val freeLookTxt = if (freeLookEnabled) 0xFFFED7AA.toInt() else 0xFFCBD5E1.toInt()
+        val freeLookTxt = if (freeLookEnabled) UiTheme.AMBER_TEXT else ModernUiRenderer.lerpColor(freeLookHoverT, UiTheme.TEXT_SECONDARY, UiTheme.TEXT_PRIMARY)
 
         val rememberHovered = !combatGrabbed && rememberToggleRect?.contains(mouseX.toDouble(), mouseY.toDouble()) == true
-        val rememberFill = when {
-            rememberEnabled -> if (rememberHovered) 0xDD115E59.toInt() else 0xCC134E4A.toInt()
-            rememberHovered -> 0xDD1E3A5F.toInt()
-            else -> 0xBB0F172A.toInt()
+        val rememberHoverT = hoverAnimator.step("toggle_remember", rememberHovered, dt)
+        val rememberFill = if (rememberEnabled) {
+            ModernUiRenderer.lerpColor(rememberHoverT, 0xCC0D2E2C.toInt(), 0xE013423E.toInt())
+        } else {
+            ModernUiRenderer.lerpColor(rememberHoverT, UiTheme.PANEL_BG, UiTheme.CARD_BG_HOVER)
         }
-        val rememberBorder = when {
-            rememberEnabled -> 0xFF2DD4BF.toInt()
-            rememberHovered -> 0xFF38BDF8.toInt()
-            else -> 0xFF334155.toInt()
+        val rememberBorder = if (rememberEnabled) {
+            UiTheme.TEAL_BORDER
+        } else {
+            ModernUiRenderer.lerpColor(rememberHoverT, UiTheme.PANEL_BORDER, UiTheme.CYAN_BORDER)
         }
-        val rememberTxt = if (rememberEnabled) 0xFFCCFBF1.toInt() else 0xFFCBD5E1.toInt()
+        val rememberTxt = if (rememberEnabled) UiTheme.TEAL_TEXT else ModernUiRenderer.lerpColor(rememberHoverT, UiTheme.TEXT_SECONDARY, UiTheme.TEXT_PRIMARY)
+
+        val smartHovered = !combatGrabbed && smartRulesToggleRect?.contains(mouseX.toDouble(), mouseY.toDouble()) == true
+        val smartHoverT = hoverAnimator.step("toggle_smart_rules", smartHovered, dt)
+        val smartFill = if (smartRulesEnabled) {
+            ModernUiRenderer.lerpColor(smartHoverT, 0xCC0B2E22.toInt(), 0xE0104231.toInt())
+        } else {
+            ModernUiRenderer.lerpColor(smartHoverT, UiTheme.PANEL_BG, UiTheme.CARD_BG_HOVER)
+        }
+        val smartBorder = if (smartRulesEnabled) {
+            UiTheme.EMERALD_BORDER
+        } else {
+            ModernUiRenderer.lerpColor(smartHoverT, UiTheme.PANEL_BORDER, UiTheme.CYAN_BORDER)
+        }
+        val smartTxt = if (smartRulesEnabled) UiTheme.EMERALD_TEXT else ModernUiRenderer.lerpColor(smartHoverT, UiTheme.TEXT_SECONDARY, UiTheme.TEXT_PRIMARY)
+
+        val editHovered = !combatGrabbed && editLayoutToggleRect?.contains(mouseX.toDouble(), mouseY.toDouble()) == true
+        val editHoverT = hoverAnimator.step("toggle_edit_layout", editHovered, dt)
+        val editFill = if (isLayoutEditMode) {
+            ModernUiRenderer.lerpColor(editHoverT, 0xCC3B1361.toInt(), 0xE04E1A80.toInt())
+        } else {
+            ModernUiRenderer.lerpColor(editHoverT, UiTheme.PANEL_BG, UiTheme.CARD_BG_HOVER)
+        }
+        val editBorder = if (isLayoutEditMode) {
+            UiTheme.PURPLE_BRIGHT
+        } else {
+            ModernUiRenderer.lerpColor(editHoverT, UiTheme.PANEL_BORDER, UiTheme.PURPLE_BORDER)
+        }
+        val editTxt = if (isLayoutEditMode) UiTheme.PURPLE_TEXT else ModernUiRenderer.lerpColor(editHoverT, UiTheme.TEXT_SECONDARY, UiTheme.TEXT_PRIMARY)
+
+        val themesActive = themeOverlay != null
+        val themesHovered = !combatGrabbed && themesToggleRect?.contains(mouseX.toDouble(), mouseY.toDouble()) == true
+        val themesHoverT = hoverAnimator.step("toggle_themes", themesHovered, dt)
+        val themesFill = if (themesActive) {
+            ModernUiRenderer.lerpColor(themesHoverT, UiTheme.CYAN_FILL_SOFT, UiTheme.CYAN_FILL_HOVER)
+        } else {
+            ModernUiRenderer.lerpColor(themesHoverT, UiTheme.PANEL_BG, UiTheme.CARD_BG_HOVER)
+        }
+        val themesBorder = if (themesActive) {
+            UiTheme.CYAN_ACCENT
+        } else {
+            ModernUiRenderer.lerpColor(themesHoverT, UiTheme.PANEL_BORDER, UiTheme.CYAN_BORDER)
+        }
+        val themesTxt = if (themesActive) {
+            UiTheme.TEXT_PRIMARY
+        } else {
+            ModernUiRenderer.lerpColor(themesHoverT, UiTheme.CYAN_TEXT, UiTheme.TEXT_PRIMARY)
+        }
+
+        val ignoredHovered = !combatGrabbed && ignoredToggleRect?.contains(mouseX.toDouble(), mouseY.toDouble()) == true
+        val ignoredHoverT = hoverAnimator.step("toggle_ignored_filter", ignoredHovered, dt)
+        val ignoredFill = if (showIgnoredOnly) {
+            ModernUiRenderer.lerpColor(ignoredHoverT, 0xCC3B1319.toInt(), 0xE0521A23.toInt())
+        } else {
+            ModernUiRenderer.lerpColor(ignoredHoverT, UiTheme.PANEL_BG, UiTheme.CARD_BG_HOVER)
+        }
+        val ignoredBorder = if (showIgnoredOnly) {
+            UiTheme.RED_ACCENT
+        } else {
+            ModernUiRenderer.lerpColor(ignoredHoverT, UiTheme.PANEL_BORDER, UiTheme.RED_BORDER)
+        }
+        val ignoredTxt = if (showIgnoredOnly) UiTheme.RED_TEXT else ModernUiRenderer.lerpColor(ignoredHoverT, UiTheme.TEXT_SECONDARY, UiTheme.TEXT_PRIMARY)
 
         guiGraphics.flush()
         guiGraphics.pose().pushPose()
         guiGraphics.pose().translate(0f, 0f, 220f)
-        RadialRenderUtils.drawPanel(guiGraphics, freeLookX, freeLookY, freeLookW, bh, freeLookFill, freeLookBorder)
+        // Row 1 Right: Free Look
+        ModernUiRenderer.drawFloatingPanel(
+            guiGraphics, col1X, row1Y, col1W, bh, UiTheme.RADIUS_PILL,
+            freeLookFill, freeLookBorder, shadowSpread = 5f, shadowAlpha = 0.28f, topHighlight = false
+        )
         RadialRenderUtils.drawScaledCenteredText(
             guiGraphics = guiGraphics,
             font = font,
             text = freeLookLabel,
-            centerX = freeLookX + freeLookW * 0.5f,
-            centerY = freeLookY + bh * 0.5f,
+            centerX = col1X + col1W * 0.5f,
+            centerY = row1Y + bh * 0.5f + 0.3f,
             scale = scale,
             color = freeLookTxt,
             shadow = false
         )
-        RadialRenderUtils.drawPanel(guiGraphics, rememberX, rememberY, rememberW, bh, rememberFill, rememberBorder)
+        // Row 2 Right: Remember Choice
+        ModernUiRenderer.drawFloatingPanel(
+            guiGraphics, col1X, row2Y, col1W, bh, UiTheme.RADIUS_PILL,
+            rememberFill, rememberBorder, shadowSpread = 5f, shadowAlpha = 0.28f, topHighlight = false
+        )
         RadialRenderUtils.drawScaledCenteredText(
             guiGraphics = guiGraphics,
             font = font,
             text = rememberLabel,
-            centerX = rememberX + rememberW * 0.5f,
-            centerY = rememberY + bh * 0.5f,
+            centerX = col1X + col1W * 0.5f,
+            centerY = row2Y + bh * 0.5f + 0.3f,
             scale = scale,
             color = rememberTxt,
             shadow = false
         )
+        // Row 1 Left: Smart Rules
+        ModernUiRenderer.drawFloatingPanel(
+            guiGraphics, col0X, row1Y, col0W, bh, UiTheme.RADIUS_PILL,
+            smartFill, smartBorder, shadowSpread = 5f, shadowAlpha = 0.28f, topHighlight = false
+        )
+        RadialRenderUtils.drawScaledCenteredText(
+            guiGraphics = guiGraphics,
+            font = font,
+            text = smartRulesLabel,
+            centerX = col0X + col0W * 0.5f,
+            centerY = row1Y + bh * 0.5f + 0.3f,
+            scale = scale,
+            color = smartTxt,
+            shadow = false
+        )
+        // Row 2 Left: Edit Layout
+        ModernUiRenderer.drawFloatingPanel(
+            guiGraphics, col0X, row2Y, col0W, bh, UiTheme.RADIUS_PILL,
+            editFill, editBorder, shadowSpread = 5f, shadowAlpha = 0.28f, topHighlight = false
+        )
+        RadialRenderUtils.drawScaledCenteredText(
+            guiGraphics = guiGraphics,
+            font = font,
+            text = editLayoutLabel,
+            centerX = col0X + col0W * 0.5f,
+            centerY = row2Y + bh * 0.5f + 0.3f,
+            scale = scale,
+            color = editTxt,
+            shadow = false
+        )
+        // Row 3 Left: Themes
+        ModernUiRenderer.drawFloatingPanel(
+            guiGraphics, col0X, row3Y, col0W, bh, UiTheme.RADIUS_PILL,
+            themesFill, themesBorder, shadowSpread = 5f, shadowAlpha = 0.28f, topHighlight = false
+        )
+        val dotX = col0X + 6
+        val dotY = row3Y + (bh - 6) / 2
+        ModernUiRenderer.drawRoundedRect(guiGraphics, dotX, dotY, 6, 6, 2.5f, UiTheme.CYAN_ACCENT)
+        RadialRenderUtils.drawScaledCenteredText(
+            guiGraphics = guiGraphics,
+            font = font,
+            text = themesLabel,
+            centerX = col0X + 8 + (col0W - 8) * 0.5f,
+            centerY = row3Y + bh * 0.5f + 0.3f,
+            scale = scale,
+            color = themesTxt,
+            shadow = false
+        )
+        // Row 3 Right: Ignored Filter
+        ModernUiRenderer.drawFloatingPanel(
+            guiGraphics, col1X, row3Y, col1W, bh, UiTheme.RADIUS_PILL,
+            ignoredFill, ignoredBorder, shadowSpread = 5f, shadowAlpha = 0.28f, topHighlight = false
+        )
+        RadialRenderUtils.drawScaledCenteredText(
+            guiGraphics = guiGraphics,
+            font = font,
+            text = ignoredLabel,
+            centerX = col1X + col1W * 0.5f,
+            centerY = row3Y + bh * 0.5f + 0.3f,
+            scale = scale,
+            color = ignoredTxt,
+            shadow = false
+        )
         guiGraphics.flush()
         guiGraphics.pose().popPose()
+    }
+
+    private fun openThemeOverlay() {
+        contextMenu = null
+        ignoredTriggersOverlay = null
+        groupEditorOverlay = null
+        virtualKeyboard = null
+        if (isLayoutEditMode) {
+            isLayoutEditMode = false
+            activeSliceDrag = null
+        }
+        themeOverlay = ThemeAppearanceOverlay(
+            bridge = bridge,
+            screenWidth = width,
+            screenHeight = height,
+            onThemeChanged = {
+                particleSystem.reset()
+            },
+            onClose = {
+                themeOverlay = null
+                syncMouseGrabState()
+            }
+        )
+        syncMouseGrabState()
     }
 
     private fun renderFreeLookTooltip(guiGraphics: GuiGraphics, mouseX: Int, mouseY: Int) {
@@ -1820,28 +3479,250 @@ class RadialKeybindScreen(
         guiGraphics.pose().popPose()
     }
 
+    private fun renderSmartRulesTooltip(guiGraphics: GuiGraphics, mouseX: Int, mouseY: Int) {
+        val enabled = bridge.isSmartRulesEnabled()
+        val titleKey = if (enabled) "easykeybind.radial.smart_rules.on" else "easykeybind.radial.smart_rules.off"
+        val title = Component.translatable(titleKey).withStyle(ChatFormatting.GREEN, ChatFormatting.BOLD)
+        val desc = Component.translatable("easykeybind.smart_rules.tooltip").withStyle(ChatFormatting.GRAY)
+        val maxTooltipW = min(220, (width - 20).coerceAtLeast(110))
+        val lines = font.split(title, maxTooltipW) + font.split(desc, maxTooltipW)
+        guiGraphics.flush()
+        guiGraphics.pose().pushPose()
+        guiGraphics.pose().translate(0f, 0f, 450f)
+        guiGraphics.renderTooltip(font, lines, mouseX, mouseY)
+        guiGraphics.flush()
+        guiGraphics.pose().popPose()
+    }
+
+    private fun renderEditLayoutTooltip(guiGraphics: GuiGraphics, mouseX: Int, mouseY: Int) {
+        val titleKey = if (isLayoutEditMode) "easykeybind.radial.edit_layout.on" else "easykeybind.radial.edit_layout.off"
+        val title = Component.translatable(titleKey).withStyle(ChatFormatting.LIGHT_PURPLE, ChatFormatting.BOLD)
+        val desc = Component.translatable("easykeybind.edit_layout.tooltip").withStyle(ChatFormatting.GRAY)
+        val maxTooltipW = min(220, (width - 20).coerceAtLeast(110))
+        val lines = font.split(title, maxTooltipW) + font.split(desc, maxTooltipW)
+        guiGraphics.flush()
+        guiGraphics.pose().pushPose()
+        guiGraphics.pose().translate(0f, 0f, 450f)
+        guiGraphics.renderTooltip(font, lines, mouseX, mouseY)
+        guiGraphics.flush()
+        guiGraphics.pose().popPose()
+    }
+
+    private fun renderIgnoredFilterTooltip(guiGraphics: GuiGraphics, mouseX: Int, mouseY: Int) {
+        val titleKey = if (showIgnoredOnly) "easykeybind.radial.ignored_filter.on" else "easykeybind.radial.ignored_filter.off"
+        val title = Component.translatable(titleKey).withStyle(ChatFormatting.RED, ChatFormatting.BOLD)
+        val desc = Component.translatable("easykeybind.ignored_filter.tooltip").withStyle(ChatFormatting.GRAY)
+        val maxTooltipW = min(220, (width - 20).coerceAtLeast(110))
+        val lines = font.split(title, maxTooltipW) + font.split(desc, maxTooltipW)
+        guiGraphics.flush()
+        guiGraphics.pose().pushPose()
+        guiGraphics.pose().translate(0f, 0f, 450f)
+        guiGraphics.renderTooltip(font, lines, mouseX, mouseY)
+        guiGraphics.flush()
+        guiGraphics.pose().popPose()
+    }
+
+    private fun renderThemesTooltip(guiGraphics: GuiGraphics, mouseX: Int, mouseY: Int) {
+        val title = Component.translatable("easykeybind.radial.themes.btn").withStyle(ChatFormatting.AQUA, ChatFormatting.BOLD)
+        val desc = Component.translatable("easykeybind.radial.themes.tooltip").withStyle(ChatFormatting.GRAY)
+        val maxTooltipW = min(220, (width - 20).coerceAtLeast(110))
+        val lines = font.split(title, maxTooltipW) + font.split(desc, maxTooltipW)
+        guiGraphics.flush()
+        guiGraphics.pose().pushPose()
+        guiGraphics.pose().translate(0f, 0f, 450f)
+        guiGraphics.renderTooltip(font, lines, mouseX, mouseY)
+        guiGraphics.flush()
+        guiGraphics.pose().popPose()
+    }
+
     private data class CardBounds(val x: Int, val y: Int, val width: Int, val height: Int)
 
     private fun renderTopHoverInfoCard(
         guiGraphics: GuiGraphics,
-        binding: KeyBindingSnapshot,
+        slice: RadialSlice,
         freeLookEnabled: Boolean
     ): CardBounds {
+        val binding = slice.binding
         val compact = height < 310 || width < 520
         val pillH = if (compact) 21 else 25
-        val padX = if (compact) 7 else 9
+        val padX = if (compact) 8 else 10
         val iconSize = if (compact) 14 else 16
         val iconGap = 6
         val badgeGap = 7
 
-        val fullTitle = Component.translatable(binding.id).string
-        val isHoldAction = binding.id.contains("hold", ignoreCase = true) ||
-            fullTitle.contains("hold", ignoreCase = true) ||
-            fullTitle.contains("segurar", ignoreCase = true)
-        val badgeText = if (isHoldAction) "HOLD" else binding.contextLabel
+        val fullTitle = formatSliceDisplayTitle(slice)
+        val isHoldAction = !slice.isGroup && (
+            binding.id.contains("hold", ignoreCase = true) ||
+                fullTitle.contains("hold", ignoreCase = true) ||
+                fullTitle.contains("segurar", ignoreCase = true)
+            )
+        val contextText = binding.contextLabel
+        val countText = if (slice.isGroup) "x${slice.members.size}" else null
 
         val badgeScale = if (compact) 0.64f else 0.70f
-        val badgeW = (font.width(badgeText) * badgeScale).roundToInt() + 10
+        val ctxBadgeW = (font.width(contextText) * badgeScale).roundToInt() + 12
+        val countBadgeW = countText?.let { (font.width(it) * badgeScale).roundToInt() + 10 } ?: 0
+        val holdBadgeW = if (isHoldAction) (font.width("HOLD") * badgeScale).roundToInt() + 12 else 0
+        val extraCountGap = if (countBadgeW > 0) 4 else 0
+        val interBadgeGap = if (isHoldAction) 4 else 0
+        val totalBadgesW = countBadgeW + extraCountGap + ctxBadgeW + interBadgeGap + holdBadgeW
+        val badgeH = if (compact) 12 else 14
+
+        val maxPillW = (width - 20).coerceAtLeast(140)
+        val fixedW = padX + iconSize + iconGap + badgeGap + totalBadgesW + padX
+        val maxTitleAvailW = (maxPillW - fixedW).coerceAtLeast(60)
+        val rawTitleComp = Component.literal(fullTitle).withStyle(ChatFormatting.BOLD)
+        val rawTitleW = font.width(rawTitleComp).coerceAtLeast(1)
+        val baseTitleScale = if (compact) 0.88f else 0.96f
+        val titleScale = min(baseTitleScale, maxTitleAvailW / rawTitleW.toFloat()).coerceAtLeast(0.55f)
+        val drawnTitleW = (rawTitleW * titleScale).roundToInt()
+
+        val pillW = (fixedW + drawnTitleW).coerceIn(110, maxPillW)
+        val pillX = (width - pillW) / 2
+        val pillY = if (compact) 6 else 10
+
+        guiGraphics.flush()
+        guiGraphics.pose().pushPose()
+        guiGraphics.pose().translate(0.0f, 0.0f, 200.0f)
+
+        val pillBorderColor = when {
+            freeLookEnabled -> UiTheme.AMBER_BORDER
+            slice.isGroup -> UiTheme.PURPLE_BORDER
+            binding.isIgnored -> UiTheme.GOLD_BORDER
+            else -> UiTheme.CYAN_BORDER
+        }
+        ModernUiRenderer.drawFloatingPanel(
+            guiGraphics = guiGraphics,
+            x = pillX,
+            y = pillY,
+            w = pillW,
+            h = pillH,
+            radius = UiTheme.RADIUS_PANEL,
+            fillColor = UiTheme.PANEL_BG,
+            borderColor = pillBorderColor,
+            shadowSpread = 8f,
+            shadowAlpha = 0.38f,
+            topHighlight = true
+        )
+
+        if (slice.isGroup) {
+            renderStackedModIcons(
+                guiGraphics = guiGraphics,
+                members = slice.members,
+                centerX = pillX + padX + iconSize / 2,
+                centerY = pillY + pillH / 2,
+                maxBoxSize = iconSize,
+                alpha = 1.0f
+            )
+        } else {
+            val icon = ModIconCache.getIcon(binding.modId)
+            RadialRenderUtils.drawInscribedModIcon(
+                guiGraphics = guiGraphics,
+                icon = icon,
+                centerX = pillX + padX + iconSize / 2,
+                centerY = pillY + pillH / 2,
+                maxBoxW = iconSize,
+                maxBoxH = iconSize,
+                alpha = 1.0f
+            )
+        }
+
+        val titleCenterX = pillX + padX + iconSize + iconGap + drawnTitleW * 0.5f
+        RadialRenderUtils.drawScaledCenteredComponent(
+            guiGraphics = guiGraphics,
+            font = font,
+            component = rawTitleComp,
+            centerX = titleCenterX,
+            centerY = pillY + pillH * 0.5f,
+            scale = titleScale,
+            color = UiTheme.TEXT_PRIMARY,
+            shadow = false
+        )
+
+        val badgeY = pillY + (pillH - badgeH) / 2
+        var curBadgeX = pillX + pillW - padX - totalBadgesW
+        if (countText != null && countBadgeW > 0) {
+            ModernUiRenderer.drawPillBadge(
+                guiGraphics = guiGraphics,
+                font = font,
+                text = countText,
+                x = curBadgeX,
+                y = badgeY,
+                w = countBadgeW,
+                h = badgeH,
+                bgColor = UiTheme.PURPLE_FILL_SOFT,
+                borderColor = UiTheme.PURPLE_BORDER,
+                textColor = UiTheme.PURPLE_TEXT,
+                scale = badgeScale
+            )
+            curBadgeX += countBadgeW + extraCountGap
+        }
+
+        val ctxBadgeX = curBadgeX
+        val (ctxFill, ctxBorder, ctxTxtColor) = when {
+            contextText.startsWith("GUI", ignoreCase = true) ->
+                Triple(UiTheme.PURPLE_FILL_SOFT, UiTheme.PURPLE_BORDER, UiTheme.PURPLE_TEXT)
+            else ->
+                Triple(UiTheme.CYAN_FILL_SOFT, UiTheme.CYAN_BORDER, UiTheme.CYAN_TEXT)
+        }
+        ModernUiRenderer.drawPillBadge(
+            guiGraphics = guiGraphics,
+            font = font,
+            text = contextText,
+            x = ctxBadgeX,
+            y = badgeY,
+            w = ctxBadgeW,
+            h = badgeH,
+            bgColor = ctxFill,
+            borderColor = ctxBorder,
+            textColor = ctxTxtColor,
+            scale = badgeScale
+        )
+
+        if (isHoldAction) {
+            val holdBadgeX = ctxBadgeX + ctxBadgeW + interBadgeGap
+            ModernUiRenderer.drawPillBadge(
+                guiGraphics = guiGraphics,
+                font = font,
+                text = "HOLD",
+                x = holdBadgeX,
+                y = badgeY,
+                w = holdBadgeW,
+                h = badgeH,
+                bgColor = UiTheme.GOLD_FILL_SOFT,
+                borderColor = UiTheme.GOLD_BORDER,
+                textColor = UiTheme.GOLD_TEXT,
+                scale = badgeScale
+            )
+        }
+
+        guiGraphics.flush()
+        guiGraphics.pose().popPose()
+        return CardBounds(pillX, pillY, pillW, pillH)
+    }
+
+    private fun renderCenterIgnoredTopCard(
+        guiGraphics: GuiGraphics,
+        ignoredBindings: List<KeyBindingSnapshot>,
+        isSatelliteCenter: Boolean,
+        freeLookEnabled: Boolean
+    ): CardBounds {
+        val compact = height < 310 || width < 520
+        val pillH = if (compact) 21 else 25
+        val padX = if (compact) 8 else 10
+        val iconSize = if (compact) 14 else 16
+        val iconGap = 6
+        val badgeGap = 7
+
+        val titleKey = if (isSatelliteCenter) {
+            "easykeybind.radial.trigger_ignored_chords_title"
+        } else {
+            "easykeybind.radial.trigger_ignored_title"
+        }
+        val fullTitle = Component.translatable(titleKey, ignoredBindings.size).string
+        val badgeText = Component.translatable("easykeybind.tag.ignored").string
+        val badgeScale = if (compact) 0.64f else 0.70f
+        val badgeW = (font.width(badgeText) * badgeScale).roundToInt() + 12
         val badgeH = if (compact) 12 else 14
 
         val maxPillW = (width - 20).coerceAtLeast(140)
@@ -1861,29 +3742,27 @@ class RadialKeybindScreen(
         guiGraphics.pose().pushPose()
         guiGraphics.pose().translate(0.0f, 0.0f, 200.0f)
 
-        val pillBorderColor = when {
-            freeLookEnabled -> 0xCCFB923C.toInt()
-            binding.isIgnored -> 0xCCF59E0B.toInt()
-            else -> 0xCC38BDF8.toInt()
-        }
-        RadialRenderUtils.drawSoftCard(
+        val pillBorderColor = if (freeLookEnabled) UiTheme.AMBER_BORDER else UiTheme.GOLD_BORDER
+        ModernUiRenderer.drawFloatingPanel(
             guiGraphics = guiGraphics,
             x = pillX,
             y = pillY,
-            width = pillW,
-            height = pillH,
-            fillColor = 0xE60D1320.toInt(),
-            borderColor = pillBorderColor
+            w = pillW,
+            h = pillH,
+            radius = UiTheme.RADIUS_PANEL,
+            fillColor = UiTheme.PANEL_BG,
+            borderColor = pillBorderColor,
+            shadowSpread = 8f,
+            shadowAlpha = 0.38f,
+            topHighlight = true
         )
 
-        val icon = ModIconCache.getIcon(binding.modId)
-        RadialRenderUtils.drawInscribedModIcon(
+        renderStackedModIcons(
             guiGraphics = guiGraphics,
-            icon = icon,
+            members = ignoredBindings,
             centerX = pillX + padX + iconSize / 2,
             centerY = pillY + pillH / 2,
-            maxBoxW = iconSize,
-            maxBoxH = iconSize,
+            maxBoxSize = iconSize,
             alpha = 1.0f
         )
 
@@ -1895,27 +3774,24 @@ class RadialKeybindScreen(
             centerX = titleCenterX,
             centerY = pillY + pillH * 0.5f,
             scale = titleScale,
-            color = 0xFFF8FAFC.toInt(),
-            shadow = true
+            color = UiTheme.GOLD_TEXT,
+            shadow = false
         )
 
-        val badgeX = pillX + pillW - padX - badgeW
         val badgeY = pillY + (pillH - badgeH) / 2
-        val (badgeFill, badgeBorder, badgeTxtColor) = when (badgeText) {
-            "HOLD" -> Triple(0x44F59E0B, 0xAAF59E0B.toInt(), 0xFFFCD34D.toInt())
-            "GUI" -> Triple(0x44A855F7, 0xAAA855F7.toInt(), 0xFFE9D5FF.toInt())
-            else -> Triple(0x440EA5E9, 0xAA38BDF8.toInt(), 0xFF7DD3FC.toInt())
-        }
-        RadialRenderUtils.drawPanel(guiGraphics, badgeX, badgeY, badgeW, badgeH, badgeFill, badgeBorder)
-        RadialRenderUtils.drawScaledCenteredText(
+        val badgeX = pillX + pillW - padX - badgeW
+        ModernUiRenderer.drawPillBadge(
             guiGraphics = guiGraphics,
             font = font,
             text = badgeText,
-            centerX = badgeX + badgeW * 0.5f,
-            centerY = badgeY + badgeH * 0.5f,
-            scale = badgeScale,
-            color = badgeTxtColor,
-            shadow = false
+            x = badgeX,
+            y = badgeY,
+            w = badgeW,
+            h = badgeH,
+            bgColor = UiTheme.GOLD_FILL_SOFT,
+            borderColor = UiTheme.GOLD_BORDER,
+            textColor = UiTheme.GOLD_TEXT,
+            scale = badgeScale
         )
 
         guiGraphics.flush()
@@ -1925,16 +3801,17 @@ class RadialKeybindScreen(
 
     /**
      * Left-side detail panel displayed in the free space to the left of the radial menu.
-     * Shows mod, category, original defaultKey, optional lang description (only when present),
+     * Shows mod, category, original defaultKey, ordered group actions (if grouped), optional lang description,
      * and conflicting actions, adapting dynamically to GUI Scale and screen dimensions.
      */
     private fun renderLeftDescriptionPanel(
         guiGraphics: GuiGraphics,
-        binding: KeyBindingSnapshot,
+        slice: RadialSlice,
         curOuterRadius: Float,
         topCard: CardBounds,
         freeLookEnabled: Boolean
     ) {
+        val binding = slice.binding
         val gapToRadial = if (width < 540) 8 else 14
         val radialLeftEdge = (radialCenterX - curOuterRadius).toInt()
         val availLeftW = radialLeftEdge - gapToRadial - 8
@@ -1952,23 +3829,29 @@ class RadialKeybindScreen(
         val minTopY = if (overlapsTopCardX) topCard.y + topCard.height + 6 else 8
         val maxPanelH = (height - minTopY - 8).coerceAtLeast(60)
 
-        val modLine = "${Component.translatable("easykeybind.radial.detail.mod").string}: ${binding.modDisplayName}"
+        val modSummary = if (slice.isGroup) {
+            slice.members.map { it.modDisplayName }.distinct().joinToString(", ")
+        } else {
+            binding.modDisplayName
+        }
+        val modLine = "${Component.translatable("easykeybind.radial.detail.mod").string}: $modSummary"
         val catLine = "${Component.translatable("easykeybind.radial.detail.category").string}: ${Component.translatable(binding.categoryId).string}"
         val defLabel = binding.defaultKey.displayLabel.ifBlank {
             KeyboardKeyInfoResolver.safeGetInputKeyDisplayName(InputConstants.UNKNOWN)
         }
         val defLine = "${Component.translatable("easykeybind.radial.detail.default_key").string}: $defLabel"
 
-        val descKey = findDescriptionLangKey(binding.id)
+        val descKey = if (!slice.isGroup) findDescriptionLangKey(binding.id) else null
         val descLines = if (descKey != null) {
             font.split(Component.translatable(descKey), scaledMaxW)
         } else {
             emptyList()
         }
 
-        val isMainSlice = activeBindings.any { it.id == binding.id }
+        val memberIdSet = slice.members.mapTo(HashSet()) { it.id }
+        val isMainSlice = activeBindings.any { it.id in memberIdSet }
         val conflictOthers = if (isMainSlice) {
-            activeBindings.filter { it.id != binding.id }
+            activeBindings.filter { it.id !in memberIdSet }
         } else {
             emptyList()
         }.ifEmpty {
@@ -1976,7 +3859,7 @@ class RadialKeybindScreen(
                 emptyList()
             } else {
                 allBindingsSnapshot.filter { other ->
-                    other.id != binding.id &&
+                    other.id !in memberIdSet &&
                         !other.key.isUnknown &&
                         other.key.type == binding.key.type &&
                         other.key.value == binding.key.value &&
@@ -1988,7 +3871,17 @@ class RadialKeybindScreen(
         }
 
         // Compute dynamic height capped within screen bounds
-        var contentH = pad * 2 + 16 + (lineStep * 3) + (if (binding.isIgnored) lineStep else 0) + 4
+        val baseInfoLines = if (slice.isGroup) 2 else 3
+        var contentH = pad * 2 + 16 + (lineStep * baseInfoLines) + (if (!slice.isGroup && binding.isIgnored) lineStep else 0) + 4
+        val groupHeaderH = if (slice.isGroup) 3 + lineStep else 0
+        val maxGroupMembersToShow = if (slice.isGroup) {
+            ((maxPanelH - contentH - groupHeaderH) / lineStep).coerceIn(0, slice.members.size)
+        } else {
+            0
+        }
+        if (maxGroupMembersToShow > 0) {
+            contentH += groupHeaderH + maxGroupMembersToShow * lineStep
+        }
         if (descLines.isNotEmpty()) {
             contentH += 3 + lineStep + (descLines.size * lineStep)
         }
@@ -2007,18 +3900,23 @@ class RadialKeybindScreen(
         guiGraphics.pose().translate(0.0f, 0.0f, 200.0f)
 
         val panelBorderColor = when {
-            freeLookEnabled -> 0xBBFB923C.toInt()
-            binding.isIgnored -> 0x99F59E0B.toInt()
-            else -> 0x9938BDF8.toInt()
+            freeLookEnabled -> UiTheme.AMBER_BORDER
+            slice.isGroup -> UiTheme.PURPLE_BORDER
+            binding.isIgnored -> UiTheme.GOLD_BORDER
+            else -> UiTheme.CYAN_BORDER
         }
-        RadialRenderUtils.drawSoftCard(
+        ModernUiRenderer.drawFloatingPanel(
             guiGraphics = guiGraphics,
             x = panelX,
             y = panelY,
-            width = panelW,
-            height = panelH,
-            fillColor = 0xE60D1320.toInt(),
-            borderColor = panelBorderColor
+            w = panelW,
+            h = panelH,
+            radius = UiTheme.RADIUS_PANEL,
+            fillColor = UiTheme.PANEL_BG,
+            borderColor = panelBorderColor,
+            shadowSpread = 8f,
+            shadowAlpha = 0.38f,
+            topHighlight = true
         )
 
         val tx = panelX + pad
@@ -2030,10 +3928,21 @@ class RadialKeybindScreen(
             Component.translatable("easykeybind.radial.details_title").string,
             innerW
         )
-        val headerColor = if (freeLookEnabled) 0xFFFDBA74.toInt() else 0xFF7DD3FC.toInt()
-        guiGraphics.drawString(font, Component.literal(headerTitle).withStyle(ChatFormatting.BOLD), tx, ty, headerColor, true)
+        val headerColor = when {
+            freeLookEnabled -> UiTheme.AMBER_TEXT
+            slice.isGroup -> UiTheme.PURPLE_TEXT
+            else -> UiTheme.CYAN_TEXT
+        }
+        guiGraphics.drawString(font, Component.literal(headerTitle).withStyle(ChatFormatting.BOLD), tx, ty, headerColor, false)
         ty += 11
-        guiGraphics.fill(tx, ty, tx + innerW, ty + 1, if (freeLookEnabled) 0x55FB923C else 0xFF243044.toInt())
+        guiGraphics.fill(
+            tx, ty, tx + innerW, ty + 1,
+            when {
+                freeLookEnabled -> ModernUiRenderer.withAlpha(UiTheme.AMBER_ACCENT, 0.35f)
+                slice.isGroup -> ModernUiRenderer.withAlpha(UiTheme.PURPLE_BRIGHT, 0.35f)
+                else -> UiTheme.DIVIDER
+            }
+        )
         ty += 5
 
         fun drawDetailLine(text: String, color: Int) {
@@ -2048,10 +3957,30 @@ class RadialKeybindScreen(
         }
 
         drawDetailLine(modLine, 0xFFE2E8F0.toInt())
-        drawDetailLine(catLine, 0xFFCBD5E1.toInt())
+        if (!slice.isGroup) {
+            drawDetailLine(catLine, 0xFFCBD5E1.toInt())
+        }
         drawDetailLine(defLine, if (binding.isDefault) 0xFF34D399.toInt() else 0xFFFBBF24.toInt())
-        if (binding.isIgnored) {
-            drawDetailLine(Component.translatable("easykeybind.radial.detail.ignored_status").string, 0xFFFBBF24.toInt())
+        if (!slice.isGroup && binding.isIgnored) {
+            val timingName = Component.translatable(binding.ignoreTiming.translationKey).string
+            drawDetailLine(
+                "${Component.translatable("easykeybind.radial.detail.ignored_status").string} ($timingName)",
+                0xFFFBBF24.toInt()
+            )
+        }
+
+        if (maxGroupMembersToShow > 0 && ty + lineStep * 2 <= bottomLimit) {
+            ty += 3
+            drawDetailLine(
+                Component.translatable("easykeybind.radial.detail.group_members", slice.members.size).string,
+                UiTheme.PURPLE_TEXT
+            )
+            for (idx in 0 until maxGroupMembersToShow) {
+                val member = slice.members[idx]
+                val actionLabel = Component.translatable(member.id).string
+                val lineColor = if (idx == 0) UiTheme.TEXT_PRIMARY else 0xFFD8D4EA.toInt()
+                drawDetailLine("${idx + 1}. $actionLabel (${member.modDisplayName})", lineColor)
+            }
         }
 
         // Dedicated Command Description section when mod provides a lang description key
@@ -2083,6 +4012,150 @@ class RadialKeybindScreen(
         guiGraphics.pose().popPose()
     }
 
+    private fun renderCenterIgnoredDetailsPanel(
+        guiGraphics: GuiGraphics,
+        ignoredBindings: List<KeyBindingSnapshot>,
+        curOuterRadius: Float,
+        topCard: CardBounds,
+        isSatelliteCenter: Boolean,
+        freeLookEnabled: Boolean
+    ) {
+        val gapToRadial = if (width < 540) 8 else 14
+        val radialLeftEdge = (radialCenterX - curOuterRadius).toInt()
+        val availLeftW = radialLeftEdge - gapToRadial - 8
+        if (availLeftW < 106) return
+
+        val panelW = min(226, availLeftW)
+        val panelX = (radialLeftEdge - gapToRadial - panelW).coerceAtLeast(8)
+        val pad = if (panelW < 150) 7 else 9
+        val innerW = panelW - pad * 2
+        val textScale = if (width < 540 || height < 310) 0.76f else 0.83f
+        val lineStep = if (textScale < 0.8f) 8 else 9
+        val scaledMaxW = (innerW / textScale).toInt().coerceAtLeast(65)
+
+        val overlapsTopCardX = panelX < topCard.x + topCard.width + 4
+        val minTopY = if (overlapsTopCardX) topCard.y + topCard.height + 6 else 8
+        val maxPanelH = (height - minTopY - 8).coerceAtLeast(60)
+
+        val hintKey = when {
+            freeLookEnabled -> "easykeybind.radial.trigger_ignored_free_look_hint"
+            isSatelliteCenter -> "easykeybind.radial.trigger_ignored_chord_hint"
+            else -> "easykeybind.radial.trigger_ignored_subtitle"
+        }
+        val hintLines = font.split(Component.translatable(hintKey), scaledMaxW)
+
+        val headerAreaH = pad * 2 + 16
+        val hintAreaH = hintLines.size * lineStep + 4
+        val maxItemsToShow = ((maxPanelH - headerAreaH - hintAreaH) / lineStep).coerceIn(1, ignoredBindings.size)
+        val hasOverflow = ignoredBindings.size > maxItemsToShow
+        val shownItems = if (hasOverflow && maxItemsToShow > 1) maxItemsToShow - 1 else maxItemsToShow
+        val totalLinesH = hintAreaH + shownItems * lineStep + (if (hasOverflow) lineStep else 0)
+        val panelH = min(maxPanelH, headerAreaH + totalLinesH)
+        val panelY = max(minTopY, (radialCenterY - panelH * 0.5f).toInt())
+            .coerceAtMost((height - panelH - 8).coerceAtLeast(minTopY))
+
+        guiGraphics.flush()
+        guiGraphics.pose().pushPose()
+        guiGraphics.pose().translate(0.0f, 0.0f, 200.0f)
+
+        val panelBorderColor = if (freeLookEnabled) UiTheme.AMBER_BORDER else UiTheme.GOLD_BORDER
+        ModernUiRenderer.drawFloatingPanel(
+            guiGraphics = guiGraphics,
+            x = panelX,
+            y = panelY,
+            w = panelW,
+            h = panelH,
+            radius = UiTheme.RADIUS_PANEL,
+            fillColor = UiTheme.PANEL_BG,
+            borderColor = panelBorderColor,
+            shadowSpread = 8f,
+            shadowAlpha = 0.38f,
+            topHighlight = true
+        )
+
+        val tx = panelX + pad
+        var ty = panelY + pad
+        val bottomLimit = panelY + panelH - pad
+
+        val titleKey = if (isSatelliteCenter) {
+            "easykeybind.radial.trigger_ignored_chords_title"
+        } else {
+            "easykeybind.radial.trigger_ignored_title"
+        }
+        val headerTitle = RadialRenderUtils.ellipsize(
+            font,
+            Component.translatable(titleKey, ignoredBindings.size).string,
+            innerW
+        )
+        guiGraphics.drawString(
+            font,
+            Component.literal(headerTitle).withStyle(ChatFormatting.BOLD),
+            tx,
+            ty,
+            if (freeLookEnabled) UiTheme.AMBER_TEXT else UiTheme.GOLD_TEXT,
+            false
+        )
+        ty += 11
+        guiGraphics.fill(
+            tx,
+            ty,
+            tx + innerW,
+            ty + 1,
+            ModernUiRenderer.withAlpha(if (freeLookEnabled) UiTheme.AMBER_ACCENT else UiTheme.GOLD_ACCENT, 0.40f)
+        )
+        ty += 5
+
+        fun drawDetailLine(text: String, color: Int) {
+            if (ty + lineStep > bottomLimit) return
+            val clipped = RadialRenderUtils.ellipsize(font, text, scaledMaxW)
+            guiGraphics.pose().pushPose()
+            guiGraphics.pose().translate(tx.toFloat(), ty.toFloat(), 0f)
+            guiGraphics.pose().scale(textScale, textScale, 1f)
+            guiGraphics.drawString(font, clipped, 0, 0, color, false)
+            guiGraphics.pose().popPose()
+            ty += lineStep
+        }
+
+        for (line in hintLines) {
+            if (ty + lineStep > bottomLimit) break
+            guiGraphics.pose().pushPose()
+            guiGraphics.pose().translate(tx.toFloat(), ty.toFloat(), 0f)
+            guiGraphics.pose().scale(textScale, textScale, 1f)
+            guiGraphics.drawString(font, line, 0, 0, 0xFFB8C4D4.toInt(), false)
+            guiGraphics.pose().popPose()
+            ty += lineStep
+        }
+        ty += 3
+
+        for (idx in 0 until shownItems) {
+            val b = ignoredBindings[idx]
+            val actionLabel = Component.translatable(b.id).string
+            val timingName = Component.translatable(b.ignoreTiming.translationKey).string
+            val lineText = if (isSatelliteCenter) {
+                val secLabel = if (b.key.type == KeyInputType.MOUSE) {
+                    KeyboardKeyInfoResolver.compactMouseLabel(b.key.value, b.key.displayLabel)
+                } else {
+                    b.key.displayLabel.ifBlank { "?" }
+                }
+                "[+ $secLabel] $actionLabel ($timingName)"
+            } else {
+                "• $actionLabel (${b.modDisplayName} • $timingName)"
+            }
+            drawDetailLine(lineText, if (idx == 0) UiTheme.GOLD_TEXT else 0xFFE2E8F0.toInt())
+        }
+
+        if (hasOverflow) {
+            val remaining = ignoredBindings.size - shownItems
+            drawDetailLine(
+                Component.translatable("easykeybind.manager.tooltip.more", remaining).string,
+                UiTheme.TEXT_MUTED
+            )
+        }
+
+        guiGraphics.flush()
+        guiGraphics.pose().popPose()
+    }
+
     private fun findDescriptionLangKey(keyId: String): String? {
         val candidates = listOf(
             "$keyId.desc",
@@ -2105,16 +4178,309 @@ class RadialKeybindScreen(
 
     private fun onRememberChoiceToggled() {
         val nowEnabled = bridge.toggleRememberChoice()
-        val resolvedIndex = RememberChoiceTracker.resolveInitialRememberedIndex(
-            rememberChoiceEnabled = nowEnabled,
-            rememberedIndex = bridge.getRememberedSliceIndex(conflictedKey, slices.size),
-            sliceCount = slices.size
-        )
-        hasRememberedPreselection = resolvedIndex != null
-        if (!hasMouseMovedSinceOpen && !hasScrolledInCombat) {
-            hasExplicitSelection = resolvedIndex != null
-            combatSelectedIndex = resolvedIndex ?: 0
+        val resolvedUnifiedIndex = if (!isDefaultLookupMode && !isForcedInspectMode && !isPreviewMode) {
+            RememberChoiceTracker.resolveRememberedTargetIndex(
+                rememberChoiceEnabled = nowEnabled,
+                rememberedChoiceId = bridge.getRememberedChoice(mainOrderTriggerKey()),
+                targets = buildScrollTargets()
+            )
+        } else {
+            null
         }
+        hasRememberedPreselection = resolvedUnifiedIndex != null
+        if (!hasMouseMovedSinceOpen && !hasScrolledInCombat) {
+            hasExplicitSelection = resolvedUnifiedIndex != null
+            combatSelectedIndex = resolvedUnifiedIndex ?: 0
+        }
+    }
+
+    private fun matchesActiveModifierSnapshot(binding: KeyBindingSnapshot): Boolean {
+        if (binding.key.isUnknown ||
+            binding.key.type != conflictedKey.type ||
+            binding.key.value != conflictedKey.value
+        ) {
+            return false
+        }
+        val custom = conflictedCustomModifier?.takeUnless { it.isUnknown }
+        return if (custom != null) {
+            binding.customModifier != null &&
+                !binding.customModifier.isUnknown &&
+                binding.customModifier.type == custom.type &&
+                binding.customModifier.value == custom.value
+        } else {
+            !binding.hasCustomModifier && binding.modifier == conflictedModifier
+        }
+    }
+
+    private fun onSmartRulesToggled() {
+        bridge.toggleSmartRulesEnabled()
+        refreshRadialEntries()
+    }
+
+    private fun toggleLayoutEditMode() {
+        isLayoutEditMode = !isLayoutEditMode
+        activeSliceDrag = null
+        syncMouseGrabState()
+    }
+
+    private fun onIgnoredFilterToggled() {
+        showIgnoredOnly = !showIgnoredOnly
+        activeSliceDrag = null
+        refreshRadialEntries()
+        syncMouseGrabState()
+    }
+
+    private fun openGroupEditor(entry: RadialEntry) {
+        val triggerKey = mainOrderTriggerKey()
+        val availableSiblings = activeEntries
+            .filter { !it.isGroup && it.entryId != entry.entryId }
+            .map { it.primaryBinding }
+        val keyLabel = buildString {
+            val custom = conflictedCustomModifier?.takeUnless { it.isUnknown }
+            if (custom != null) {
+                append(custom.displayLabel.ifBlank { "?" })
+                append(" + ")
+            } else if (conflictedModifier != KeyModifierType.NONE) {
+                append(conflictedModifier.shortLabel)
+                append(" + ")
+            }
+            append(formatTriggerKeyHintLabel())
+        }
+        contextMenu = null
+        ignoredTriggersOverlay = null
+        activeSliceDrag = null
+        groupEditorOverlay = GroupEditorOverlay(
+            entry = entry,
+            availableSiblings = availableSiblings,
+            keyLabel = keyLabel,
+            screenWidth = width,
+            screenHeight = height,
+            onSave = { groupId, groupName, orderedMemberIds, suppressedAutoSignatures ->
+                if (entry.entryId != groupId) {
+                    val oldGroupRuleKey = KeybindConfigStore.groupSmartRuleKey(entry.entryId)
+                    val newGroupRuleKey = KeybindConfigStore.groupSmartRuleKey(groupId)
+                    val existingRule = bridge.getSmartRule(oldGroupRuleKey)
+                    if (existingRule != null) {
+                        if (bridge.getSmartRule(newGroupRuleKey) == null) {
+                            bridge.setSmartRule(newGroupRuleKey, existingRule)
+                        }
+                        bridge.setSmartRule(oldGroupRuleKey, null)
+                    }
+                    val existingOrder = bridge.getCustomSliceOrder(triggerKey)
+                    if (existingOrder.isNotEmpty()) {
+                        val memberSet = orderedMemberIds.toSet()
+                        val updatedOrder = existingOrder.mapNotNull { id ->
+                            when {
+                                id == entry.entryId -> groupId
+                                id in memberSet -> null
+                                else -> id
+                            }
+                        }.distinct()
+                        bridge.setCustomSliceOrder(triggerKey, updatedOrder)
+                    }
+                }
+                bridge.saveOrUpdateCustomGroup(
+                    triggerKey = triggerKey,
+                    group = ActionGroupDefinition(
+                        id = groupId,
+                        name = groupName,
+                        actionIds = orderedMemberIds
+                    ),
+                    suppressAutoSignatures = suppressedAutoSignatures
+                )
+                groupEditorOverlay = null
+                refreshRadialEntries()
+                syncMouseGrabState()
+            },
+            onUngroupAll = { _ ->
+                bridge.ungroupRadialEntry(triggerKey, entry)
+                groupEditorOverlay = null
+                refreshRadialEntries()
+                syncMouseGrabState()
+            },
+            onClose = {
+                groupEditorOverlay = null
+                syncMouseGrabState()
+            },
+            font = font
+        )
+        syncMouseGrabState()
+    }
+
+    private fun finishSliceDrag(mouseX: Double, mouseY: Double) {
+        val drag = activeSliceDrag ?: return
+        activeSliceDrag = null
+        if (!drag.hasDragged && hypot(mouseX - drag.startX, mouseY - drag.startY) <= 4.0) {
+            if (!drag.isSatellite && !isDefaultLookupMode && drag.sourceIndex in activeEntries.indices) {
+                val tappedEntry = activeEntries[drag.sourceIndex]
+                if (tappedEntry.isGroup) {
+                    openGroupEditor(tappedEntry)
+                }
+            }
+            return
+        }
+        if (!drag.isSatellite) {
+            if (slices.size <= 1) return
+            val targetIdx = RadialGeometry.hitTestSlice(
+                centerX = radialCenterX.toDouble(),
+                centerY = radialCenterY.toDouble(),
+                innerRadius = innerRadius.toDouble(),
+                outerRadius = (outerRadius * 1.18f).toDouble(),
+                sliceCount = slices.size,
+                mouseX = mouseX,
+                mouseY = mouseY
+            )
+            if (targetIdx !in activeEntries.indices || targetIdx == drag.sourceIndex || drag.sourceIndex !in activeEntries.indices) {
+                return
+            }
+            val sourceEntry = activeEntries[drag.sourceIndex]
+            val targetEntry = activeEntries[targetIdx]
+            val triggerKey = mainOrderTriggerKey()
+            val heldMs = if (drag.hoverTargetIndex == targetIdx && drag.hoverStartedAtMs > 0L) {
+                (System.currentTimeMillis() - drag.hoverStartedAtMs).coerceAtLeast(0L)
+            } else {
+                0L
+            }
+            if (!isDefaultLookupMode && heldMs >= HOLD_TO_GROUP_MS) {
+                val mergedGroup = bridge.mergeRadialEntriesIntoGroup(
+                    triggerKey = triggerKey,
+                    sourceEntry = sourceEntry,
+                    targetEntry = targetEntry,
+                    visibleEntryIds = activeEntries.map { it.entryId }
+                )
+                refreshRadialEntries()
+                val newIdx = if (mergedGroup != null) {
+                    slices.indexOfFirst { it.entryId == mergedGroup.id }
+                } else {
+                    -1
+                }
+                val resolvedIdx = if (newIdx >= 0) {
+                    newIdx
+                } else {
+                    targetIdx.coerceIn(0, (slices.size - 1).coerceAtLeast(0))
+                }
+                lastRenderedMainHoverIndex = resolvedIdx
+                combatSelectedIndex = resolvedIdx.coerceIn(0, (totalSelectableCount() - 1).coerceAtLeast(0))
+            } else {
+                val visibleIds = activeEntries.map { it.entryId }
+                val updatedOrder = RadialSliceOrderHelper.swapInOrder(
+                    existingOrder = bridge.getCustomSliceOrder(triggerKey),
+                    visibleIds = visibleIds,
+                    idA = sourceEntry.entryId,
+                    idB = targetEntry.entryId
+                )
+                bridge.setCustomSliceOrder(triggerKey, updatedOrder)
+                activeEntries[drag.sourceIndex] = targetEntry
+                activeEntries[targetIdx] = sourceEntry
+                activeBindings = activeEntries.flatMap { it.members }.toMutableList()
+                slices = RadialGeometry.buildGroupedSlices(activeEntries)
+                lastRenderedMainHoverIndex = targetIdx
+                combatSelectedIndex = targetIdx.coerceIn(0, (totalSelectableCount() - 1).coerceAtLeast(0))
+            }
+        } else {
+            if (!hasSatellite || satelliteSlices.size <= 1) return
+            val targetIdx = RadialGeometry.hitTestSlice(
+                centerX = satCenterX.toDouble(),
+                centerY = satCenterY.toDouble(),
+                innerRadius = satInnerRadius.toDouble(),
+                outerRadius = (satOuterRadius * 1.18f).toDouble(),
+                sliceCount = satelliteSlices.size,
+                mouseX = mouseX,
+                mouseY = mouseY
+            )
+            if (targetIdx !in satelliteBindings.indices || targetIdx == drag.sourceIndex || drag.sourceIndex !in satelliteBindings.indices) {
+                return
+            }
+            val sourceBinding = satelliteBindings[drag.sourceIndex]
+            val targetBinding = satelliteBindings[targetIdx]
+            val visibleIds = satelliteBindings.map { it.id }
+            val triggerKey = satelliteOrderTriggerKey()
+            val updatedOrder = RadialSliceOrderHelper.swapInOrder(
+                existingOrder = bridge.getCustomSliceOrder(triggerKey),
+                visibleIds = visibleIds,
+                idA = sourceBinding.id,
+                idB = targetBinding.id
+            )
+            bridge.setCustomSliceOrder(triggerKey, updatedOrder)
+            val mutableSat = satelliteBindings.toMutableList()
+            mutableSat[drag.sourceIndex] = targetBinding
+            mutableSat[targetIdx] = sourceBinding
+            satelliteBindings = mutableSat
+            satelliteSlices = RadialGeometry.buildSlices(satelliteBindings)
+            lastRenderedSatHoverIndex = targetIdx
+        }
+    }
+
+    private fun refreshRadialEntries() {
+        val latestList = bridge.snapshotAllBindings()
+        allBindingsSnapshot = latestList
+        val isScreenOpen = parentScreen != null
+
+        val rawActive = when {
+            showIgnoredOnly -> {
+                if (isDefaultLookupMode) {
+                    latestList.filter { it.id in initialLookupIds && it.isIgnored }
+                } else {
+                    latestList.filter { b ->
+                        b.isIgnored &&
+                            matchesActiveModifierSnapshot(b) &&
+                            (isForcedInspectMode || isPreviewMode || (b.isActiveInCurrentState && ConflictDetector.isContextCompatibleWithScreenState(b, isScreenOpen)))
+                    }
+                }
+            }
+            isDefaultLookupMode -> {
+                latestList.filter { it.id in initialLookupIds }
+            }
+            isForcedInspectMode -> latestList.filter { b ->
+                matchesActiveModifierSnapshot(b)
+            }
+            isPreviewMode -> latestList.filter { b ->
+                !b.isIgnored && matchesActiveModifierSnapshot(b)
+            }
+            else -> {
+                val rawPool = latestList.filter { b ->
+                    !b.isIgnored &&
+                        matchesActiveModifierSnapshot(b) &&
+                        b.isActiveInCurrentState &&
+                        ConflictDetector.isContextCompatibleWithScreenState(b, isScreenOpen)
+                }
+                if (bridge.isSmartRulesEnabled()) {
+                    val hiddenByGroup = bridge.collectHiddenBindingIdsByGroupSmartRules(mainOrderTriggerKey(), rawPool)
+                    rawPool.filter { it.id !in hiddenByGroup && it.matchesSmartRuleInCurrentState }
+                } else {
+                    rawPool
+                }
+            }
+        }
+        activeEntries = resolveMainEntries(rawActive)
+        activeBindings = activeEntries.flatMap { it.members }.toMutableList()
+
+        slices = RadialGeometry.buildGroupedSlices(activeEntries)
+        satelliteBindings = computeSatelliteBindings()
+        satelliteSlices = RadialGeometry.buildSlices(satelliteBindings)
+        recomputeCenterIgnoredBindings()
+        val targets = buildScrollTargets()
+        val total = targets.size
+        if (!hasMouseMovedSinceOpen && !hasScrolledInCombat && !isDefaultLookupMode && !isForcedInspectMode && !isPreviewMode) {
+            val rememberedIdx = RememberChoiceTracker.resolveRememberedTargetIndex(
+                rememberChoiceEnabled = bridge.isRememberChoice(),
+                rememberedChoiceId = bridge.getRememberedChoice(mainOrderTriggerKey()),
+                targets = targets
+            )
+            hasRememberedPreselection = rememberedIdx != null
+            hasExplicitSelection = rememberedIdx != null
+            combatSelectedIndex = rememberedIdx ?: 0
+        } else {
+            combatSelectedIndex = if (total > 0) combatSelectedIndex.coerceIn(0, total - 1) else 0
+        }
+        if (lastRenderedMainHoverIndex !in slices.indices) {
+            lastRenderedMainHoverIndex = -1
+        }
+        if (lastRenderedSatHoverIndex !in satelliteSlices.indices) {
+            lastRenderedSatHoverIndex = -1
+        }
+        recomputeLayout()
+        virtualKeyboard?.refreshFromPlatform()
     }
 
     override fun mouseMoved(mouseX: Double, mouseY: Double) {
@@ -2125,6 +4491,25 @@ class RadialKeybindScreen(
             hasMouseMovedSinceOpen = true
         }
         super.mouseMoved(mouseX, mouseY)
+    }
+
+    override fun mouseDragged(mouseX: Double, mouseY: Double, button: Int, dragX: Double, dragY: Double): Boolean {
+        val activeThemeModal = themeOverlay
+        if (activeThemeModal != null) {
+            return activeThemeModal.mouseDragged(mouseX, mouseY, button)
+        }
+        if (button == GLFW.GLFW_MOUSE_BUTTON_LEFT) {
+            activeSliceDrag?.let { drag ->
+                hasMouseMovedSinceOpen = true
+                drag.currentX = mouseX
+                drag.currentY = mouseY
+                if (!drag.hasDragged && hypot(mouseX - drag.startX, mouseY - drag.startY) > 4.0) {
+                    drag.hasDragged = true
+                }
+                return true
+            }
+        }
+        return super.mouseDragged(mouseX, mouseY, button, dragX, dragY)
     }
 
     override fun mouseClicked(mouseX: Double, mouseY: Double, button: Int): Boolean {
@@ -2139,6 +4524,24 @@ class RadialKeybindScreen(
     }
 
     private fun handleMouseClickedInternal(mouseX: Double, mouseY: Double, button: Int): Boolean {
+        val activeThemeModal = themeOverlay
+        if (activeThemeModal != null) {
+            mouseHoldTracker.markUiConsumedPress(button)
+            return activeThemeModal.mouseClicked(mouseX, mouseY, button)
+        }
+
+        val groupEditor = groupEditorOverlay
+        if (groupEditor != null) {
+            mouseHoldTracker.markUiConsumedPress(button)
+            if (groupEditor.isMouseOver(mouseX, mouseY)) {
+                return groupEditor.handleClick(mouseX, mouseY, button)
+            } else {
+                groupEditorOverlay = null
+                syncMouseGrabState()
+                return true
+            }
+        }
+
         val ignoredPanel = ignoredTriggersOverlay
         if (ignoredPanel != null) {
             if (ignoredPanel.isMouseOver(mouseX, mouseY)) {
@@ -2156,6 +4559,23 @@ class RadialKeybindScreen(
                     if (rememberToggleRect?.contains(mouseX, mouseY) == true) {
                         onRememberChoiceToggled()
                         syncMouseGrabState()
+                        return true
+                    }
+                    if (smartRulesToggleRect?.contains(mouseX, mouseY) == true) {
+                        onSmartRulesToggled()
+                        syncMouseGrabState()
+                        return true
+                    }
+                    if (editLayoutToggleRect?.contains(mouseX, mouseY) == true) {
+                        toggleLayoutEditMode()
+                        return true
+                    }
+                    if (themesToggleRect?.contains(mouseX, mouseY) == true) {
+                        openThemeOverlay()
+                        return true
+                    }
+                    if (ignoredToggleRect?.contains(mouseX, mouseY) == true) {
+                        onIgnoredFilterToggled()
                         return true
                     }
                     val keyboard = virtualKeyboard
@@ -2177,9 +4597,80 @@ class RadialKeybindScreen(
         if (menu != null) {
             if (menu.isMouseOver(mouseX, mouseY)) {
                 mouseHoldTracker.markUiConsumedPress(button)
-                val action = menu.handleClick(mouseX, mouseY, button)
-                if (action != null) {
-                    executeContextAction(menu.binding, action, menu.quickPlan)
+                when (val clickResult = menu.handleClickResult(mouseX, mouseY, button)) {
+                    is ContextMenuClickResult.Basic -> {
+                        executeContextAction(clickResult.binding, clickResult.action, menu.quickPlan)
+                    }
+                    is ContextMenuClickResult.IgnoreWithTiming -> {
+                        bridge.setIgnoredWithTiming(clickResult.binding.id, true, clickResult.timing)
+                        contextMenu = null
+                        val remove = clickResult.applyIgnore && !showIgnoredOnly && !isDefaultLookupMode && !isForcedInspectMode && !isPreviewMode
+                        refreshBindingsAfterEdit(clickResult.binding.id, removeIfResolved = remove)
+                        syncMouseGrabState()
+                    }
+                    is ContextMenuClickResult.SetContextOverride -> {
+                        bridge.setContextOverride(clickResult.binding.id, clickResult.mode)
+                        contextMenu = null
+                        val updatedSnapshot = bridge.snapshotAllBindings().firstOrNull { it.id == clickResult.binding.id }
+                        val resolvedByContext = !showIgnoredOnly &&
+                            !isDefaultLookupMode &&
+                            !isForcedInspectMode &&
+                            !isPreviewMode &&
+                            updatedSnapshot != null &&
+                            !updatedSnapshot.isActiveInCurrentState
+                        refreshBindingsAfterEdit(clickResult.binding.id, removeIfResolved = resolvedByContext)
+                        syncMouseGrabState()
+                    }
+                    is ContextMenuClickResult.OpenSmartRuleForTarget -> {
+                        bridge.setSmartRulesEnabled(true)
+                        val capturedContext = bridge.getCurrentRuleContext()
+                        contextMenu = null
+                        val targetSlice = clickResult.groupSlice
+                        val targetGroupDisplayName = if (clickResult.isGroupTarget) {
+                            formatSliceDisplayTitle(targetSlice)
+                        } else {
+                            ""
+                        }
+                        openingChildSmartRulesScreen = true
+                        Minecraft.getInstance().setScreen(
+                            SmartVisibilityRulesScreen(
+                                binding = clickResult.binding,
+                                bridge = bridge,
+                                parentScreen = this,
+                                initialRuleContext = capturedContext,
+                                ruleKeyOverride = clickResult.ruleKey,
+                                groupMembers = if (clickResult.isGroupTarget) targetSlice.members else emptyList(),
+                                groupDisplayName = targetGroupDisplayName,
+                                onSaved = {
+                                    if (clickResult.isGroupTarget) {
+                                        refreshRadialEntries()
+                                        val minNeeded = if (isDefaultLookupMode || isForcedInspectMode || isPreviewMode) 1 else 2
+                                        if (!showIgnoredOnly &&
+                                            activeBindings.size < minNeeded &&
+                                            virtualKeyboard == null &&
+                                            !isLayoutEditMode &&
+                                            groupEditorOverlay == null
+                                        ) {
+                                            closeAndRestoreScreen()
+                                        } else {
+                                            syncMouseGrabState()
+                                        }
+                                    } else {
+                                        val updatedSnapshot = bridge.snapshotAllBindings().firstOrNull { it.id == clickResult.binding.id }
+                                        val resolvedByRule = !showIgnoredOnly &&
+                                            !isDefaultLookupMode &&
+                                            !isForcedInspectMode &&
+                                            !isPreviewMode &&
+                                            updatedSnapshot != null &&
+                                            !updatedSnapshot.matchesSmartRuleInCurrentState
+                                        refreshBindingsAfterEdit(clickResult.binding.id, removeIfResolved = resolvedByRule)
+                                        syncMouseGrabState()
+                                    }
+                                }
+                            )
+                        )
+                    }
+                    null -> Unit
                 }
                 return true
             } else {
@@ -2194,6 +4685,23 @@ class RadialKeybindScreen(
                     if (rememberToggleRect?.contains(mouseX, mouseY) == true) {
                         onRememberChoiceToggled()
                         syncMouseGrabState()
+                        return true
+                    }
+                    if (smartRulesToggleRect?.contains(mouseX, mouseY) == true) {
+                        onSmartRulesToggled()
+                        syncMouseGrabState()
+                        return true
+                    }
+                    if (editLayoutToggleRect?.contains(mouseX, mouseY) == true) {
+                        toggleLayoutEditMode()
+                        return true
+                    }
+                    if (themesToggleRect?.contains(mouseX, mouseY) == true) {
+                        openThemeOverlay()
+                        return true
+                    }
+                    if (ignoredToggleRect?.contains(mouseX, mouseY) == true) {
+                        onIgnoredFilterToggled()
                         return true
                     }
                     val keyboard = virtualKeyboard
@@ -2217,17 +4725,15 @@ class RadialKeybindScreen(
                 return false
             }
             if (button == GLFW.GLFW_MOUSE_BUTTON_MIDDLE && (hasScrolledInCombat || hasRememberedPreselection)) {
-                val chosenPair = resolveUnifiedSlice(combatSelectedIndex)
-                if (chosenPair != null) {
-                    val (isSat, chosen) = chosenPair
-                    if (isSat) confirmSatelliteSelection(chosen) else confirmSelection(chosen)
+                val target = resolveUnifiedTarget(combatSelectedIndex)
+                if (target != null && confirmScrollTarget(target)) {
                     return true
                 }
             }
             return true
         }
 
-        // Top-right toggle buttons (Free Look & Remember Choice)
+        // Top-right toggle buttons (Smart Rules, Free Look, Edit Layout, Remember Choice, Themes, Ignored)
         if (button == 0 && combatToggleRect?.contains(mouseX, mouseY) == true) {
             mouseHoldTracker.markUiConsumedPress(button)
             bridge.toggleCombatScrollMode()
@@ -2240,6 +4746,27 @@ class RadialKeybindScreen(
             syncMouseGrabState()
             return true
         }
+        if (button == 0 && smartRulesToggleRect?.contains(mouseX, mouseY) == true) {
+            mouseHoldTracker.markUiConsumedPress(button)
+            onSmartRulesToggled()
+            syncMouseGrabState()
+            return true
+        }
+        if (button == 0 && editLayoutToggleRect?.contains(mouseX, mouseY) == true) {
+            mouseHoldTracker.markUiConsumedPress(button)
+            toggleLayoutEditMode()
+            return true
+        }
+        if (button == 0 && themesToggleRect?.contains(mouseX, mouseY) == true) {
+            mouseHoldTracker.markUiConsumedPress(button)
+            openThemeOverlay()
+            return true
+        }
+        if (button == 0 && ignoredToggleRect?.contains(mouseX, mouseY) == true) {
+            mouseHoldTracker.markUiConsumedPress(button)
+            onIgnoredFilterToggled()
+            return true
+        }
 
         val keyboard = virtualKeyboard
         if (keyboard != null && keyboard.isMouseOver(mouseX, mouseY)) {
@@ -2248,13 +4775,13 @@ class RadialKeybindScreen(
         }
 
         // Middle-click when Free Look is ON in GUI (ungrabbed) or on remembered pre-selected slice confirms active choice
-        if (button == GLFW.GLFW_MOUSE_BUTTON_MIDDLE && totalSelectableCount() > 0 &&
+        if (!isLayoutEditMode &&
+            button == GLFW.GLFW_MOUSE_BUTTON_MIDDLE &&
+            totalSelectableCount() > 0 &&
             ((isCombatScrollActive() && hasScrolledInCombat) || (!hasMouseMovedSinceOpen && hasRememberedPreselection))
         ) {
-            val chosenPair = resolveUnifiedSlice(combatSelectedIndex)
-            if (chosenPair != null) {
-                val (isSat, chosen) = chosenPair
-                if (isSat) confirmSatelliteSelection(chosen) else confirmSelection(chosen)
+            val target = resolveUnifiedTarget(combatSelectedIndex)
+            if (target != null && confirmScrollTarget(target)) {
                 return true
             }
         }
@@ -2284,6 +4811,27 @@ class RadialKeybindScreen(
             -1
         }
 
+        val hitMainCenter = !isDefaultLookupMode &&
+            mainCenterIgnoredBindings.isNotEmpty() &&
+            RadialGeometry.isPointInCenterHub(
+                centerX = radialCenterX.toDouble(),
+                centerY = radialCenterY.toDouble(),
+                innerRadius = innerRadius.toDouble(),
+                mouseX = mouseX,
+                mouseY = mouseY
+            )
+
+        val hitSatCenter = !isDefaultLookupMode &&
+            satActive &&
+            satelliteCenterIgnoredBindings.isNotEmpty() &&
+            RadialGeometry.isPointInCenterHub(
+                centerX = satCenterX.toDouble(),
+                centerY = satCenterY.toDouble(),
+                innerRadius = satInnerRadius.toDouble(),
+                mouseX = mouseX,
+                mouseY = mouseY
+            )
+
         val distFromCenter = hypot(mouseX - radialCenterX, mouseY - radialCenterY)
         val distFromSatCenter = if (satActive) {
             hypot(mouseX - satCenterX, mouseY - satCenterY)
@@ -2291,19 +4839,76 @@ class RadialKeybindScreen(
             Double.MAX_VALUE
         }
 
-        if (!hasMouseMovedSinceOpen && hasRememberedPreselection && totalSelectableCount() > 0 &&
+        if (isLayoutEditMode && button == GLFW.GLFW_MOUSE_BUTTON_LEFT) {
+            if (hitMainIndex in slices.indices) {
+                hasMouseMovedSinceOpen = true
+                activeSliceDrag = SliceDragState(
+                    isSatellite = false,
+                    sourceIndex = hitMainIndex,
+                    binding = slices[hitMainIndex].binding,
+                    entry = activeEntries.getOrNull(hitMainIndex),
+                    startX = mouseX,
+                    startY = mouseY,
+                    currentX = mouseX,
+                    currentY = mouseY
+                )
+                return true
+            } else if (hitSatIndex in satelliteSlices.indices) {
+                hasMouseMovedSinceOpen = true
+                activeSliceDrag = SliceDragState(
+                    isSatellite = true,
+                    sourceIndex = hitSatIndex,
+                    binding = satelliteSlices[hitSatIndex].binding,
+                    entry = null,
+                    startX = mouseX,
+                    startY = mouseY,
+                    currentX = mouseX,
+                    currentY = mouseY
+                )
+                return true
+            }
+            // Do not close radial on accidental outside click while in Edit Layout Mode
+            return true
+        }
+
+        // Explicit Left-Click on center hub runs eligible ignored binds even before mouse movement with Remember Choice: ON
+        if (!isLayoutEditMode && button == GLFW.GLFW_MOUSE_BUTTON_LEFT) {
+            if (hitMainCenter) {
+                confirmMainCenterIgnored()
+                return true
+            }
+            if (hitSatCenter) {
+                confirmSatelliteCenterIgnored()
+                return true
+            }
+        }
+
+        if (!isLayoutEditMode &&
+            !hasMouseMovedSinceOpen &&
+            hasRememberedPreselection &&
+            totalSelectableCount() > 0 &&
             distFromCenter <= outerRadius * 1.4 &&
             hitSatIndex !in satelliteSlices.indices
         ) {
-            val preselectedPair = resolveUnifiedSlice(combatSelectedIndex)
-            if (preselectedPair != null) {
-                val (isSat, preselected) = preselectedPair
+            val preselectedTarget = resolveUnifiedTarget(combatSelectedIndex)
+            if (preselectedTarget != null) {
                 if (button == 0) {
-                    if (isSat) confirmSatelliteSelection(preselected) else confirmSelection(preselected)
-                    return true
+                    if (confirmScrollTarget(preselectedTarget)) {
+                        return true
+                    }
                 } else if (button == 1) {
-                    openContextMenuForSlice(preselected, mouseX.toInt(), mouseY.toInt())
-                    return true
+                    when (preselectedTarget.kind) {
+                        RadialScrollTargetKind.MAIN_SLICE -> slices.getOrNull(preselectedTarget.sliceIndex)?.let { preselected ->
+                            openContextMenuForSlice(preselected, mouseX.toInt(), mouseY.toInt(), isSatellite = false)
+                            return true
+                        }
+                        RadialScrollTargetKind.SATELLITE_SLICE -> satelliteSlices.getOrNull(preselectedTarget.sliceIndex)?.let { preselected ->
+                            openContextMenuForSlice(preselected, mouseX.toInt(), mouseY.toInt(), isSatellite = true)
+                            return true
+                        }
+                        RadialScrollTargetKind.MAIN_CENTER,
+                        RadialScrollTargetKind.SATELLITE_CENTER -> Unit
+                    }
                 }
             }
         }
@@ -2314,7 +4919,7 @@ class RadialKeybindScreen(
                 confirmSelection(clickedSlice)
                 return true
             } else if (button == 1) {
-                openContextMenuForSlice(clickedSlice, mouseX.toInt(), mouseY.toInt())
+                openContextMenuForSlice(clickedSlice, mouseX.toInt(), mouseY.toInt(), isSatellite = false)
                 return true
             }
         } else if (hitSatIndex in satelliteSlices.indices) {
@@ -2323,7 +4928,7 @@ class RadialKeybindScreen(
                 confirmSatelliteSelection(clickedSatSlice)
                 return true
             } else if (button == 1) {
-                openContextMenuForSlice(clickedSatSlice, mouseX.toInt(), mouseY.toInt())
+                openContextMenuForSlice(clickedSatSlice, mouseX.toInt(), mouseY.toInt(), isSatellite = true)
                 return true
             }
         } else if (button == 0 &&
@@ -2340,8 +4945,15 @@ class RadialKeybindScreen(
     }
 
     override fun mouseReleased(mouseX: Double, mouseY: Double, button: Int): Boolean {
+        if (themeOverlay?.mouseReleased(button) == true) {
+            mouseHoldTracker.consumeMouseReleased(button)
+            return true
+        }
         if (isCombatGameplayMouseButton(button)) {
             return false
+        }
+        if (button == GLFW.GLFW_MOUSE_BUTTON_LEFT && activeSliceDrag != null) {
+            finishSliceDrag(mouseX, mouseY)
         }
         if (!mouseHoldTracker.consumeMouseReleased(button)) {
             return false
@@ -2350,6 +4962,14 @@ class RadialKeybindScreen(
     }
 
     override fun mouseScrolled(mouseX: Double, mouseY: Double, scrollX: Double, scrollY: Double): Boolean {
+        val activeThemeModal = themeOverlay
+        if (activeThemeModal != null) {
+            return activeThemeModal.mouseScrolled(mouseX, mouseY, scrollY)
+        }
+        val groupEditor = groupEditorOverlay
+        if (groupEditor != null) {
+            return groupEditor.handleScroll(scrollY)
+        }
         val ignoredPanel = ignoredTriggersOverlay
         if (ignoredPanel != null) {
             return ignoredPanel.handleScroll(scrollY)
@@ -2360,7 +4980,43 @@ class RadialKeybindScreen(
         return super.mouseScrolled(mouseX, mouseY, scrollX, scrollY)
     }
 
+    override fun charTyped(codePoint: Char, modifiers: Int): Boolean {
+        if (themeOverlay?.charTyped(codePoint) == true) {
+            return true
+        }
+        if (groupEditorOverlay?.handleCharTyped(codePoint, modifiers) == true) {
+            return true
+        }
+        return super.charTyped(codePoint, modifiers)
+    }
+
     override fun keyPressed(keyCode: Int, scanCode: Int, modifiers: Int): Boolean {
+        val currentWin = Minecraft.getInstance().window?.window ?: 0L
+        if (KeyConflictResolver.isSystemOrSuperKeyEvent(currentWin, keyCode, GLFW.GLFW_PRESS, modifiers)) {
+            return false
+        }
+        val activeThemeModal = themeOverlay
+        if (activeThemeModal != null) {
+            if (keyCode == GLFW.GLFW_KEY_ESCAPE) {
+                KeyConflictResolver.clearFreshScreenKeyPress()
+            }
+            if (activeThemeModal.keyPressed(keyCode, modifiers)) {
+                return true
+            }
+            return !isMovementKey(keyCode, scanCode)
+        }
+
+        val groupEditor = groupEditorOverlay
+        if (groupEditor != null) {
+            if (keyCode == GLFW.GLFW_KEY_ESCAPE) {
+                KeyConflictResolver.clearFreshScreenKeyPress()
+            }
+            if (groupEditor.handleKeyPressed(keyCode, scanCode, modifiers)) {
+                return true
+            }
+            return !isMovementKey(keyCode, scanCode)
+        }
+
         if (keyCode == GLFW.GLFW_KEY_ESCAPE) {
             KeyConflictResolver.clearFreshScreenKeyPress()
             if (ignoredTriggersOverlay != null) {
@@ -2377,6 +5033,10 @@ class RadialKeybindScreen(
                 virtualKeyboard = null
                 recomputeLayout()
                 syncMouseGrabState()
+                return true
+            }
+            if (isLayoutEditMode) {
+                toggleLayoutEditMode()
                 return true
             }
             onClose()
@@ -2410,16 +5070,54 @@ class RadialKeybindScreen(
         return super.keyReleased(keyCode, scanCode, modifiers)
     }
 
+    override fun removed() {
+        pendingOnCloseIgnoredActions.clear()
+        if (!openingChildSmartRulesScreen) {
+            showIgnoredOnly = false
+        }
+        val bg = backgroundModScreen
+        val handoff = handingOffBackgroundModScreen
+        backgroundModScreen = null
+        backgroundModScreenHoldKey = KeyCode.UNKNOWN
+        backgroundModScreenInitialized = false
+        handingOffBackgroundModScreen = false
+        if (bg != null && !handoff) {
+            runCatching {
+                runBackgroundModScreenAction {
+                    bg.removed()
+                }
+            }
+        }
+        KeyConflictResolver.onRadialScreenRemoved(this)
+        super.removed()
+    }
+
     override fun onClose() {
         closeAndRestoreScreen()
     }
 
     fun closeForExternalDispatch() {
-        closeAndRestoreScreen()
+        closeAndRestoreScreen(runCloseIgnored = false, runSecondaryOnClose = false)
     }
 
-    private fun closeAndRestoreScreen(extraSuppressedKeys: Collection<KeyCode> = emptyList()) {
+    private fun closeAndRestoreScreen(
+        extraSuppressedKeys: Collection<KeyCode> = emptyList(),
+        runCloseIgnored: Boolean = true,
+        deferBackgroundFocusHandoff: Boolean = false,
+        suppressedExcludedIds: Set<String> = emptySet(),
+        runSecondaryOnClose: Boolean = true
+    ): PendingBackgroundHandoff? {
+        openingChildSmartRulesScreen = false
+        showIgnoredOnly = false
+        themeOverlay?.mouseReleased(GLFW.GLFW_MOUSE_BUTTON_LEFT)
+        val queuedSecondaryOnClose = if (runSecondaryOnClose && pendingOnCloseIgnoredActions.isNotEmpty()) {
+            ArrayList(pendingOnCloseIgnoredActions).also { pendingOnCloseIgnoredActions.clear() }
+        } else {
+            pendingOnCloseIgnoredActions.clear()
+            emptyList()
+        }
         val mc = Minecraft.getInstance()
+        val window = mc.window?.window ?: 0L
         val physicallyDown = detectCurrentlyPressedMouseButtons()
         mouseHoldTracker.pruneReleasedButtons(physicallyDown)
         val excludedTrigger = conflictedKey.takeIf { it.type == KeyInputType.MOUSE }?.value
@@ -2449,24 +5147,205 @@ class RadialKeybindScreen(
             listOf(conflictedKey) + extraSuppressedKeys
         }
         val parent = parentScreen
-        KeyConflictResolver.runWithCloseTransitionSuppression(suppressedKeys) {
+        val bg = backgroundModScreen
+        val bgHoldKey = backgroundModScreenHoldKey
+        val shouldKeepBgAlive = if (bg != null && runCloseIgnored) {
             if (parent != null) {
-                KeyConflictResolver.schedulePostCloseHeldMouseResync(preservedButtons)
-                this.removed()
-                (mc as MinecraftAccessor).`easykeybind$setScreenField`(parent)
-                restoreInitialMousePosition(parent)
-                KeyConflictResolver.restoreHeldMouseButtons(preservedButtons, allowWhenScreenOpen = true)
-                KeyConflictResolver.clearPostCloseHeldMouseResync()
+                true
             } else {
-                KeyConflictResolver.resyncMovementKeys()
-                KeyConflictResolver.schedulePostCloseHeldMouseResync(preservedButtons)
-                mc.setScreen(null)
-                mc.mouseHandler.grabMouse()
-                KeyConflictResolver.resyncMovementKeys()
-                KeyConflictResolver.restoreHeldMouseButtons(preservedButtons, allowWhenScreenOpen = false)
-                KeyConflictResolver.schedulePostCloseMovementResync()
+                !bgHoldKey.isUnknown &&
+                    window != 0L &&
+                    KeyConflictResolver.isWindowActiveAndFocused(mc) &&
+                    KeyConflictResolver.isInputKeyPhysicallyDown(window, KeyConflictResolver.bridge.toInputKey(bgHoldKey))
+            }
+        } else {
+            false
+        }
+
+        backgroundModScreen = null
+        backgroundModScreenHoldKey = KeyCode.UNKNOWN
+        backgroundModScreenInitialized = false
+        if (bg != null && !shouldKeepBgAlive) {
+            runCatching {
+                runBackgroundModScreenAction {
+                    bg.removed()
+                }
             }
         }
+
+        val pendingHandoff = if (bg != null && shouldKeepBgAlive) {
+            PendingBackgroundHandoff(bg, bgHoldKey, parent)
+        } else {
+            null
+        }
+        val canDirectHandoffWithoutScreenClear = pendingHandoff != null &&
+            !deferBackgroundFocusHandoff &&
+            parent == null &&
+            onCloseIgnoredBindings.isEmpty() &&
+            queuedSecondaryOnClose.isEmpty()
+
+        val ignoredOnCloseIds = if (runCloseIgnored) {
+            onCloseIgnoredBindings.map { it.id }.toSet()
+        } else {
+            emptySet()
+        }
+
+        isClosingRadial = true
+        try {
+            KeyConflictResolver.runWithCloseTransitionSuppression(suppressedKeys) {
+                KeyConflictResolver.suppressOtherMappingsOnKeyUntilRelease(
+                    triggerKey = conflictedKey,
+                    allowedMappingIds = suppressedExcludedIds + ignoredOnCloseIds
+                )
+                if (parent != null) {
+                    KeyConflictResolver.schedulePostCloseHeldMouseResync(preservedButtons)
+                    this.removed()
+                    (mc as MinecraftAccessor).`easykeybind$setScreenField`(parent)
+                    restoreInitialMousePosition(parent)
+                    KeyConflictResolver.restoreHeldMouseButtons(preservedButtons, allowWhenScreenOpen = true)
+                    KeyConflictResolver.clearPostCloseHeldMouseResync()
+                    KeyConflictResolver.resyncSecondaryHeldKeysAfterClose(suppressedKeys)
+                } else if (canDirectHandoffWithoutScreenClear) {
+                    KeyConflictResolver.resyncMovementKeys()
+                    KeyConflictResolver.schedulePostCloseHeldMouseResync(preservedButtons)
+                    handingOffBackgroundModScreen = true
+                    this.removed()
+                    BufferUploader.reset()
+                    mc.mouseHandler.releaseMouse()
+                    (mc as MinecraftAccessor).`easykeybind$setScreenField`(pendingHandoff!!.screen)
+                    KeyConflictResolver.restoreHeldMouseButtons(preservedButtons, allowWhenScreenOpen = true)
+                    KeyConflictResolver.clearPostCloseHeldMouseResync()
+                    KeyConflictResolver.resyncSecondaryHeldKeysAfterClose(suppressedKeys)
+                    if (!pendingHandoff.holdKey.isUnknown) {
+                        KeyConflictResolver.markSuppressRadialUntilRelease(pendingHandoff.holdKey)
+                        KeyConflictResolver.markKeyTriggeredCooldownAndSuppressRepeat(
+                            keyCode = pendingHandoff.holdKey,
+                            suppressRepeat = true,
+                            applyCooldown = true
+                        )
+                    }
+                } else {
+                    KeyConflictResolver.resyncMovementKeys()
+                    KeyConflictResolver.schedulePostCloseHeldMouseResync(preservedButtons)
+                    mc.setScreen(null)
+                    mc.mouseHandler.grabMouse()
+                    KeyConflictResolver.resyncMovementKeys()
+                    KeyConflictResolver.restoreHeldMouseButtons(preservedButtons, allowWhenScreenOpen = false)
+                    KeyConflictResolver.resyncSecondaryHeldKeysAfterClose(suppressedKeys)
+                    KeyConflictResolver.schedulePostCloseMovementResync()
+                }
+            }
+        } finally {
+            isClosingRadial = false
+        }
+
+        if (runCloseIgnored && onCloseIgnoredBindings.isNotEmpty()) {
+            SimulatedKeyDispatcher.triggerIgnoredBindings(
+                ignoredBindings = onCloseIgnoredBindings,
+                physicalKey = conflictedKey,
+                scanCode = pressedScanCode,
+                modifiers = pressedModifiers,
+                parentScreen = parent,
+                allowHold = true
+            )
+            if (mc.screen != null && mc.screen !== parent) {
+                KeyConflictResolver.markSuppressRadialUntilRelease(conflictedKey)
+                KeyConflictResolver.markKeyTriggeredCooldownAndSuppressRepeat(
+                    keyCode = conflictedKey,
+                    suppressRepeat = true,
+                    applyCooldown = true
+                )
+            }
+        }
+
+        if (queuedSecondaryOnClose.isNotEmpty()) {
+            val groupedByKey = LinkedHashMap<KeyCode, MutableList<PendingOnCloseIgnoredAction>>()
+            for (action in queuedSecondaryOnClose) {
+                groupedByKey.getOrPut(action.physicalKey) { ArrayList() }.add(action)
+            }
+            for ((secKey, actions) in groupedByKey) {
+                val stillPhysicallyDown = bridge.isKeyCodePhysicallyDown(secKey)
+                val first = actions.first()
+                SimulatedKeyDispatcher.triggerIgnoredBindings(
+                    ignoredBindings = actions.map { it.binding },
+                    physicalKey = secKey,
+                    scanCode = first.scanCode,
+                    modifiers = first.modifiers,
+                    parentScreen = parent,
+                    allowHold = stillPhysicallyDown,
+                    holdPhysicalKey = secKey
+                )
+                if (mc.screen != null && mc.screen !== parent) {
+                    KeyConflictResolver.markSuppressRadialUntilRelease(secKey)
+                    KeyConflictResolver.markKeyTriggeredCooldownAndSuppressRepeat(
+                        keyCode = secKey,
+                        suppressRepeat = true,
+                        applyCooldown = true
+                    )
+                }
+            }
+            if (parent == null) {
+                KeyConflictResolver.resyncMovementKeys()
+                KeyConflictResolver.restorePostCloseHeldMouseButtonsIfAny()
+            }
+        }
+
+        if (pendingHandoff != null) {
+            if (deferBackgroundFocusHandoff) {
+                return pendingHandoff
+            }
+            if (!canDirectHandoffWithoutScreenClear) {
+                finishDeferredBackgroundHandoff(pendingHandoff)
+            }
+        }
+        return null
+    }
+
+    private fun finishDeferredBackgroundHandoff(handoff: PendingBackgroundHandoff?) {
+        if (handoff == null) return
+        val mc = Minecraft.getInstance()
+        val bg = handoff.screen
+        val expectedScreen = handoff.parentScreen
+        val window = mc.window?.window ?: 0L
+        val stillCanFocus = mc.screen === expectedScreen && (
+            expectedScreen != null ||
+                (!handoff.holdKey.isUnknown &&
+                    window != 0L &&
+                    KeyConflictResolver.isWindowActiveAndFocused(mc) &&
+                    KeyConflictResolver.isInputKeyPhysicallyDown(window, KeyConflictResolver.bridge.toInputKey(handoff.holdKey)))
+            )
+        if (!stillCanFocus) {
+            runCatching {
+                runBackgroundModScreenAction {
+                    bg.removed()
+                }
+            }
+            return
+        }
+        BufferUploader.reset()
+        mc.mouseHandler.releaseMouse()
+        (mc as MinecraftAccessor).`easykeybind$setScreenField`(bg)
+        if (!handoff.holdKey.isUnknown) {
+            KeyConflictResolver.markSuppressRadialUntilRelease(handoff.holdKey)
+            KeyConflictResolver.markKeyTriggeredCooldownAndSuppressRepeat(
+                keyCode = handoff.holdKey,
+                suppressRepeat = true,
+                applyCooldown = true
+            )
+        }
+    }
+
+    private fun discardBackgroundHandoff(handoff: PendingBackgroundHandoff?) {
+        val bg = handoff?.screen ?: return
+        runCatching {
+            runBackgroundModScreenAction {
+                bg.removed()
+            }
+        }
+    }
+
+    fun restoreInitialMousePositionForExternal(parent: Screen) {
+        restoreInitialMousePosition(parent)
     }
 
     private fun restoreInitialMousePosition(parent: Screen) {
@@ -2483,14 +5362,78 @@ class RadialKeybindScreen(
     }
 
     private fun confirmSelection(slice: RadialSlice, forceSinglePulse: Boolean = true) {
-        if (!isDefaultLookupMode && !isForcedInspectMode) {
-            bridge.recordRememberedSliceIndex(conflictedKey, slice.index)
+        if (!isDefaultLookupMode && !isForcedInspectMode && !isPreviewMode) {
+            val legacyKey = if (conflictedCustomModifier == null && conflictedModifier == KeyModifierType.NONE) {
+                conflictedKey
+            } else {
+                KeyCode.UNKNOWN
+            }
+            bridge.recordRememberedChoice(
+                triggerKey = mainOrderTriggerKey(),
+                choiceId = RememberChoiceTracker.sliceChoiceId(slice.index),
+                legacyKey = legacyKey,
+                legacySliceIndex = slice.index
+            )
         }
         KeyConflictResolver.markKeyTriggeredCooldownAndSuppressRepeat(conflictedKey)
         val conflictingIds = activeBindings.map { it.id }
+        val chosenIds = if (slice.isGroup) slice.members.map { it.id }.toSet() else setOf(slice.binding.id)
         val parent = parentScreen
+        val mc = Minecraft.getInstance()
+        if (isPreviewMode && (mc.level == null || mc.player == null)) {
+            val pendingBg = closeAndRestoreScreen(
+                deferBackgroundFocusHandoff = true,
+                suppressedExcludedIds = chosenIds
+            )
+            discardBackgroundHandoff(pendingBg)
+            if (!slice.isGroup && slice.binding.id == KeybindConfigStore.MOD_OPEN_MANAGER_KEY_ID) {
+                mc.setScreen(VisualKeybindManagerScreen(bridge, parent))
+            }
+            return
+        }
+        if (slice.isGroup) {
+            val orderedIds = slice.members.map { it.id }
+            if (parent != null) {
+                val pendingBg = closeAndRestoreScreen(
+                    deferBackgroundFocusHandoff = true,
+                    suppressedExcludedIds = chosenIds
+                )
+                bridge.triggerGroupScreenBinding(
+                    orderedKeyIds = orderedIds,
+                    conflictingKeyIds = conflictingIds,
+                    parentScreen = parent,
+                    physicalKey = conflictedKey,
+                    scanCode = pressedScanCode,
+                    modifiers = pressedModifiers
+                )
+                finishDeferredBackgroundHandoff(pendingBg)
+            } else {
+                val pendingBg = closeAndRestoreScreen(
+                    deferBackgroundFocusHandoff = true,
+                    suppressedExcludedIds = chosenIds
+                )
+                bridge.triggerGroupBinding(
+                    orderedKeyIds = orderedIds,
+                    conflictingKeyIds = conflictingIds,
+                    physicalKey = conflictedKey,
+                    activeModifier = conflictedModifier,
+                    activeCustomModifier = conflictedCustomModifier,
+                    scanCode = pressedScanCode,
+                    modifiers = pressedModifiers,
+                    recordGrace = !isDefaultLookupMode && !isForcedInspectMode && !isPreviewMode,
+                    forceSinglePulse = forceSinglePulse
+                )
+                KeyConflictResolver.resyncMovementKeys()
+                KeyConflictResolver.restorePostCloseHeldMouseButtonsIfAny()
+                finishDeferredBackgroundHandoff(pendingBg)
+            }
+            return
+        }
         if (parent != null) {
-            closeAndRestoreScreen()
+            val pendingBg = closeAndRestoreScreen(
+                deferBackgroundFocusHandoff = true,
+                suppressedExcludedIds = chosenIds
+            )
             bridge.triggerScreenBinding(
                 keyId = slice.binding.id,
                 conflictingKeyIds = conflictingIds,
@@ -2499,10 +5442,15 @@ class RadialKeybindScreen(
                 scanCode = pressedScanCode,
                 modifiers = pressedModifiers
             )
+            finishDeferredBackgroundHandoff(pendingBg)
         } else {
-            closeAndRestoreScreen()
+            val pendingBg = closeAndRestoreScreen(
+                deferBackgroundFocusHandoff = true,
+                suppressedExcludedIds = chosenIds
+            )
             if (slice.binding.id == KeybindConfigStore.MOD_OPEN_MANAGER_KEY_ID) {
-                Minecraft.getInstance().setScreen(VisualKeybindManagerScreen(bridge))
+                discardBackgroundHandoff(pendingBg)
+                mc.setScreen(VisualKeybindManagerScreen(bridge))
                 return
             }
             bridge.triggerSingleBinding(
@@ -2513,11 +5461,12 @@ class RadialKeybindScreen(
                 activeCustomModifier = conflictedCustomModifier,
                 scanCode = pressedScanCode,
                 modifiers = pressedModifiers,
-                recordGrace = !isDefaultLookupMode && !isForcedInspectMode,
+                recordGrace = !isDefaultLookupMode && !isForcedInspectMode && !isPreviewMode,
                 forceSinglePulse = forceSinglePulse
             )
             KeyConflictResolver.resyncMovementKeys()
             KeyConflictResolver.restorePostCloseHeldMouseButtonsIfAny()
+            finishDeferredBackgroundHandoff(pendingBg)
         }
     }
 
@@ -2526,14 +5475,42 @@ class RadialKeybindScreen(
         forceSinglePulse: Boolean = true,
         holdPhysicalKeyOverride: KeyCode? = null
     ) {
+        if (!isDefaultLookupMode && !isForcedInspectMode && !isPreviewMode) {
+            bridge.recordRememberedChoice(
+                triggerKey = mainOrderTriggerKey(),
+                choiceId = RememberChoiceTracker.satelliteSliceChoiceId(slice.index),
+                legacyKey = conflictedKey,
+                legacySliceIndex = -1
+            )
+        }
         val secondaryKey = slice.binding.key
         val secondaryScanCode = resolveScanCodeForKey(secondaryKey)
         KeyConflictResolver.markKeyTriggeredCooldownAndSuppressRepeat(conflictedKey)
         KeyConflictResolver.markKeyTriggeredCooldownAndSuppressRepeat(secondaryKey)
+        val chosenIds = setOf(slice.binding.id)
         val conflictingIds = conflictingIdsForBinding(slice.binding)
         val parent = parentScreen
+        val mc = Minecraft.getInstance()
+        if (isPreviewMode && (mc.level == null || mc.player == null)) {
+            val pendingBg = closeAndRestoreScreen(
+                listOf(secondaryKey),
+                deferBackgroundFocusHandoff = true,
+                suppressedExcludedIds = chosenIds
+            )
+            KeyConflictResolver.suppressOtherMappingsOnKeyUntilRelease(secondaryKey, chosenIds)
+            discardBackgroundHandoff(pendingBg)
+            if (slice.binding.id == KeybindConfigStore.MOD_OPEN_MANAGER_KEY_ID) {
+                mc.setScreen(VisualKeybindManagerScreen(bridge, parent))
+            }
+            return
+        }
         if (parent != null) {
-            closeAndRestoreScreen(listOf(secondaryKey))
+            val pendingBg = closeAndRestoreScreen(
+                listOf(secondaryKey),
+                deferBackgroundFocusHandoff = true,
+                suppressedExcludedIds = chosenIds
+            )
+            KeyConflictResolver.suppressOtherMappingsOnKeyUntilRelease(secondaryKey, chosenIds)
             bridge.triggerScreenBinding(
                 keyId = slice.binding.id,
                 conflictingKeyIds = conflictingIds,
@@ -2542,10 +5519,17 @@ class RadialKeybindScreen(
                 scanCode = secondaryScanCode,
                 modifiers = pressedModifiers
             )
+            finishDeferredBackgroundHandoff(pendingBg)
         } else {
-            closeAndRestoreScreen(listOf(secondaryKey))
+            val pendingBg = closeAndRestoreScreen(
+                listOf(secondaryKey),
+                deferBackgroundFocusHandoff = true,
+                suppressedExcludedIds = chosenIds
+            )
+            KeyConflictResolver.suppressOtherMappingsOnKeyUntilRelease(secondaryKey, chosenIds)
             if (slice.binding.id == KeybindConfigStore.MOD_OPEN_MANAGER_KEY_ID) {
-                Minecraft.getInstance().setScreen(VisualKeybindManagerScreen(bridge))
+                discardBackgroundHandoff(pendingBg)
+                mc.setScreen(VisualKeybindManagerScreen(bridge))
                 return
             }
             bridge.triggerSingleBinding(
@@ -2562,7 +5546,145 @@ class RadialKeybindScreen(
             )
             KeyConflictResolver.resyncMovementKeys()
             KeyConflictResolver.restorePostCloseHeldMouseButtonsIfAny()
+            finishDeferredBackgroundHandoff(pendingBg)
         }
+    }
+
+    private fun confirmMainCenterIgnored() {
+        val eligible = mainCenterIgnoredBindings
+        if (eligible.isEmpty()) return
+        if (!isDefaultLookupMode && !isForcedInspectMode && !isPreviewMode) {
+            val legacyKey = if (conflictedCustomModifier == null && conflictedModifier == KeyModifierType.NONE) {
+                conflictedKey
+            } else {
+                KeyCode.UNKNOWN
+            }
+            bridge.recordRememberedChoice(
+                triggerKey = mainOrderTriggerKey(),
+                choiceId = RememberChoiceTracker.CENTER_IGNORED_CHOICE_ID,
+                legacyKey = legacyKey,
+                legacySliceIndex = -1
+            )
+        }
+        KeyConflictResolver.markKeyTriggeredCooldownAndSuppressRepeat(conflictedKey)
+        val chosenIds = eligible.mapTo(HashSet()) { it.id }
+        val parent = parentScreen
+        val mc = Minecraft.getInstance()
+        if (isPreviewMode && (mc.level == null || mc.player == null)) {
+            val pendingBg = closeAndRestoreScreen(
+                runCloseIgnored = false,
+                deferBackgroundFocusHandoff = true,
+                suppressedExcludedIds = chosenIds
+            )
+            discardBackgroundHandoff(pendingBg)
+            return
+        }
+        val pendingBg = closeAndRestoreScreen(
+            runCloseIgnored = false,
+            deferBackgroundFocusHandoff = true,
+            suppressedExcludedIds = chosenIds
+        )
+        val allowHold = bridge.isKeyCodePhysicallyDown(conflictedKey)
+        bridge.triggerIgnoredBindings(
+            bindings = eligible,
+            physicalKey = conflictedKey,
+            scanCode = pressedScanCode,
+            modifiers = pressedModifiers,
+            parentScreen = parent,
+            allowHold = allowHold,
+            holdPhysicalKey = conflictedKey
+        )
+        if (mc.screen != null && mc.screen !== parent) {
+            KeyConflictResolver.markSuppressRadialUntilRelease(conflictedKey)
+            KeyConflictResolver.markKeyTriggeredCooldownAndSuppressRepeat(
+                keyCode = conflictedKey,
+                suppressRepeat = true,
+                applyCooldown = true
+            )
+        }
+        if (parent == null) {
+            KeyConflictResolver.resyncMovementKeys()
+            KeyConflictResolver.restorePostCloseHeldMouseButtonsIfAny()
+        }
+        finishDeferredBackgroundHandoff(pendingBg)
+    }
+
+    private fun confirmSatelliteCenterIgnored() {
+        val eligible = satelliteCenterIgnoredBindings
+        if (!hasSatellite || eligible.isEmpty()) return
+        if (!isDefaultLookupMode && !isForcedInspectMode && !isPreviewMode) {
+            bridge.recordRememberedChoice(
+                triggerKey = mainOrderTriggerKey(),
+                choiceId = RememberChoiceTracker.SATELLITE_CENTER_IGNORED_CHOICE_ID,
+                legacyKey = conflictedKey,
+                legacySliceIndex = -1
+            )
+            for (chordBinding in eligible) {
+                if (chordBinding.key.isUnknown) continue
+                val chordTriggerKey = RadialSliceOrderHelper.mainTriggerKey(
+                    key = chordBinding.key,
+                    modifier = chordBinding.modifier,
+                    customModifier = chordBinding.customModifier ?: conflictedKey
+                )
+                bridge.recordRememberedChoice(
+                    triggerKey = chordTriggerKey,
+                    choiceId = RememberChoiceTracker.CENTER_IGNORED_CHOICE_ID
+                )
+            }
+        }
+        KeyConflictResolver.markKeyTriggeredCooldownAndSuppressRepeat(conflictedKey)
+        val secondaryKeys = eligible.map { it.key }.filter { !it.isUnknown }.distinct()
+        for (secKey in secondaryKeys) {
+            KeyConflictResolver.markKeyTriggeredCooldownAndSuppressRepeat(secKey)
+        }
+        val chosenIds = eligible.mapTo(HashSet()) { it.id }
+        val parent = parentScreen
+        val mc = Minecraft.getInstance()
+        if (isPreviewMode && (mc.level == null || mc.player == null)) {
+            val pendingBg = closeAndRestoreScreen(
+                extraSuppressedKeys = secondaryKeys,
+                runCloseIgnored = false,
+                deferBackgroundFocusHandoff = true,
+                suppressedExcludedIds = chosenIds
+            )
+            for (secKey in secondaryKeys) {
+                KeyConflictResolver.suppressOtherMappingsOnKeyUntilRelease(secKey, chosenIds)
+            }
+            discardBackgroundHandoff(pendingBg)
+            return
+        }
+        val pendingBg = closeAndRestoreScreen(
+            extraSuppressedKeys = secondaryKeys,
+            runCloseIgnored = false,
+            deferBackgroundFocusHandoff = true,
+            suppressedExcludedIds = chosenIds
+        )
+        for (secKey in secondaryKeys) {
+            KeyConflictResolver.suppressOtherMappingsOnKeyUntilRelease(secKey, chosenIds)
+        }
+        val allowHold = bridge.isKeyCodePhysicallyDown(conflictedKey)
+        bridge.triggerIgnoredBindings(
+            bindings = eligible,
+            physicalKey = conflictedKey,
+            scanCode = pressedScanCode,
+            modifiers = pressedModifiers,
+            parentScreen = parent,
+            allowHold = allowHold,
+            holdPhysicalKey = conflictedKey
+        )
+        if (mc.screen != null && mc.screen !== parent) {
+            KeyConflictResolver.markSuppressRadialUntilRelease(conflictedKey)
+            KeyConflictResolver.markKeyTriggeredCooldownAndSuppressRepeat(
+                keyCode = conflictedKey,
+                suppressRepeat = true,
+                applyCooldown = true
+            )
+        }
+        if (parent == null) {
+            KeyConflictResolver.resyncMovementKeys()
+            KeyConflictResolver.restorePostCloseHeldMouseButtonsIfAny()
+        }
+        finishDeferredBackgroundHandoff(pendingBg)
     }
 
     private fun resolveScanCodeForKey(key: KeyCode): Int {
@@ -2584,13 +5706,21 @@ class RadialKeybindScreen(
         return if (binding.id in matched) matched else listOf(binding.id) + matched
     }
 
-    private fun openContextMenuForSlice(slice: RadialSlice, anchorX: Int, anchorY: Int) {
+    private fun openContextMenuForSlice(
+        slice: RadialSlice,
+        anchorX: Int,
+        anchorY: Int,
+        isSatellite: Boolean = false
+    ) {
         val latest = bridge.snapshotAllBindings()
         allBindingsSnapshot = latest
         val targetKey = if (slice.binding.key.isUnknown) conflictedKey else slice.binding.key
         val ignoredCount = getIgnoredBindingsForKey(latest, targetKey).size
         val hintCenterY = min((height - 9).toFloat(), radialCenterY + outerRadius + 14f)
         val maxBottomY = min(height - 24, (hintCenterY - 10f).toInt())
+        val canGroupInRadial = !isSatellite &&
+            !isDefaultLookupMode &&
+            (slice.isGroup || activeEntries.size >= 2)
         contextMenu = ContextMenuOverlay(
             state = ContextMenuState(
                 slice = slice,
@@ -2602,7 +5732,9 @@ class RadialKeybindScreen(
             screenHeight = height,
             ignoredCountForKey = ignoredCount,
             maxBottomY = maxBottomY,
-            font = font
+            canGroupInRadial = canGroupInRadial,
+            font = font,
+            smartRulesSnapshot = bridge.getSmartRulesSnapshot()
         )
         syncMouseGrabState()
     }
@@ -2645,7 +5777,10 @@ class RadialKeybindScreen(
                     } ?: quickPlan.key
                     bridge.rebind(target.id, resolvedKey, quickPlan.modifier)
                     contextMenu = null
-                    refreshBindingsAfterEdit(target.id, removeIfResolved = !isDefaultLookupMode && !isForcedInspectMode)
+                    refreshBindingsAfterEdit(
+                        target.id,
+                        removeIfResolved = !showIgnoredOnly && !isDefaultLookupMode && !isForcedInspectMode && !isPreviewMode
+                    )
                     syncMouseGrabState()
                 }
             }
@@ -2718,13 +5853,52 @@ class RadialKeybindScreen(
             ContextMenuActionType.TOGGLE_IGNORE -> {
                 val nowIgnored = bridge.toggleIgnored(target.id)
                 contextMenu = null
-                if (nowIgnored && !isDefaultLookupMode && !isForcedInspectMode) {
-                    refreshBindingsAfterEdit(target.id, removeIfResolved = true)
+                val shouldRemove = if (showIgnoredOnly) {
+                    !nowIgnored
                 } else {
-                    refreshBindingsAfterEdit(target.id, removeIfResolved = false)
+                    nowIgnored && !isDefaultLookupMode && !isForcedInspectMode && !isPreviewMode
                 }
+                refreshBindingsAfterEdit(target.id, removeIfResolved = shouldRemove)
                 syncMouseGrabState()
             }
+            ContextMenuActionType.SET_SMART_RULE -> {
+                bridge.setSmartRulesEnabled(true)
+                val capturedContext = bridge.getCurrentRuleContext()
+                contextMenu = null
+                openingChildSmartRulesScreen = true
+                Minecraft.getInstance().setScreen(
+                    SmartVisibilityRulesScreen(
+                        binding = target,
+                        bridge = bridge,
+                        parentScreen = this,
+                        initialRuleContext = capturedContext,
+                        onSaved = {
+                            val updatedSnapshot = bridge.snapshotAllBindings().firstOrNull { it.id == target.id }
+                            val resolvedByRule = !showIgnoredOnly &&
+                                !isDefaultLookupMode &&
+                                !isForcedInspectMode &&
+                                !isPreviewMode &&
+                                updatedSnapshot != null &&
+                                !updatedSnapshot.matchesSmartRuleInCurrentState
+                            refreshBindingsAfterEdit(target.id, removeIfResolved = resolvedByRule)
+                            syncMouseGrabState()
+                        }
+                    )
+                )
+            }
+            ContextMenuActionType.MANAGE_GROUP -> {
+                val entry = contextMenu?.slice?.let { menuSlice ->
+                    activeEntries.firstOrNull { it.entryId == menuSlice.entryId }
+                } ?: activeEntries.firstOrNull { e -> e.members.any { it.id == target.id } }
+                contextMenu = null
+                if (entry != null && !isDefaultLookupMode) {
+                    openGroupEditor(entry)
+                } else {
+                    syncMouseGrabState()
+                }
+            }
+            ContextMenuActionType.SET_IGNORE_TIMING,
+            ContextMenuActionType.SET_CONTEXT_OVERRIDE -> Unit
         }
     }
 
@@ -2735,34 +5909,46 @@ class RadialKeybindScreen(
     ) {
         val latestList = bridge.snapshotAllBindings()
         allBindingsSnapshot = latestList
+        if (showIgnoredOnly) {
+            refreshRadialEntries()
+            return
+        }
         val latestById = latestList.associateBy { it.id }
 
         val wasMainBinding = activeBindings.any { it.id == editedId }
+        val updatedPool: MutableList<KeyBindingSnapshot>
         if (removeIfResolved && wasMainBinding) {
-            activeBindings.removeAll { it.id == editedId }
-            val minNeeded = if (isDefaultLookupMode || isForcedInspectMode) 1 else 2
-            if (activeBindings.size < minNeeded && virtualKeyboard == null) {
+            updatedPool = activeBindings.filterNot { it.id == editedId }.toMutableList()
+            val minNeeded = if (isDefaultLookupMode || isForcedInspectMode || isPreviewMode) 1 else 2
+            if (updatedPool.size < minNeeded && virtualKeyboard == null && !isLayoutEditMode && groupEditorOverlay == null) {
+                closeAndRestoreScreen()
+                return
+            }
+            if (updatedPool.isEmpty() && virtualKeyboard == null) {
                 closeAndRestoreScreen()
                 return
             }
         } else {
-            activeBindings = activeBindings.mapNotNull { old -> latestById[old.id] }.toMutableList()
-            if (addIfMissingForKey && activeBindings.none { it.id == editedId }) {
+            updatedPool = activeBindings.mapNotNull { old -> latestById[old.id] }.toMutableList()
+            if (addIfMissingForKey && updatedPool.none { it.id == editedId }) {
                 latestById[editedId]?.let { updated ->
                     if (!updated.key.isUnknown &&
                         updated.key.type == conflictedKey.type &&
                         updated.key.value == conflictedKey.value &&
                         !updated.hasCustomModifier
                     ) {
-                        activeBindings += updated
+                        updatedPool += updated
                     }
                 }
             }
         }
 
-        slices = RadialGeometry.buildSlices(activeBindings)
+        activeEntries = resolveMainEntries(updatedPool)
+        activeBindings = activeEntries.flatMap { it.members }.toMutableList()
+        slices = RadialGeometry.buildGroupedSlices(activeEntries)
         satelliteBindings = computeSatelliteBindings()
         satelliteSlices = RadialGeometry.buildSlices(satelliteBindings)
+        recomputeCenterIgnoredBindings()
         val total = totalSelectableCount()
         if (total > 0) {
             combatSelectedIndex = combatSelectedIndex.coerceIn(0, total - 1)

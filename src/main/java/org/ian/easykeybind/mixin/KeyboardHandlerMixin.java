@@ -3,7 +3,6 @@ package org.ian.easykeybind.mixin;
 import com.mojang.blaze3d.platform.InputConstants;
 import net.minecraft.client.KeyboardHandler;
 import net.minecraft.client.Minecraft;
-import net.minecraft.client.gui.components.EditBox;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.gui.screens.options.OptionsScreen;
 import net.minecraft.client.gui.screens.options.controls.ControlsScreen;
@@ -11,6 +10,7 @@ import net.minecraft.client.gui.screens.options.controls.KeyBindsScreen;
 import org.ian.easykeybind.client.ui.RadialKeybindScreen;
 import org.ian.easykeybind.client.ui.VisualKeybindManagerScreen;
 import org.ian.easykeybind.platform.KeyConflictResolver;
+import org.ian.easykeybind.platform.ScreenTextFocusDetector;
 import org.ian.easykeybind.platform.SimulatedKeyDispatcher;
 import org.lwjgl.glfw.GLFW;
 import org.spongepowered.asm.mixin.Mixin;
@@ -34,12 +34,18 @@ public abstract class KeyboardHandlerMixin {
         int modifiers,
         CallbackInfo ci
     ) {
+        if (KeyConflictResolver.INSTANCE.isSystemOrSuperKeyEvent(window, key, action, modifiers)) {
+            KeyConflictResolver.INSTANCE.clearFreshScreenKeyPress();
+            KeyConflictResolver.INSTANCE.cancelModShortcutTap();
+            return;
+        }
         if (action == GLFW.GLFW_PRESS) {
             KeyConflictResolver.INSTANCE.onPhysicalKeyPress(window, key, scanCode);
             KeyConflictResolver.INSTANCE.markFreshScreenKeyPress(key, scanCode);
         } else {
             KeyConflictResolver.INSTANCE.clearFreshScreenKeyPress();
             if (action == GLFW.GLFW_RELEASE) {
+                SimulatedKeyDispatcher.handlePhysicalKeyReleaseForIgnored(window, key, scanCode, modifiers);
                 KeyConflictResolver.INSTANCE.onPhysicalKeyRelease(window, key, scanCode);
                 if (key == GLFW.GLFW_KEY_LEFT_CONTROL) {
                     KeyConflictResolver.INSTANCE.onLeftControlReleased(window);
@@ -49,15 +55,21 @@ public abstract class KeyboardHandlerMixin {
                 }
                 KeyConflictResolver.INSTANCE.onModShortcutKeyReleased(window, key, scanCode);
                 Screen currentScreen = Minecraft.getInstance().screen;
-                if (currentScreen instanceof RadialKeybindScreen radialScreen && radialScreen.isTriggeredByKey(key, scanCode)) {
-                    radialScreen.markTriggerKeyReleased();
-                    if (!radialScreen.onTriggerKeyReleased(key, scanCode)) {
-                        KeyConflictResolver.INSTANCE.clearKeyMappingDownState(
-                            KeyConflictResolver.INSTANCE.resolveKeyboardInputKey(key, scanCode)
-                        );
+                if (currentScreen instanceof RadialKeybindScreen radialScreen) {
+                    if (radialScreen.isTriggeredByKey(key, scanCode)) {
+                        radialScreen.markTriggerKeyReleased();
+                        if (!radialScreen.onTriggerKeyReleased(key, scanCode)) {
+                            KeyConflictResolver.INSTANCE.clearKeyMappingDownState(
+                                KeyConflictResolver.INSTANCE.resolveKeyboardInputKey(key, scanCode)
+                            );
+                        }
+                        ci.cancel();
+                        return;
                     }
-                    ci.cancel();
-                    return;
+                    if (KeyConflictResolver.INSTANCE.onRadialSecondaryKeyReleased(window, radialScreen, key, scanCode, modifiers)) {
+                        ci.cancel();
+                        return;
+                    }
                 }
                 if (KeyConflictResolver.INSTANCE.tryHandlePendingSoloRelease(window, key, scanCode, modifiers)) {
                     ci.cancel();
@@ -77,7 +89,7 @@ public abstract class KeyboardHandlerMixin {
                     ci.cancel();
                     return;
                 }
-                if (key == GLFW.GLFW_KEY_ESCAPE || KeyConflictResolver.INSTANCE.isMovementKey(key, scanCode)) {
+                if (key == GLFW.GLFW_KEY_ESCAPE || radialScreen.isModalTextInputActive()) {
                     return;
                 }
                 ci.cancel();
@@ -90,7 +102,7 @@ public abstract class KeyboardHandlerMixin {
                 }
                 KeyConflictResolver.INSTANCE.cancelModShortcutTap();
                 if (radialScreen.isTriggeredByKey(key, scanCode)) {
-                    radialScreen.tryHandleSameKeyRetrigger();
+                    KeyConflictResolver.INSTANCE.handleRadialSameKeyRetriggerWithAlwaysOnPress(window, radialScreen, key, scanCode, modifiers);
                     ci.cancel();
                     return;
                 }
@@ -103,9 +115,10 @@ public abstract class KeyboardHandlerMixin {
                     ci.cancel();
                     return;
                 }
-                if (key == GLFW.GLFW_KEY_ESCAPE || KeyConflictResolver.INSTANCE.isMovementKey(key, scanCode)) {
+                if (key == GLFW.GLFW_KEY_ESCAPE || radialScreen.isModalTextInputActive()) {
                     return;
                 }
+                KeyConflictResolver.INSTANCE.tryHandleRadialSecondaryKeyPress(window, radialScreen, key, scanCode, modifiers);
                 ci.cancel();
             }
             return;
@@ -152,11 +165,21 @@ public abstract class KeyboardHandlerMixin {
                 return;
             }
 
+            Minecraft mc = Minecraft.getInstance();
+            if (!KeyConflictResolver.INSTANCE.isInWorldGameplayContext(mc, currentScreen)) {
+                if (KeyConflictResolver.INSTANCE.tryHandleOpenManagerOutsideWorld(window, key, scanCode)) {
+                    ci.cancel();
+                    return;
+                }
+                KeyConflictResolver.INSTANCE.cancelModShortcutTap();
+                return;
+            }
+
             if (currentScreen instanceof VisualKeybindManagerScreen
                 || currentScreen instanceof KeyBindsScreen
                 || currentScreen instanceof OptionsScreen
                 || currentScreen instanceof ControlsScreen
-                || (currentScreen != null && currentScreen.getFocused() instanceof EditBox)) {
+                || ScreenTextFocusDetector.INSTANCE.isTextInputFocused(currentScreen)) {
                 KeyConflictResolver.INSTANCE.cancelModShortcutTap();
                 return;
             }
