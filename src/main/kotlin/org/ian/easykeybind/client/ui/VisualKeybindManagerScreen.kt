@@ -13,6 +13,7 @@ import org.ian.easykeybind.core.conflict.ConflictDetectionResult
 import org.ian.easykeybind.core.conflict.ConflictDetector
 import org.ian.easykeybind.core.conflict.QuickBindPlanner
 import org.ian.easykeybind.core.keyboard.KeyboardLayout
+import org.ian.easykeybind.core.keyboard.LegendFooterLayout
 import org.ian.easykeybind.core.keyboard.VirtualKeyCellState
 import org.ian.easykeybind.core.keyboard.VirtualKeyDef
 import org.ian.easykeybind.core.keyboard.VirtualKeyStatus
@@ -197,6 +198,7 @@ class VisualKeybindManagerScreen(
 
     private val frameTimer = ModernUiRenderer.FrameTimer()
     private val hoverAnimator = ModernUiRenderer.HoverAnimator(speed = 18f)
+    private val switchAnimator = ModernUiRenderer.SwitchAnimator(speed = 18f)
     private var lastDt = 0.016f
 
     private val keyboardState = VirtualKeyboardState("", KeyModifierType.NONE)
@@ -867,7 +869,8 @@ class VisualKeybindManagerScreen(
             kbPanelX = outerMargin
             kbPanelY = bodyTop
             kbPanelW = topBarW
-            val maxKbH = (bodyH * 0.56f).roundToInt().coerceIn(104, 174)
+            val maxKbCap = (bodyH - 80).coerceAtLeast(156)
+            val maxKbH = (bodyH * 0.62f).roundToInt().coerceIn(156, min(204, maxKbCap))
             layoutKeyboardInPanel(kbPanelX, kbPanelY, kbPanelW, maxKbH, fillPanelHeight = null)
 
             inspX = outerMargin
@@ -890,14 +893,15 @@ class VisualKeybindManagerScreen(
         val pad = if (panelW < 420) 5 else 8
         val filterH = if (height < 300) 14 else 16
         val quickFilterH = if (height < 300) 12 else 14
-        val footerH = if (panelW < 580) 24 else 16
+        val footerH = LegendFooterLayout.DEFAULT.totalHeight
+        val footerTopGap = 6
         val rowGap = if (panelW < 450 || height < 310) 2 else 3
         val keyGap = if (panelW < 450) 1 else 2
 
         val usableKeyW = panelW - pad * 2
         val unitPx = usableKeyW / KeyboardLayout.TOTAL_WIDTH_UNITS
 
-        val overhead = pad * 2 + filterH + 4 + quickFilterH + 5 + footerH + 5
+        val overhead = pad * 2 + filterH + 4 + quickFilterH + 5 + footerH + footerTopGap
         val maxKeyH = ((maxH - overhead - (KeyboardLayout.TOTAL_ROWS - 1) * rowGap) / KeyboardLayout.TOTAL_ROWS)
             .coerceAtLeast(11)
         val keyH = (unitPx * 1.02f).roundToInt().coerceIn(11, min(30, maxKeyH))
@@ -909,7 +913,7 @@ class VisualKeybindManagerScreen(
         val filterTop = panelY + pad
         val quickFilterTop = filterTop + filterH + 4
         val keyGridTopMin = quickFilterTop + quickFilterH + 5
-        val keyGridBottomMax = panelY + kbPanelH - pad - footerH - 5
+        val keyGridBottomMax = panelY + kbPanelH - pad - footerH - footerTopGap
         val extraVertical = ((keyGridBottomMax - keyGridTopMin) - gridH).coerceAtLeast(0) / 2
         val keyAreaTop = keyGridTopMin + extraVertical
 
@@ -1071,7 +1075,7 @@ class VisualKeybindManagerScreen(
                     w = clear.width,
                     h = clear.height,
                     radius = UiTheme.RADIUS_BUTTON,
-                    label = "×",
+                    label = "",
                     hoverT = hoverT,
                     fillNormal = UiTheme.CARD_BG_SOFT,
                     fillHover = UiTheme.CYAN_FILL_SOFT,
@@ -1080,6 +1084,15 @@ class VisualKeybindManagerScreen(
                     textNormal = if (searchQuery.isNotEmpty()) UiTheme.TEXT_PRIMARY else UiTheme.TEXT_MUTED,
                     textHover = UiTheme.TEXT_PRIMARY,
                     scale = 0.85f
+                )
+                val crossNormal = if (searchQuery.isNotEmpty()) UiTheme.TEXT_PRIMARY else UiTheme.TEXT_MUTED
+                ModernUiRenderer.drawVectorCross(
+                    guiGraphics = guiGraphics,
+                    cx = clear.x + clear.width * 0.5f,
+                    cy = clear.y + clear.height * 0.5f,
+                    size = 5.5f,
+                    thickness = 1.4f,
+                    color = ModernUiRenderer.lerpColor(hoverT, crossNormal, UiTheme.TEXT_PRIMARY)
                 )
             }
         }
@@ -1245,7 +1258,7 @@ class VisualKeybindManagerScreen(
                 0,
                 0,
                 if (transfer.swap) UiTheme.GOLD_TEXT else UiTheme.CYAN_TEXT,
-                true
+                false
             )
             guiGraphics.pose().popPose()
             return
@@ -1270,7 +1283,7 @@ class VisualKeybindManagerScreen(
             topBarX + 8,
             topBarY + (topBarH - font.lineHeight) / 2,
             UiTheme.TEXT_PRIMARY,
-            true
+            false
         )
 
         // Sleek rounded backing container for borderless search EditBox
@@ -1331,14 +1344,21 @@ class VisualKeybindManagerScreen(
                 textHover = UiTheme.TEXT_PRIMARY,
                 scale = btnTextScale
             )
-            val dotX = themesBtn.x + 5
-            val dotY = themesBtn.y + (themesBtn.height - 6) / 2
-            ModernUiRenderer.drawRoundedRect(guiGraphics, dotX, dotY, 6, 6, 2.0f, UiTheme.CYAN_ACCENT)
+            val iconCx = themesBtn.x + 8.5f
+            val iconCy = themesBtn.y + themesBtn.height * 0.5f
+            ModernUiIcons.drawTintedIcon(
+                guiGraphics = guiGraphics,
+                texture = ModernUiIcons.PALETTE,
+                centerX = iconCx,
+                centerY = iconCy,
+                size = 9.5f,
+                tintArgb = txtCol
+            )
             RadialRenderUtils.drawScaledCenteredText(
                 guiGraphics = guiGraphics,
                 font = font,
                 text = label,
-                centerX = themesBtn.x + 8 + (themesBtn.width - 8) * 0.5f,
+                centerX = themesBtn.x + 12 + (themesBtn.width - 12) * 0.5f,
                 centerY = themesBtn.y + themesBtn.height * 0.5f + 0.3f,
                 scale = btnTextScale,
                 color = txtCol,
@@ -1421,7 +1441,7 @@ class VisualKeybindManagerScreen(
                 textNormal = if (confirmArmed) UiTheme.RED_TEXT else UiTheme.AMBER_TEXT,
                 textHover = UiTheme.TEXT_PRIMARY,
                 scale = btnTextScale,
-                shadow = confirmArmed
+                shadow = false
             )
         }
 
@@ -1591,24 +1611,12 @@ class VisualKeybindManagerScreen(
 
         // Subtle Mouse Block container backdrop
         if (mouseBlockBoxW > 0 && mouseBlockBoxH > 0) {
-            ModernUiRenderer.drawRoundedRect(
-                guiGraphics,
-                mouseBlockBoxX,
-                mouseBlockBoxY,
-                mouseBlockBoxW,
-                mouseBlockBoxH,
-                UiTheme.RADIUS_CARD,
-                0x36080C14
-            )
-            ModernUiRenderer.drawRoundedOutline(
-                guiGraphics,
-                mouseBlockBoxX,
-                mouseBlockBoxY,
-                mouseBlockBoxW,
-                mouseBlockBoxH,
-                UiTheme.RADIUS_CARD,
-                1.0f,
-                UiTheme.PANEL_BORDER_SUBTLE
+            ModernUiRenderer.drawSubPanel(
+                guiGraphics = guiGraphics,
+                x = mouseBlockBoxX,
+                y = mouseBlockBoxY,
+                w = mouseBlockBoxW,
+                h = mouseBlockBoxH
             )
         }
 
@@ -1793,90 +1801,120 @@ class VisualKeybindManagerScreen(
             }
         }
 
-        // Legend + highlighted interaction hints inside softly outlined footer box
+        // Legend + highlighted interaction hints inside softly outlined two-row footer box
         val pad = if (kbPanelW < 420) 5 else 8
-        val stackedFooter = kbPanelW < 580
-        val footerH = if (stackedFooter) 24 else 16
+        val footerLayout = LegendFooterLayout.DEFAULT
+        val footerH = footerLayout.totalHeight
         val footerX = kbPanelX + pad
         val footerW = kbPanelW - pad * 2
         val footerY = kbPanelY + kbPanelH - pad - footerH
 
-        ModernUiRenderer.drawRoundedRect(
-            guiGraphics,
-            footerX,
-            footerY,
-            footerW,
-            footerH,
-            UiTheme.RADIUS_BUTTON,
-            UiTheme.CARD_BG_SOFT
-        )
-        ModernUiRenderer.drawRoundedOutline(
-            guiGraphics,
-            footerX,
-            footerY,
-            footerW,
-            footerH,
-            UiTheme.RADIUS_BUTTON,
-            1.0f,
-            UiTheme.PANEL_BORDER_SUBTLE
+        ModernUiRenderer.drawSubPanel(
+            guiGraphics = guiGraphics,
+            x = footerX,
+            y = footerY,
+            w = footerW,
+            h = footerH
         )
 
-        val legendY = footerY + (if (stackedFooter) 2 else 3)
-        val legendEndX = drawLegendRow(guiGraphics, footerX + 5, legendY, footerW - 10)
+        val contentX = footerX + footerLayout.paddingHorizontal
+        val contentW = (footerW - footerLayout.paddingHorizontal * 2).coerceAtLeast(60)
 
-        val hintScale = if (footerW < 420) 0.68f else 0.75f
-        val hintStartX = if (stackedFooter) footerX + 5 else legendEndX + 8
-        val hintY = if (stackedFooter) footerY + 13 else footerY + 4
-        val availHintW = (footerX + footerW - 5 - hintStartX).coerceAtLeast(0)
-        if (availHintW >= 60) {
-            drawHighlightedFooterHints(guiGraphics, hintStartX, hintY, availHintW, hintScale, !stackedFooter)
-        }
+        val row1Top = footerLayout.row1Top(footerY)
+        val row1CenterY = footerLayout.row1CenterY(footerY)
+        drawLegendRow(
+            guiGraphics = guiGraphics,
+            startX = contentX,
+            rowTop = row1Top,
+            rowCenterY = row1CenterY,
+            swatchSize = footerLayout.swatchSize,
+            availWidth = contentW
+        )
+
+        val row2CenterY = footerLayout.row2CenterY(footerY)
+        val preferredHintScale = if (contentW < 340) 0.66f else 0.72f
+        drawHighlightedFooterHints(
+            guiGraphics = guiGraphics,
+            startX = contentX,
+            rowCenterY = row2CenterY,
+            availWidth = contentW,
+            preferredScale = preferredHintScale
+        )
     }
 
     private fun drawHighlightedFooterHints(
         guiGraphics: GuiGraphics,
         startX: Int,
-        y: Int,
+        rowCenterY: Int,
         availWidth: Int,
-        scale: Float,
-        rightAlign: Boolean
+        preferredScale: Float
     ) {
-        val segments = listOf(
-            Component.translatable("easykeybind.manager.hint.drag_key").string to 0xFF38BDF8.toInt(),
-            ": ${Component.translatable("easykeybind.manager.hint.drag_desc").string}" to 0xFFE2E8F0.toInt(),
-            "  |  " to 0xFF64748B.toInt(),
-            Component.translatable("easykeybind.manager.hint.swap_key").string to 0xFFFBBF24.toInt(),
-            ": ${Component.translatable("easykeybind.manager.hint.swap_desc").string}" to 0xFFE2E8F0.toInt(),
-            "  |  " to 0xFF64748B.toInt(),
-            Component.translatable("easykeybind.manager.hint.opts_key").string to 0xFF38BDF8.toInt(),
-            ": ${Component.translatable("easykeybind.manager.hint.opts_desc").string}" to 0xFFE2E8F0.toInt()
+        val pairs = listOf(
+            Component.translatable("easykeybind.manager.hint.drag_key").string to
+                Component.translatable("easykeybind.manager.hint.drag_desc").string,
+            Component.translatable("easykeybind.manager.hint.swap_key").string to
+                Component.translatable("easykeybind.manager.hint.swap_desc").string,
+            Component.translatable("easykeybind.manager.hint.opts_key").string to
+                Component.translatable("easykeybind.manager.hint.opts_desc").string
         )
-        val totalScaledW = segments.sumOf { font.width(it.first) } * scale
-        val drawScale = if (totalScaledW > availWidth) {
-            (scale * (availWidth / totalScaledW)).coerceAtLeast(0.54f)
-        } else {
-            scale
-        }
-        val finalW = segments.sumOf { font.width(it.first) } * drawScale
-        val drawX = if (rightAlign && finalW < availWidth) {
-            startX + (availWidth - finalW)
-        } else {
-            startX.toFloat()
+        val pillToLabelGap = LegendFooterLayout.DEFAULT.pillToLabelGap
+        val preferredPairGap = LegendFooterLayout.DEFAULT.hintPairGap
+        val baseScale = preferredScale.coerceIn(0.56f, 0.72f)
+
+        fun measureTotalWidth(scale: Float, pairGap: Int): Int {
+            val pairWidths = pairs.sumOf { (k, d) ->
+                val capW = ((font.width(k) * scale).roundToInt() + 12).coerceAtLeast(18)
+                val descW = (font.width(d) * scale).roundToInt()
+                capW + pillToLabelGap + descW
+            }
+            return pairWidths + pairGap * (pairs.size - 1)
         }
 
-        guiGraphics.pose().pushPose()
-        guiGraphics.pose().translate(drawX, y.toFloat(), 0f)
-        guiGraphics.pose().scale(drawScale, drawScale, 1f)
-        var cursorX = 0
-        val maxRawX = (availWidth / drawScale).toInt()
-        for ((text, color) in segments) {
-            val remaining = maxRawX - cursorX
-            if (remaining <= 4) break
-            val clipped = RadialRenderUtils.ellipsize(font, text, remaining)
-            guiGraphics.drawString(font, clipped, cursorX, 0, color, true)
-            cursorX += font.width(clipped)
+        var hintScale = baseScale
+        var pairGap = preferredPairGap
+        if (measureTotalWidth(hintScale, pairGap) > availWidth) {
+            pairGap = 18
         }
-        guiGraphics.pose().popPose()
+        if (measureTotalWidth(hintScale, pairGap) > availWidth) {
+            val tightPairGap = 12
+            val rawTight = measureTotalWidth(baseScale, tightPairGap)
+            pairGap = tightPairGap
+            if (rawTight > availWidth && rawTight > 0) {
+                hintScale = (baseScale * (availWidth.toFloat() / rawTight.toFloat())).coerceIn(0.52f, baseScale)
+            }
+            if (measureTotalWidth(hintScale, pairGap) > availWidth) {
+                pairGap = 8
+            }
+        }
+
+        var cursorX = startX
+        val maxX = startX + availWidth
+        val textDrawY = (-font.lineHeight / 2f).roundToInt().toFloat()
+        for ((idx, pair) in pairs.withIndex()) {
+            val (keyLabel, desc) = pair
+            if (cursorX + 20 > maxX) break
+            val capW = ModernUiRenderer.drawKeycapHint(
+                guiGraphics = guiGraphics,
+                font = font,
+                keyLabel = keyLabel,
+                x = cursorX,
+                centerY = rowCenterY,
+                scale = hintScale
+            )
+            cursorX += capW + pillToLabelGap
+            val rem = maxX - cursorX
+            if (rem <= 8) break
+            val clippedDesc = RadialRenderUtils.ellipsize(font, desc, (rem / hintScale).roundToInt())
+            guiGraphics.pose().pushPose()
+            guiGraphics.pose().translate(cursorX.toFloat(), rowCenterY.toFloat(), 0f)
+            guiGraphics.pose().scale(hintScale, hintScale, 1f)
+            guiGraphics.drawString(font, clippedDesc, 0f, textDrawY, UiTheme.TEXT_SECONDARY, false)
+            guiGraphics.pose().popPose()
+            cursorX += (font.width(clippedDesc) * hintScale).roundToInt()
+            if (idx < pairs.lastIndex) {
+                cursorX += pairGap
+            }
+        }
     }
 
     private fun renderInspectorPanel(guiGraphics: GuiGraphics, mouseX: Int, mouseY: Int) {
@@ -2005,7 +2043,7 @@ class VisualKeybindManagerScreen(
             titleX,
             curY,
             if (isModHeaderHighlight) UiTheme.PURPLE_TEXT else UiTheme.TEXT_PRIMARY,
-            true
+            false
         )
 
         curY += 14
@@ -2052,18 +2090,35 @@ class VisualKeybindManagerScreen(
             val badgeT = hoverAnimator.step("insp_solodefer", badgeHovered, lastDt)
             val badgeFill = ModernUiRenderer.lerpColor(badgeT, UiTheme.PURPLE_FILL_SOFT, UiTheme.PURPLE_FILL_HOVER)
             val badgeBorder = ModernUiRenderer.lerpColor(badgeT, UiTheme.PURPLE_BORDER, UiTheme.GOLD_ACCENT)
-            ModernUiRenderer.drawRoundedRect(guiGraphics, badgeX, curY, innerW, badgeH, UiTheme.RADIUS_BUTTON, badgeFill)
-            ModernUiRenderer.drawRoundedOutline(guiGraphics, badgeX, curY, innerW, badgeH, UiTheme.RADIUS_BUTTON, 1.0f, badgeBorder)
+            ModernUiRenderer.drawRoundedBox(
+                guiGraphics = guiGraphics,
+                x = badgeX.toFloat(),
+                y = curY.toFloat(),
+                w = innerW.toFloat(),
+                h = badgeH.toFloat(),
+                radius = UiTheme.RADIUS_BUTTON,
+                fillColor = badgeFill,
+                borderThickness = 1.0f,
+                borderColor = badgeBorder
+            )
+            ModernUiIcons.drawTintedIcon(
+                guiGraphics = guiGraphics,
+                texture = ModernUiIcons.BOLT,
+                centerX = badgeX + 9f,
+                centerY = curY + badgeH * 0.5f,
+                size = 8.5f,
+                tintArgb = UiTheme.GOLD_TEXT
+            )
             val badgeText = RadialRenderUtils.ellipsize(
                 font,
-                "⚡ ${Component.translatable("easykeybind.manager.chord_solo_defer_badge").string}",
-                ((innerW - 8) / 0.72f).toInt().coerceAtLeast(40)
+                Component.translatable("easykeybind.manager.chord_solo_defer_badge").string,
+                ((innerW - 22) / 0.72f).toInt().coerceAtLeast(36)
             )
             RadialRenderUtils.drawScaledCenteredText(
                 guiGraphics,
                 font,
                 badgeText,
-                badgeX + innerW * 0.5f,
+                badgeX + 12 + (innerW - 14) * 0.5f,
                 curY + badgeH * 0.5f + 0.3f,
                 0.72f,
                 UiTheme.GOLD_TEXT,
@@ -2077,7 +2132,7 @@ class VisualKeybindManagerScreen(
             curY = renderKeyCaptureBanner(guiGraphics, mouseX, mouseY, pad, innerW, curY)
         }
 
-        guiGraphics.fill(inspX + pad, curY, inspX + inspW - pad, curY + 1, UiTheme.DIVIDER)
+        ModernUiRenderer.drawDivider(guiGraphics, inspX + pad, curY, innerW)
         curY += 5
 
         inspListTop = curY
@@ -2280,11 +2335,19 @@ class VisualKeybindManagerScreen(
                     isExpanded -> ModernUiRenderer.lerpColor(hoverT, UiTheme.CYAN_BORDER, UiTheme.CYAN_ACCENT)
                     else -> ModernUiRenderer.lerpColor(hoverT, UiTheme.CARD_BORDER, UiTheme.CYAN_BORDER)
                 }
-                ModernUiRenderer.drawRoundedRect(guiGraphics, cardX, y, innerW, cardH, UiTheme.RADIUS_CARD, cardFill)
-                if (innerW > 10) {
-                    guiGraphics.fill(cardX + 4, y + 1, cardX + innerW - 4, y + 2, UiTheme.PANEL_TOP_HIGHLIGHT)
-                }
-                ModernUiRenderer.drawRoundedOutline(guiGraphics, cardX, y, innerW, cardH, UiTheme.RADIUS_CARD, 1.0f, cardBorder)
+                val cardBorderW = if (isCapturing || isExpanded) 1.5f else 1.0f
+                ModernUiRenderer.drawRoundedBox(
+                    guiGraphics = guiGraphics,
+                    x = cardX.toFloat(),
+                    y = y.toFloat(),
+                    w = innerW.toFloat(),
+                    h = cardH.toFloat(),
+                    radius = UiTheme.RADIUS_CARD,
+                    fillColor = if (isExpanded) ModernUiRenderer.lerpColor(hoverT, UiTheme.CARD_ACTIVE_BG, UiTheme.CARD_BG_HOVER) else cardFill,
+                    borderThickness = cardBorderW,
+                    borderColor = cardBorder,
+                    topHighlightAlpha = 0.08f
+                )
 
                 val clipTop = max(y, inspListTop)
                 val clipBottom = min(y + cardH, inspListBottom)
@@ -2322,15 +2385,18 @@ class VisualKeybindManagerScreen(
                 } else {
                     ModernUiRenderer.lerpColor(chevT, UiTheme.TEXT_SECONDARY, UiTheme.CYAN_TEXT)
                 }
-                RadialRenderUtils.drawScaledCenteredText(
-                    guiGraphics,
-                    font,
-                    if (isExpanded) "▾" else "▸",
-                    chevX + chevW * 0.5f,
-                    chevY + chevH * 0.5f + 0.4f,
-                    1.55f,
-                    chevTextColor,
-                    false
+                ModernUiRenderer.drawVectorChevron(
+                    guiGraphics = guiGraphics,
+                    cx = chevX + chevW * 0.5f,
+                    cy = chevY + chevH * 0.5f,
+                    size = 5.5f,
+                    direction = if (isExpanded) {
+                        ModernUiRenderer.ChevronDirection.DOWN
+                    } else {
+                        ModernUiRenderer.ChevronDirection.RIGHT
+                    },
+                    thickness = 1.4f,
+                    color = chevTextColor
                 )
                 registerScrollClippedClick(chevX, chevY, chevW, chevH) {
                     if (!expandedCardBindingIds.add(b.id)) {
@@ -2405,12 +2471,23 @@ class VisualKeybindManagerScreen(
                     }
                 }
 
-                val nameAvailW = (headerRightEdge - (cardX + 23)).coerceAtLeast(20)
+                val smartReserve = if (b.hasSmartRule) 12 else 0
+                val nameAvailW = (headerRightEdge - (cardX + 23) - smartReserve).coerceAtLeast(20)
                 val actionText = Component.translatable(b.id).string
                 val clippedName = RadialRenderUtils.ellipsize(font, actionText, nameAvailW)
                 guiGraphics.drawString(font, clippedName, cardX + 23, y + 5, UiTheme.TEXT_PRIMARY, false)
+                if (b.hasSmartRule) {
+                    val sparkleX = (cardX + 23 + font.width(clippedName) + 6).toFloat()
+                    ModernUiIcons.drawTintedIcon(
+                        guiGraphics = guiGraphics,
+                        texture = ModernUiIcons.SPARKLE,
+                        centerX = sparkleX,
+                        centerY = (y + 9).toFloat(),
+                        size = 8.5f,
+                        tintArgb = UiTheme.PURPLE_BRIGHT
+                    )
+                }
 
-                val smartTag = if (b.hasSmartRule) " • ★" else ""
                 val ignoredSuffix = if (b.isIgnored) {
                     " • ${Component.translatable("easykeybind.tag.ignored").string} (${b.ignoreTiming.badgeLabel})"
                 } else {
@@ -2419,7 +2496,7 @@ class VisualKeybindManagerScreen(
                 val subAvailW = (chevX - (cardX + 23) - 4).coerceAtLeast(36)
                 val sub = RadialRenderUtils.ellipsize(
                     font,
-                    "${b.modDisplayName} • ${b.contextLabel}$ignoredSuffix$smartTag",
+                    "${b.modDisplayName} • ${b.contextLabel}$ignoredSuffix",
                     (subAvailW / 0.74f).toInt()
                 )
                 val subColor = when {
@@ -2818,7 +2895,7 @@ class VisualKeybindManagerScreen(
             inspX + pad,
             curY,
             UiTheme.TEXT_PRIMARY,
-            true
+            false
         )
         curY += 13
 
@@ -2826,7 +2903,7 @@ class VisualKeybindManagerScreen(
             curY = renderKeyCaptureBanner(guiGraphics, mouseX, mouseY, pad, innerW, curY)
         }
 
-        guiGraphics.fill(inspX + pad, curY, inspX + inspW - pad, curY + 1, UiTheme.DIVIDER)
+        ModernUiRenderer.drawDivider(guiGraphics, inspX + pad, curY, innerW)
         curY += 5
 
         inspListTop = curY
@@ -3137,7 +3214,15 @@ class VisualKeybindManagerScreen(
                         1.0f,
                         ModernUiRenderer.lerpColor(highlightT, 0x00000000, UiTheme.CYAN_BORDER)
                     )
-                    guiGraphics.fill(rx + 1, ry + 3, rx + 3, ry + rowH - 3, ModernUiRenderer.withAlpha(UiTheme.CYAN_ACCENT, highlightT))
+                    ModernUiRenderer.drawRoundedRect(
+                        guiGraphics,
+                        rx + 1,
+                        ry + 3,
+                        2,
+                        rowH - 6,
+                        1.0f,
+                        ModernUiRenderer.withAlpha(UiTheme.CYAN_ACCENT, highlightT)
+                    )
                 }
 
                 when (sug) {
@@ -3350,7 +3435,7 @@ class VisualKeybindManagerScreen(
             gy + (ghostH - 2) * 0.5f + 0.5f,
             fitScale,
             ghostTextColor,
-            true
+            false
         )
 
         // Command count pill badge next to the dragged keycap
@@ -3450,11 +3535,11 @@ class VisualKeybindManagerScreen(
 
         // Header bottom divider
         val headerDivY = y + menu.headerHeight - 1
-        guiGraphics.fill(x + 6, headerDivY, x + w - 6, headerDivY + 1, UiTheme.DIVIDER)
+        ModernUiRenderer.drawDivider(guiGraphics, x + 6, headerDivY, w - 12)
 
         // Logical group dividers
         for (divY in menu.dividerYs) {
-            guiGraphics.fill(x + padX, divY, x + w - padX, divY + 1, UiTheme.DIVIDER)
+            ModernUiRenderer.drawDivider(guiGraphics, x + padX, divY, w - padX * 2)
         }
 
         // Menu items
@@ -3494,7 +3579,15 @@ class VisualKeybindManagerScreen(
                     1.0f,
                     ModernUiRenderer.lerpColor(hoverT, 0x00000000, hoverBorderBase)
                 )
-                guiGraphics.fill(rx + 1, ry + 2, rx + 3, ry + rh - 2, ModernUiRenderer.withAlpha(barColor, hoverT))
+                ModernUiRenderer.drawRoundedRect(
+                    guiGraphics,
+                    rx + 1,
+                    ry + 2,
+                    2,
+                    rh - 4,
+                    1.0f,
+                    ModernUiRenderer.withAlpha(barColor, hoverT)
+                )
             }
 
             val baseTextColor = when {
@@ -3516,7 +3609,7 @@ class VisualKeybindManagerScreen(
             val maxLabelW = (w - padX * 2 - badgeReserve).coerceAtLeast(24)
             val clipped = RadialRenderUtils.ellipsize(font, item.label, maxLabelW)
             val textY = item.y + (item.height - font.lineHeight) / 2
-            guiGraphics.drawString(font, clipped, x + padX, textY, textColor, hovered && item.enabled)
+            guiGraphics.drawString(font, clipped, x + padX, textY, textColor, false)
 
             if (item.badge != null && pillW != null) {
                 val pillX = x + w - padX - pillW
@@ -3770,7 +3863,7 @@ class VisualKeybindManagerScreen(
         )
 
         var ry = cy + pad + 11
-        guiGraphics.fill(cx + pad, ry, cx + cardW - pad, ry + 1, UiTheme.DIVIDER)
+        ModernUiRenderer.drawDivider(guiGraphics, cx + pad, ry, cardW - pad * 2)
         ry += 4
 
         val maxUnscaledRowW = ((cardW - pad * 2) / textScale).toInt().coerceAtLeast(20)
@@ -3979,7 +4072,7 @@ class VisualKeybindManagerScreen(
             w = closeSize,
             h = closeSize,
             radius = UiTheme.RADIUS_BUTTON,
-            label = "×",
+            label = "",
             hoverT = closeT,
             fillNormal = UiTheme.CARD_BG_SOFT,
             fillHover = UiTheme.RED_FILL_HOVER,
@@ -3988,6 +4081,14 @@ class VisualKeybindManagerScreen(
             textNormal = UiTheme.TEXT_SECONDARY,
             textHover = UiTheme.TEXT_PRIMARY,
             scale = 0.90f
+        )
+        ModernUiRenderer.drawVectorCross(
+            guiGraphics = guiGraphics,
+            cx = closeX + closeSize * 0.5f,
+            cy = closeY + closeSize * 0.5f,
+            size = 5.5f,
+            thickness = 1.4f,
+            color = ModernUiRenderer.lerpColor(closeT, UiTheme.TEXT_SECONDARY, UiTheme.TEXT_PRIMARY)
         )
         registerPresetClick(closeX, closeY, closeSize, closeSize) {
             closePresetsModal()
@@ -4000,10 +4101,10 @@ class VisualKeybindManagerScreen(
             mx + pad,
             my + 10,
             UiTheme.TEXT_PRIMARY,
-            true
+            false
         )
 
-        guiGraphics.fill(mx + pad, my + 25, mx + mw - pad, my + 26, UiTheme.DIVIDER)
+        ModernUiRenderer.drawDivider(guiGraphics, mx + pad, my + 25, mw - pad * 2)
 
         // Rounded backing container for borderless presetNameBox + Save button
         if (presetFrameW > 0) {
@@ -4154,23 +4255,40 @@ class VisualKeybindManagerScreen(
         val autoGroupLabel = Component.translatable(
             if (autoGroupOn) "easykeybind.manager.auto_group.on" else "easykeybind.manager.auto_group.off"
         ).string
-        ModernUiRenderer.drawModernButton(
+        val agFill = ModernUiRenderer.lerpColor(autoGroupT, UiTheme.CARD_BG_SOFT, UiTheme.CARD_BG_HOVER)
+        val agBorder = if (autoGroupOn) UiTheme.PURPLE_BORDER else ModernUiRenderer.lerpColor(autoGroupT, UiTheme.PANEL_BORDER, UiTheme.CARD_BORDER_HOVER)
+        ModernUiRenderer.drawRoundedBox(
             guiGraphics = guiGraphics,
-            font = font,
-            x = autoGroupX,
-            y = autoGroupY,
-            w = autoGroupW,
-            h = autoGroupH,
+            x = autoGroupX.toFloat(),
+            y = autoGroupY.toFloat(),
+            w = autoGroupW.toFloat(),
+            h = autoGroupH.toFloat(),
             radius = UiTheme.RADIUS_BUTTON,
-            label = RadialRenderUtils.ellipsize(font, autoGroupLabel, ((autoGroupW - 14) / 0.74f).toInt()),
+            fillColor = agFill,
+            borderThickness = 1.0f,
+            borderColor = agBorder
+        )
+        val agSwitchW = 24
+        val agSwitchH = 12
+        val agSwitchX = autoGroupX + autoGroupW - agSwitchW - 5
+        val agSwitchY = autoGroupY + (autoGroupH - agSwitchH) / 2
+        val agSwitchAnimT = switchAnimator.step("preset_auto_group_sw", autoGroupOn, lastDt)
+        val clippedAg = RadialRenderUtils.ellipsize(font, autoGroupLabel, ((agSwitchX - autoGroupX - 12) / 0.74f).toInt().coerceAtLeast(24))
+        guiGraphics.pose().pushPose()
+        guiGraphics.pose().translate((autoGroupX + 7).toFloat(), (autoGroupY + (autoGroupH - 6) / 2).toFloat(), 0f)
+        guiGraphics.pose().scale(0.74f, 0.74f, 1f)
+        guiGraphics.drawString(font, clippedAg, 0, 0, if (autoGroupOn) UiTheme.PURPLE_TEXT else UiTheme.TEXT_SECONDARY, false)
+        guiGraphics.pose().popPose()
+        ModernUiRenderer.drawModernSwitch(
+            guiGraphics = guiGraphics,
+            x = agSwitchX,
+            y = agSwitchY,
+            width = agSwitchW,
+            height = agSwitchH,
+            enabled = autoGroupOn,
+            animT = agSwitchAnimT,
             hoverT = autoGroupT,
-            fillNormal = if (autoGroupOn) UiTheme.PURPLE_FILL_SOFT else UiTheme.CARD_BG_SOFT,
-            fillHover = if (autoGroupOn) UiTheme.PURPLE_FILL_HOVER else UiTheme.CARD_BG_HOVER,
-            borderNormal = if (autoGroupOn) UiTheme.PURPLE_BORDER else UiTheme.PANEL_BORDER,
-            borderHover = if (autoGroupOn) UiTheme.PURPLE_BRIGHT else UiTheme.CARD_BORDER_HOVER,
-            textNormal = if (autoGroupOn) UiTheme.PURPLE_TEXT else UiTheme.TEXT_SECONDARY,
-            textHover = UiTheme.TEXT_PRIMARY,
-            scale = 0.74f
+            onColor = UiTheme.PURPLE_BRIGHT
         )
         registerPresetClick(autoGroupX, autoGroupY, autoGroupW, autoGroupH) {
             bridge.toggleAutoGroupSameModDefaultKey()
@@ -5671,7 +5789,9 @@ class VisualKeybindManagerScreen(
     private fun drawLegendRow(
         guiGraphics: GuiGraphics,
         startX: Int,
-        ly: Int,
+        rowTop: Int,
+        rowCenterY: Int,
+        swatchSize: Int,
         availWidth: Int
     ): Int {
         val entries = listOf(
@@ -5685,19 +5805,46 @@ class VisualKeybindManagerScreen(
                 Component.translatable("easykeybind.manager.legend.modifier").string
         )
         val baseScale = 0.78f
-        val gap = 8
-        val totalRawW = entries.sumOf { 11 + (font.width(it.second) * baseScale).roundToInt() } + gap * (entries.size - 1)
-        val maxLegendW = availWidth.coerceAtLeast(120)
-        val scale = if (totalRawW > maxLegendW) {
-            (baseScale * (maxLegendW.toFloat() / totalRawW.toFloat())).coerceAtLeast(0.54f)
-        } else {
-            baseScale
+        val swatchToLabelGap = LegendFooterLayout.DEFAULT.swatchToLabelGap
+        val preferredGap = LegendFooterLayout.DEFAULT.statusItemGap
+
+        fun measureTotalWidth(scale: Float, gap: Int): Int {
+            return entries.sumOf { swatchSize + swatchToLabelGap + (font.width(it.second) * scale).roundToInt() } +
+                gap * (entries.size - 1)
         }
-        val itemGap = if (totalRawW > maxLegendW) 4 else gap
+
+        val maxLegendW = availWidth.coerceAtLeast(100)
+        var scale = baseScale
+        var itemGap = preferredGap
+        if (measureTotalWidth(scale, itemGap) > maxLegendW) {
+            itemGap = 16
+        }
+        if (measureTotalWidth(scale, itemGap) > maxLegendW) {
+            val tightGap = 10
+            val rawTight = measureTotalWidth(baseScale, tightGap)
+            itemGap = tightGap
+            if (rawTight > maxLegendW && rawTight > 0) {
+                scale = (baseScale * (maxLegendW.toFloat() / rawTight.toFloat())).coerceIn(0.54f, baseScale)
+            }
+            if (measureTotalWidth(scale, itemGap) > maxLegendW) {
+                itemGap = 6
+            }
+        }
+
         var lx = startX
         for ((colors, label) in entries) {
-            drawLegendSwatch(guiGraphics, lx, ly, colors, label, scale)
-            lx += 11 + (font.width(label) * scale).roundToInt() + itemGap
+            drawLegendSwatch(
+                guiGraphics = guiGraphics,
+                lx = lx,
+                swatchTopY = rowTop,
+                rowCenterY = rowCenterY,
+                swatchSize = swatchSize,
+                swatchToLabelGap = swatchToLabelGap,
+                colors = colors,
+                label = label,
+                scale = scale
+            )
+            lx += swatchSize + swatchToLabelGap + (font.width(label) * scale).roundToInt() + itemGap
         }
         return lx - itemGap
     }
@@ -5705,7 +5852,10 @@ class VisualKeybindManagerScreen(
     private fun drawLegendSwatch(
         guiGraphics: GuiGraphics,
         lx: Int,
-        ly: Int,
+        swatchTopY: Int,
+        rowCenterY: Int,
+        swatchSize: Int,
+        swatchToLabelGap: Int,
         colors: KeyVisualColors,
         label: String,
         scale: Float = 0.78f
@@ -5713,18 +5863,19 @@ class VisualKeybindManagerScreen(
         ModernUiRenderer.drawModernKeycap(
             guiGraphics = guiGraphics,
             x = lx,
-            y = ly + 1,
-            w = 8,
-            h = 8,
+            y = swatchTopY,
+            w = swatchSize,
+            h = swatchSize,
             radius = 2.0f,
             topFill = colors.topFill,
             skirtFill = colors.skirtFill,
             borderColor = colors.borderColor
         )
+        val textDrawY = (-font.lineHeight / 2f).roundToInt().toFloat()
         guiGraphics.pose().pushPose()
-        guiGraphics.pose().translate((lx + 11).toFloat(), (ly + 1).toFloat(), 0f)
+        guiGraphics.pose().translate((lx + swatchSize + swatchToLabelGap).toFloat(), rowCenterY.toFloat(), 0f)
         guiGraphics.pose().scale(scale, scale, 1f)
-        guiGraphics.drawString(font, label, 0, 0, UiTheme.TEXT_MUTED, false)
+        guiGraphics.drawString(font, label, 0f, textDrawY, UiTheme.TEXT_MUTED, false)
         guiGraphics.pose().popPose()
     }
 }

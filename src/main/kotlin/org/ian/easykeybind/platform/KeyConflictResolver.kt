@@ -26,6 +26,7 @@ import net.neoforged.neoforge.client.gui.ModListScreen
 import net.neoforged.neoforge.client.settings.IKeyConflictContext
 import net.neoforged.neoforge.client.settings.KeyConflictContext
 import org.ian.easykeybind.EasyKeybind
+import org.ian.easykeybind.client.TextInputFocusDetector
 import org.ian.easykeybind.client.ui.FirstRunPresetOverlay
 import org.ian.easykeybind.client.ui.KeyboardKeyInfoResolver
 import org.ian.easykeybind.client.ui.RadialKeybindScreen
@@ -127,6 +128,16 @@ object KeyConflictResolver {
 
     @Volatile
     private var activeFreshScreenKeyTimestampNs: Long = 0L
+
+    private data class DeferredScreenKeyPress(
+        val screen: Screen,
+        val keyCode: Int,
+        val scanCode: Int,
+        val modifiers: Int
+    )
+
+    @Volatile
+    private var deferredScreenKeyPress: DeferredScreenKeyPress? = null
 
     @Volatile
     private var openingRadialScreen: RadialKeybindScreen? = null
@@ -232,6 +243,8 @@ object KeyConflictResolver {
         secondaryRadialHoldKeys.clear()
         secondaryRadialScanCodes.clear()
         postCloseSecondaryHeldKeys.clear()
+        deferredScreenKeyPress = null
+        TextInputFocusDetector.clearCharTypedFallback()
         clearFreshScreenKeyPress()
 
         (mc.screen as? RadialKeybindScreen)?.onWindowFocusLost()
@@ -845,11 +858,14 @@ object KeyConflictResolver {
     }
 
     fun isSyntheticLeftCtrlActive(): Boolean {
+        val window = Minecraft.getInstance().window?.window ?: 0L
+        val rightAltDown = window != 0L && GLFW.glfwGetKey(window, GLFW.GLFW_KEY_RIGHT_ALT) == GLFW.GLFW_PRESS
+        if (!rightAltDown) {
+            syntheticLeftCtrlFromAltGr = false
+            return false
+        }
         if (syntheticLeftCtrlFromAltGr) return true
-        val window = Minecraft.getInstance().window?.window ?: return false
-        return window != 0L &&
-            GLFW.glfwGetKey(window, GLFW.GLFW_KEY_RIGHT_ALT) == GLFW.GLFW_PRESS &&
-            (System.currentTimeMillis() - lastLeftCtrlPressTimeMs) <= 35L
+        return (System.currentTimeMillis() - lastLeftCtrlPressTimeMs) <= 35L
     }
 
     fun shouldSuppressLeftControlKeyEvent(window: Long): Boolean {
@@ -1034,7 +1050,7 @@ object KeyConflictResolver {
         ) {
             return false
         }
-        if (ScreenTextFocusDetector.isTextInputFocused(screen)) return false
+        if (TextInputFocusDetector.isTextInputFocused(screen)) return false
         return true
     }
 
@@ -2225,6 +2241,50 @@ object KeyConflictResolver {
             glfwKey = GLFW.GLFW_KEY_UNKNOWN,
             mouseButton = button
         )
+    }
+
+    fun beginDeferredScreenKeyPress(screen: Screen, glfwKey: Int, scanCode: Int, modifiers: Int) {
+        deferredScreenKeyPress = DeferredScreenKeyPress(screen, glfwKey, scanCode, modifiers)
+    }
+
+    fun finishDeferredScreenKeyPress(glfwKey: Int, scanCode: Int) {
+        val pending = deferredScreenKeyPress ?: return
+        if (pending.keyCode == glfwKey && pending.scanCode == scanCode) {
+            deferredScreenKeyPress = null
+            // ScreenEvent.KeyPressed.Pre or Screen.keyPressed consumed the key before Post ran
+            cancelModShortcutTap()
+        }
+    }
+
+    fun tryHandleDeferredScreenKeyPressedPost(
+        screen: Screen,
+        glfwKey: Int,
+        scanCode: Int,
+        modifiers: Int = 0
+    ): Boolean {
+        val pending = deferredScreenKeyPress ?: return false
+        if (pending.screen !== screen || pending.keyCode != glfwKey || pending.scanCode != scanCode) {
+            return false
+        }
+        deferredScreenKeyPress = null
+
+        if (!initialized || suppressingInterception) return false
+        val mc = Minecraft.getInstance()
+        val mcWindow = mc.window?.window ?: 0L
+        if (mcWindow == 0L || !isWindowActiveAndFocused(mc)) return false
+        if (TextInputFocusDetector.isTextInputFocused(screen)) {
+            cancelModShortcutTap()
+            return false
+        }
+        if (tryHandleModShortcutForceOpen(mcWindow, glfwKey, scanCode, modifiers)) {
+            return true
+        }
+        cancelModShortcutTap()
+        if (tryHandleKeyPressHead(mcWindow, glfwKey, scanCode, modifiers)) {
+            return true
+        }
+        trackModShortcutKeyPressIfMatched(mcWindow, glfwKey, scanCode)
+        return false
     }
 
     fun tryHandleScreenKeyPressedPre(screen: Screen, glfwKey: Int, scanCode: Int, modifiers: Int = 0): Boolean {
@@ -3435,14 +3495,13 @@ object KeyConflictResolver {
         }
 
         val smartRulesActive = configStore.isSmartRulesEnabled()
-        val hasAnySmartRuleOnKey = smartRulesActive && (
-            configStore.hasAnyGroupSmartRule() ||
-                keyCandidates.any { configStore.getSmartRule(it.name) != null } ||
+        val hasIndividualSmartRuleOnKey = smartRulesActive && (
+            keyCandidates.any { configStore.getSmartRule(it.name) != null } ||
                 externalCandidates.any { configStore.getSmartRule(it.id) != null }
             )
         val totalCandidateCount = keyCandidates.size + externalCandidates.size
 
-        if (!isOpenManagerKey && totalCandidateCount < 2 && !hasAnySmartRuleOnKey) {
+        if (!isOpenManagerKey && totalCandidateCount < 2 && !hasIndividualSmartRuleOnKey) {
             if (tryArmPendingSoloModifierRelease(
                     inputKey = inputKey,
                     previousScreen = previousScreen,
@@ -3471,7 +3530,7 @@ object KeyConflictResolver {
         }
 
         // O(1) HashSet ignore check before allocating snapshots or querying modifiers
-        if (!isOpenManagerKey && !hasAnySmartRuleOnKey) {
+        if (!isOpenManagerKey && !hasIndividualSmartRuleOnKey) {
             var nonIgnoredCount = 0
             for (mapping in keyCandidates) {
                 if (!configStore.isIgnored(mapping.name)) {

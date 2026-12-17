@@ -3,6 +3,7 @@ package org.ian.easykeybind.platform
 import com.mojang.blaze3d.platform.InputConstants
 import net.minecraft.client.KeyMapping
 import net.minecraft.client.Minecraft
+import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen
 import net.minecraft.client.player.LocalPlayer
 import net.minecraft.world.entity.ai.attributes.Attributes
 import net.minecraft.world.entity.player.Player
@@ -13,6 +14,7 @@ import net.neoforged.neoforge.client.event.MovementInputUpdateEvent
 import net.neoforged.neoforge.client.event.RenderFrameEvent
 import net.neoforged.neoforge.client.event.ScreenEvent
 import net.neoforged.neoforge.common.NeoForge
+import org.ian.easykeybind.client.TextInputFocusDetector
 import org.ian.easykeybind.client.ui.RadialKeybindScreen
 import org.ian.easykeybind.mixin.KeyMappingAccessor
 import org.lwjgl.glfw.GLFW
@@ -33,9 +35,33 @@ object ClientEventBridge {
         val bus = NeoForge.EVENT_BUS
 
         bus.addListener(EventPriority.HIGHEST, false, ScreenEvent.KeyPressed.Pre::class.java) { event ->
-            if (KeyConflictResolver.tryHandleScreenKeyPressedPre(event.screen, event.keyCode, event.scanCode, event.modifiers)) {
+            if (!event.isCanceled &&
+                event.screen is AbstractContainerScreen<*> &&
+                KeyConflictResolver.tryHandleScreenKeyPressedPre(event.screen, event.keyCode, event.scanCode, event.modifiers)
+            ) {
                 event.isCanceled = true
             }
+        }
+
+        bus.addListener(EventPriority.HIGH, false, ScreenEvent.KeyPressed.Post::class.java) { event ->
+            if (!event.isCanceled &&
+                KeyConflictResolver.tryHandleDeferredScreenKeyPressedPost(
+                    event.screen,
+                    event.keyCode,
+                    event.scanCode,
+                    event.modifiers
+                )
+            ) {
+                event.isCanceled = true
+            }
+        }
+
+        bus.addListener(EventPriority.LOWEST, true, ScreenEvent.CharacterTyped.Pre::class.java) { event ->
+            TextInputFocusDetector.onCharTypedPre(event.screen, event.isCanceled)
+        }
+
+        bus.addListener(EventPriority.LOWEST, false, ScreenEvent.CharacterTyped.Post::class.java) { event ->
+            TextInputFocusDetector.onCharTypedPost(event.screen, canceled = false)
         }
 
         bus.addListener(EventPriority.LOWEST, false, ScreenEvent.Init.Post::class.java) { event ->
@@ -84,11 +110,13 @@ object ClientEventBridge {
         }
 
         bus.addListener(EventPriority.LOWEST, false, ScreenEvent.Opening::class.java) { event ->
+            TextInputFocusDetector.onScreenChanged(event.newScreen)
             RecentScreenTracker.record(event.newScreen)
             SimulatedKeyDispatcher.onExternalScreenOpenedFromIgnored(event.newScreen)
         }
 
         bus.addListener(EventPriority.NORMAL, false, ClientPlayerNetworkEvent.LoggingOut::class.java) { _ ->
+            TextInputFocusDetector.clearCharTypedFallback()
             SimulatedKeyDispatcher.clearAll(includeIgnored = true)
             DoubleTapGraceTracker.clear()
             RecentScreenTracker.clear()

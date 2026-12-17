@@ -5,6 +5,7 @@ import net.minecraft.client.KeyMapping
 import net.minecraft.client.Minecraft
 import net.minecraft.client.gui.screens.Screen
 import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen
+import org.ian.easykeybind.client.TextInputFocusDetector
 import net.minecraft.network.chat.Component
 import net.neoforged.neoforge.client.settings.KeyConflictContext
 import net.neoforged.neoforge.client.settings.KeyModifier
@@ -721,7 +722,7 @@ object RightAltRegistry {
             val isExplicitInGameOverride = store?.getContextOverride(mapping.name) == ContextOverrideMode.IN_GAME
             val isContainerCloseException = !isExplicitInGameOverride &&
                 screen is AbstractContainerScreen<*> &&
-                !ScreenTextFocusDetector.isTextInputFocused(screen) &&
+                !TextInputFocusDetector.isTextInputFocused(screen) &&
                 mapping === mc.options.keyInventory
             isContainerCloseException ||
                 mapping.keyConflictContext != KeyConflictContext.IN_GAME ||

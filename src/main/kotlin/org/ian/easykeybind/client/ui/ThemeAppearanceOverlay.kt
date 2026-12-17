@@ -54,6 +54,7 @@ class ThemeAppearanceOverlay(
 
     private val frameTimer = ModernUiRenderer.FrameTimer()
     private val hoverAnimator = ModernUiRenderer.HoverAnimator(speed = 20f)
+    private val switchAnimator = ModernUiRenderer.SwitchAnimator(speed = 18f)
     private val themeListScroll = ModernUiRenderer.SmoothScrollState(speed = 22f)
     private val previewParticles = ThemeParticleSystem()
 
@@ -227,6 +228,7 @@ class ThemeAppearanceOverlay(
         val closeX = modalX + modalW - closeSize - 8
         val closeY = modalY + 8
         val closeHover = mouseX in closeX..(closeX + closeSize) && mouseY in closeY..(closeY + closeSize)
+        val closeHoverT = hoverAnimator.step("theme_close", closeHover, dt)
         ModernUiRenderer.drawModernButton(
             guiGraphics = guiGraphics,
             font = font,
@@ -235,8 +237,8 @@ class ThemeAppearanceOverlay(
             w = closeSize,
             h = closeSize,
             radius = UiTheme.RADIUS_BUTTON,
-            label = "×",
-            hoverT = hoverAnimator.step("theme_close", closeHover, dt),
+            label = "",
+            hoverT = closeHoverT,
             fillNormal = UiTheme.CARD_BG_SOFT,
             fillHover = UiTheme.RED_FILL_HOVER,
             borderNormal = UiTheme.PANEL_BORDER,
@@ -244,6 +246,14 @@ class ThemeAppearanceOverlay(
             textNormal = UiTheme.TEXT_SECONDARY,
             textHover = UiTheme.TEXT_PRIMARY,
             scale = 0.85f
+        )
+        ModernUiRenderer.drawVectorCross(
+            guiGraphics = guiGraphics,
+            cx = closeX + closeSize * 0.5f,
+            cy = closeY + closeSize * 0.5f,
+            size = 5.5f,
+            thickness = 1.4f,
+            color = ModernUiRenderer.lerpColor(closeHoverT, UiTheme.TEXT_SECONDARY, UiTheme.TEXT_PRIMARY)
         )
         clickRegions += ClickRegion(closeX, closeY, closeSize, closeSize) {
             closeOverlay()
@@ -313,8 +323,15 @@ class ThemeAppearanceOverlay(
             }
         }
 
-        val maxTitleW = (folderX - (modalX + 24)).coerceAtLeast(60)
-        drawPaletteIcon(guiGraphics, modalX + 11, modalY + 11)
+        val maxTitleW = (folderX - (modalX + 26)).coerceAtLeast(60)
+        ModernUiIcons.drawTintedIcon(
+            guiGraphics = guiGraphics,
+            texture = ModernUiIcons.PALETTE,
+            centerX = (modalX + 15.5f),
+            centerY = (modalY + 15.0f),
+            size = 11f,
+            tintArgb = UiTheme.CYAN_ACCENT
+        )
         val titleStr = RadialRenderUtils.ellipsize(
             font,
             Component.translatable("easykeybind.themes.title").string,
@@ -323,13 +340,13 @@ class ThemeAppearanceOverlay(
         guiGraphics.drawString(
             font,
             Component.literal(titleStr).withStyle(ChatFormatting.BOLD),
-            modalX + 24,
+            modalX + 25,
             modalY + 11,
             UiTheme.TEXT_PRIMARY,
             false
         )
 
-        guiGraphics.fill(modalX + 10, modalY + 27, modalX + modalW - 10, modalY + 28, UiTheme.DIVIDER)
+        ModernUiRenderer.drawDivider(guiGraphics, modalX + 10, modalY + 27, modalW - 20)
     }
 
     private fun renderThemeList(
@@ -340,24 +357,12 @@ class ThemeAppearanceOverlay(
         dt: Float,
         scrollOffset: Int
     ) {
-        ModernUiRenderer.drawRoundedRect(
-            guiGraphics,
-            listX,
-            listY,
-            listW,
-            listH,
-            UiTheme.RADIUS_CARD,
-            UiTheme.PANEL_BG_DEEP
-        )
-        ModernUiRenderer.drawRoundedOutline(
-            guiGraphics,
-            listX,
-            listY,
-            listW,
-            listH,
-            UiTheme.RADIUS_CARD,
-            1.0f,
-            UiTheme.PANEL_BORDER_SUBTLE
+        ModernUiRenderer.drawSubPanel(
+            guiGraphics = guiGraphics,
+            x = listX,
+            y = listY,
+            w = listW,
+            h = listH
         )
 
         val resolved = bridge.getResolvedActiveTheme()
@@ -380,16 +385,26 @@ class ThemeAppearanceOverlay(
                 val hoverT = hoverAnimator.step("theme_item_${theme.id}", hovered, dt)
 
                 val fill = when {
-                    isSelected -> ModernUiRenderer.lerpColor(0.28f, UiTheme.CARD_BG, UiTheme.CYAN_ACCENT)
+                    isSelected -> UiTheme.CARD_ACTIVE_BG
                     else -> ModernUiRenderer.lerpColor(hoverT, UiTheme.CARD_BG_SOFT, UiTheme.CARD_BG_HOVER)
                 }
                 val border = when {
                     isSelected -> UiTheme.CYAN_ACCENT
                     else -> ModernUiRenderer.lerpColor(hoverT, UiTheme.CARD_BORDER, UiTheme.CARD_BORDER_HOVER)
                 }
+                val borderW = if (isSelected) 1.5f else 1.0f
 
-                ModernUiRenderer.drawRoundedRect(guiGraphics, innerX, drawY, cardW, rowH, UiTheme.RADIUS_BUTTON, fill)
-                ModernUiRenderer.drawRoundedOutline(guiGraphics, innerX, drawY, cardW, rowH, UiTheme.RADIUS_BUTTON, 1.0f, border)
+                ModernUiRenderer.drawRoundedBox(
+                    guiGraphics = guiGraphics,
+                    x = innerX.toFloat(),
+                    y = drawY.toFloat(),
+                    w = cardW.toFloat(),
+                    h = rowH.toFloat(),
+                    radius = UiTheme.RADIUS_CARD,
+                    fillColor = fill,
+                    borderThickness = borderW,
+                    borderColor = border
+                )
 
                 val swX = innerX + 5
                 val swY = drawY + 6
@@ -446,14 +461,17 @@ class ThemeAppearanceOverlay(
 
         if (hasScroll) {
             val totalH = (themes.size * (rowH + rowGap) - rowGap).coerceAtLeast(1)
-            val trackX = listX + listW - 4
-            val trackY = innerY
-            val trackH = innerH
-            val thumbH = max(16, (trackH.toFloat() * (innerH.toFloat() / totalH.toFloat())).roundToInt())
-            val ratio = (scrollOffset.toFloat() / themeListScroll.maxScroll.toFloat()).coerceIn(0f, 1f)
-            val thumbY = trackY + ((trackH - thumbH) * ratio).roundToInt()
-            guiGraphics.fill(trackX, trackY, trackX + 2, trackY + trackH, UiTheme.SCROLLBAR_TRACK)
-            guiGraphics.fill(trackX, thumbY, trackX + 2, thumbY + thumbH, UiTheme.SCROLLBAR_THUMB_ACTIVE)
+            ModernUiRenderer.drawModernScrollbar(
+                guiGraphics = guiGraphics,
+                x = listX + listW - 5,
+                y = innerY,
+                h = innerH,
+                scrollOffset = scrollOffset,
+                maxScroll = themeListScroll.maxScroll,
+                contentRatio = innerH.toFloat() / totalH.toFloat(),
+                active = false,
+                accentColor = UiTheme.SCROLLBAR_THUMB_ACTIVE
+            )
         }
     }
 
@@ -464,24 +482,12 @@ class ThemeAppearanceOverlay(
         mouseY: Int,
         dt: Float
     ) {
-        ModernUiRenderer.drawRoundedRect(
-            guiGraphics,
-            centerX,
-            centerY,
-            centerW,
-            centerH,
-            UiTheme.RADIUS_CARD,
-            UiTheme.PANEL_BG_DEEP
-        )
-        ModernUiRenderer.drawRoundedOutline(
-            guiGraphics,
-            centerX,
-            centerY,
-            centerW,
-            centerH,
-            UiTheme.RADIUS_CARD,
-            1.0f,
-            UiTheme.PANEL_BORDER_SUBTLE
+        ModernUiRenderer.drawSubPanel(
+            guiGraphics = guiGraphics,
+            x = centerX,
+            y = centerY,
+            w = centerW,
+            h = centerH
         )
 
         val resolved = bridge.getResolvedActiveTheme()
@@ -505,16 +511,21 @@ class ThemeAppearanceOverlay(
         sliderX = cx
         sliderY = cy
         sliderW = cw
-        sliderH = 12
-        val trackY = cy + 4
-        ModernUiRenderer.drawRoundedRect(guiGraphics, sliderX, trackY, sliderW, 4, 2f, UiTheme.INPUT_BG)
+        sliderH = 14
         val normOpacity = ((resolved.profile.panelOpacity - 0.15f) / 0.85f).coerceIn(0f, 1f)
-        val fillW = max(4, (sliderW * normOpacity).roundToInt())
-        ModernUiRenderer.drawRoundedRect(guiGraphics, sliderX, trackY, fillW, 4, 2f, UiTheme.CYAN_ACCENT)
-        val knobX = (sliderX + (sliderW - 8) * normOpacity).roundToInt()
-        ModernUiRenderer.drawRoundedRect(guiGraphics, knobX, cy + 1, 8, 10, 3f, UiTheme.TEXT_PRIMARY)
-        ModernUiRenderer.drawRoundedOutline(guiGraphics, knobX, cy + 1, 8, 10, 3f, 1.0f, UiTheme.CYAN_ACCENT)
-        cy += 12 + sectionGap
+        val sliderHovered = mouseX in sliderX..(sliderX + sliderW) && mouseY in sliderY..(sliderY + sliderH)
+        val sliderHoverT = hoverAnimator.step("opacity_slider", sliderHovered || draggingOpacity, dt)
+        ModernUiRenderer.drawModernSlider(
+            guiGraphics = guiGraphics,
+            x = sliderX,
+            trackCenterY = sliderY + sliderH / 2,
+            width = sliderW,
+            ratio = normOpacity,
+            hoverT = sliderHoverT,
+            dragging = draggingOpacity,
+            accentColor = UiTheme.CYAN_ACCENT
+        )
+        cy += 14 + sectionGap
 
         // 2. Accent Color swatches + Hex field
         drawScaledLabel(
@@ -651,23 +662,30 @@ class ThemeAppearanceOverlay(
             val w = if (idx == 2) cw - (pillW + pillGap) * 2 else pillW
             val selected = resolved.profile.borderStyle == style
             val hovered = mouseX in px..(px + w) && mouseY in cy..(cy + 14)
-            ModernUiRenderer.drawModernButton(
+            val hoverT = hoverAnimator.step("border_style_${style.name}", hovered, dt)
+            val fill = if (selected) UiTheme.CARD_ACTIVE_BG else ModernUiRenderer.lerpColor(hoverT, UiTheme.CARD_BG_SOFT, UiTheme.CARD_BG_HOVER)
+            val border = if (selected) UiTheme.CYAN_ACCENT else ModernUiRenderer.lerpColor(hoverT, UiTheme.PANEL_BORDER, UiTheme.CARD_BORDER_HOVER)
+            val txtCol = if (selected) UiTheme.CYAN_TEXT else ModernUiRenderer.lerpColor(hoverT, UiTheme.TEXT_MUTED, UiTheme.TEXT_PRIMARY)
+            ModernUiRenderer.drawRoundedBox(
+                guiGraphics = guiGraphics,
+                x = px.toFloat(),
+                y = cy.toFloat(),
+                w = w.toFloat(),
+                h = 14f,
+                radius = UiTheme.RADIUS_BUTTON,
+                fillColor = fill,
+                borderThickness = if (selected) 1.5f else 1.0f,
+                borderColor = border
+            )
+            RadialRenderUtils.drawScaledCenteredText(
                 guiGraphics = guiGraphics,
                 font = font,
-                x = px,
-                y = cy,
-                w = w,
-                h = 14,
-                radius = UiTheme.RADIUS_BUTTON,
-                label = label,
-                hoverT = hoverAnimator.step("border_style_${style.name}", hovered, dt),
-                fillNormal = if (selected) UiTheme.CYAN_FILL_SOFT else UiTheme.CARD_BG_SOFT,
-                fillHover = if (selected) UiTheme.CYAN_FILL_HOVER else UiTheme.CARD_BG_HOVER,
-                borderNormal = if (selected) UiTheme.CYAN_ACCENT else UiTheme.PANEL_BORDER,
-                borderHover = if (selected) UiTheme.CYAN_ACCENT else UiTheme.CARD_BORDER_HOVER,
-                textNormal = if (selected) UiTheme.CYAN_TEXT else UiTheme.TEXT_MUTED,
-                textHover = UiTheme.TEXT_PRIMARY,
-                scale = 0.68f
+                text = RadialRenderUtils.ellipsize(font, label, ((w - 8) / 0.68f).roundToInt().coerceAtLeast(8)),
+                centerX = px + w * 0.5f,
+                centerY = cy + 7.2f,
+                scale = 0.68f,
+                color = txtCol,
+                shadow = false
             )
             clickRegions += ClickRegion(px, cy, w, 14) {
                 blurActiveField(commit = true)
@@ -699,23 +717,30 @@ class ThemeAppearanceOverlay(
             val w = if (idx == 2) cw - (pillW + pillGap) * 2 else pillW
             val selected = resolved.particleDensity == density
             val hovered = mouseX in px..(px + w) && mouseY in cy..(cy + 14)
-            ModernUiRenderer.drawModernButton(
+            val hoverT = hoverAnimator.step("particle_density_${density.name}", hovered, dt)
+            val fill = if (selected) ModernUiRenderer.withAlpha(UiTheme.EMERALD_ACCENT, 0.22f) else ModernUiRenderer.lerpColor(hoverT, UiTheme.CARD_BG_SOFT, UiTheme.CARD_BG_HOVER)
+            val border = if (selected) UiTheme.EMERALD_ACCENT else ModernUiRenderer.lerpColor(hoverT, UiTheme.PANEL_BORDER, UiTheme.CARD_BORDER_HOVER)
+            val txtCol = if (selected) UiTheme.EMERALD_TEXT else ModernUiRenderer.lerpColor(hoverT, UiTheme.TEXT_MUTED, UiTheme.TEXT_PRIMARY)
+            ModernUiRenderer.drawRoundedBox(
+                guiGraphics = guiGraphics,
+                x = px.toFloat(),
+                y = cy.toFloat(),
+                w = w.toFloat(),
+                h = 14f,
+                radius = UiTheme.RADIUS_BUTTON,
+                fillColor = fill,
+                borderThickness = if (selected) 1.5f else 1.0f,
+                borderColor = border
+            )
+            RadialRenderUtils.drawScaledCenteredText(
                 guiGraphics = guiGraphics,
                 font = font,
-                x = px,
-                y = cy,
-                w = w,
-                h = 14,
-                radius = UiTheme.RADIUS_BUTTON,
-                label = label,
-                hoverT = hoverAnimator.step("particle_density_${density.name}", hovered, dt),
-                fillNormal = if (selected) UiTheme.EMERALD_FILL_SOFT else UiTheme.CARD_BG_SOFT,
-                fillHover = if (selected) UiTheme.EMERALD_FILL_HOVER else UiTheme.CARD_BG_HOVER,
-                borderNormal = if (selected) UiTheme.EMERALD_ACCENT else UiTheme.PANEL_BORDER,
-                borderHover = if (selected) UiTheme.EMERALD_ACCENT else UiTheme.CARD_BORDER_HOVER,
-                textNormal = if (selected) UiTheme.EMERALD_TEXT else UiTheme.TEXT_MUTED,
-                textHover = UiTheme.TEXT_PRIMARY,
-                scale = 0.68f
+                text = RadialRenderUtils.ellipsize(font, label, ((w - 8) / 0.68f).roundToInt().coerceAtLeast(8)),
+                centerX = px + w * 0.5f,
+                centerY = cy + 7.2f,
+                scale = 0.68f,
+                color = txtCol,
+                shadow = false
             )
             clickRegions += ClickRegion(px, cy, w, 14) {
                 blurActiveField(commit = true)
@@ -731,32 +756,52 @@ class ThemeAppearanceOverlay(
         }
         cy += 14 + sectionGap
 
-        // 6. Ring Pulse Toggle + Reset Theme to Default
+        // 6. Ring Pulse Switch + Reset Theme to Default
         val halfGap = 4
-        val pulseW = ((cw - halfGap) * 0.50f).roundToInt()
+        val pulseW = ((cw - halfGap) * 0.54f).roundToInt()
         val resetW = cw - pulseW - halfGap
         val pulseOn = resolved.profile.pulseAnimation
-        val pulseLabel = Component.translatable(
-            if (pulseOn) "easykeybind.themes.pulse.on" else "easykeybind.themes.pulse.off"
-        ).string
         val pulseHover = mouseX in cx..(cx + pulseW) && mouseY in cy..(cy + 15)
-        ModernUiRenderer.drawModernButton(
+        val pulseHoverT = hoverAnimator.step("theme_pulse", pulseHover, dt)
+        val switchAnimT = switchAnimator.step("theme_pulse_switch", pulseOn, dt)
+        val pulseRowFill = ModernUiRenderer.lerpColor(pulseHoverT, UiTheme.CARD_BG_SOFT, UiTheme.CARD_BG_HOVER)
+        val pulseRowBorder = if (pulseOn) UiTheme.EMERALD_BORDER else ModernUiRenderer.lerpColor(pulseHoverT, UiTheme.PANEL_BORDER, UiTheme.CARD_BORDER_HOVER)
+        ModernUiRenderer.drawRoundedBox(
+            guiGraphics = guiGraphics,
+            x = cx.toFloat(),
+            y = cy.toFloat(),
+            w = pulseW.toFloat(),
+            h = 15f,
+            radius = UiTheme.RADIUS_BUTTON,
+            fillColor = pulseRowFill,
+            borderThickness = 1.0f,
+            borderColor = pulseRowBorder
+        )
+        val switchW = 22
+        val switchH = 11
+        val switchX = cx + pulseW - switchW - 4
+        val switchY = cy + 2
+        val pulseLabelMaxW = ((switchX - cx - 6) / 0.66f).roundToInt().coerceAtLeast(16)
+        val pulseTitle = RadialRenderUtils.ellipsize(font, "Ring Pulse", pulseLabelMaxW)
+        RadialRenderUtils.drawScaledCenteredText(
             guiGraphics = guiGraphics,
             font = font,
-            x = cx,
-            y = cy,
-            w = pulseW,
-            h = 15,
-            radius = UiTheme.RADIUS_BUTTON,
-            label = pulseLabel,
-            hoverT = hoverAnimator.step("theme_pulse", pulseHover, dt),
-            fillNormal = if (pulseOn) UiTheme.EMERALD_FILL_SOFT else UiTheme.CARD_BG_SOFT,
-            fillHover = if (pulseOn) UiTheme.EMERALD_FILL_HOVER else UiTheme.CARD_BG_HOVER,
-            borderNormal = if (pulseOn) UiTheme.EMERALD_BORDER else UiTheme.PANEL_BORDER,
-            borderHover = if (pulseOn) UiTheme.EMERALD_ACCENT else UiTheme.CARD_BORDER_HOVER,
-            textNormal = if (pulseOn) UiTheme.EMERALD_TEXT else UiTheme.TEXT_MUTED,
-            textHover = UiTheme.TEXT_PRIMARY,
-            scale = 0.68f
+            text = pulseTitle,
+            centerX = cx + (switchX - cx) * 0.5f,
+            centerY = cy + 7.5f,
+            scale = 0.66f,
+            color = if (pulseOn) UiTheme.TEXT_PRIMARY else UiTheme.TEXT_SECONDARY,
+            shadow = false
+        )
+        ModernUiRenderer.drawModernSwitch(
+            guiGraphics = guiGraphics,
+            x = switchX,
+            y = switchY,
+            width = switchW,
+            height = switchH,
+            enabled = pulseOn,
+            animT = switchAnimT,
+            hoverT = pulseHoverT
         )
         clickRegions += ClickRegion(cx, cy, pulseW, 15) {
             blurActiveField(commit = true)
@@ -795,7 +840,7 @@ class ThemeAppearanceOverlay(
         }
         cy += 15 + (if (compact) 4 else 6)
 
-        guiGraphics.fill(cx, cy, cx + cw, cy + 1, UiTheme.DIVIDER)
+        ModernUiRenderer.drawDivider(guiGraphics, cx, cy, cw)
         cy += (if (compact) 3 else 5)
 
         // 7. Save as Custom Theme
@@ -861,24 +906,12 @@ class ThemeAppearanceOverlay(
         mouseY: Int,
         dt: Float
     ) {
-        ModernUiRenderer.drawRoundedRect(
-            guiGraphics,
-            previewX,
-            previewY,
-            previewW,
-            previewH,
-            UiTheme.RADIUS_CARD,
-            UiTheme.PANEL_BG_DEEP
-        )
-        ModernUiRenderer.drawRoundedOutline(
-            guiGraphics,
-            previewX,
-            previewY,
-            previewW,
-            previewH,
-            UiTheme.RADIUS_CARD,
-            UiTheme.BORDER_THICKNESS,
-            UiTheme.PANEL_BORDER_SUBTLE
+        ModernUiRenderer.drawSubPanel(
+            guiGraphics = guiGraphics,
+            x = previewX,
+            y = previewY,
+            w = previewW,
+            h = previewH
         )
 
         val resolved = bridge.getResolvedActiveTheme()
@@ -1163,8 +1196,17 @@ class ThemeAppearanceOverlay(
     }
 
     private fun renderFooter(guiGraphics: GuiGraphics, font: Font) {
-        val footerY = modalY + modalH - 14
+        val footerCenterY = modalY + modalH - 11
         val showStatus = statusMessage != null && System.currentTimeMillis() < statusUntilMs
+        val escW = ModernUiRenderer.drawKeycapHint(
+            guiGraphics = guiGraphics,
+            font = font,
+            keyLabel = "ESC",
+            x = modalX + 10,
+            centerY = footerCenterY,
+            scale = 0.66f
+        )
+        val textX = modalX + 14 + escW
         val msg = if (showStatus) {
             statusMessage!!
         } else {
@@ -1173,9 +1215,9 @@ class ThemeAppearanceOverlay(
         val color = if (showStatus) statusColor else UiTheme.TEXT_MUTED
         val pose = guiGraphics.pose()
         pose.pushPose()
-        pose.translate((modalX + 10).toFloat(), footerY.toFloat(), 0f)
-        pose.scale(0.74f, 0.74f, 1f)
-        val clipped = RadialRenderUtils.ellipsize(font, msg, ((modalW - 20) / 0.74f).roundToInt())
+        pose.translate(textX.toFloat(), (footerCenterY - 3).toFloat(), 0f)
+        pose.scale(0.72f, 0.72f, 1f)
+        val clipped = RadialRenderUtils.ellipsize(font, msg, ((modalX + modalW - 10 - textX) / 0.72f).roundToInt().coerceAtLeast(24))
         guiGraphics.drawString(font, clipped, 0, 0, color, false)
         pose.popPose()
     }
@@ -1236,23 +1278,23 @@ class ThemeAppearanceOverlay(
 
         if (selectedAll && text.isNotEmpty()) {
             val selW = min(w - 6, (font.width(clipped) * textScale).roundToInt() + 2)
-            guiGraphics.fill(x + 3, y + 2, x + 3 + selW, y + h - 2, ModernUiRenderer.withAlpha(UiTheme.CYAN_ACCENT, 0.36f))
+            ModernUiRenderer.drawRoundedRect(
+                guiGraphics,
+                x + 3,
+                y + 2,
+                selW,
+                h - 4,
+                2.0f,
+                ModernUiRenderer.withAlpha(UiTheme.CYAN_ACCENT, 0.36f)
+            )
         }
 
         val pose = guiGraphics.pose()
         pose.pushPose()
-        pose.translate((x + 4).toFloat(), (y + (h - 6) * 0.5f), 0f)
+        pose.translate((x + 4).toFloat(), (y + ((h - 6) * 0.5f).roundToInt()).toFloat(), 0f)
         pose.scale(textScale, textScale, 1f)
         guiGraphics.drawString(font, clipped, 0, 0, color, false)
         pose.popPose()
-    }
-
-    private fun drawPaletteIcon(guiGraphics: GuiGraphics, x: Int, y: Int) {
-        ModernUiRenderer.drawRoundedRect(guiGraphics, x, y, 9, 9, 3f, UiTheme.CARD_BG)
-        ModernUiRenderer.drawRoundedOutline(guiGraphics, x, y, 9, 9, 3f, 1.0f, UiTheme.CYAN_BORDER)
-        guiGraphics.fill(x + 2, y + 2, x + 4, y + 4, UiTheme.CYAN_ACCENT)
-        guiGraphics.fill(x + 5, y + 2, x + 7, y + 4, UiTheme.AMBER_ACCENT)
-        guiGraphics.fill(x + 3, y + 5, x + 6, y + 7, UiTheme.SECONDARY_ACCENT)
     }
 
     private fun focusField(next: ActiveTextField) {

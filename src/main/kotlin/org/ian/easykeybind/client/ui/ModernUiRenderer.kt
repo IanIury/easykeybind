@@ -11,6 +11,7 @@ import net.minecraft.client.renderer.GameRenderer
 import net.minecraft.util.Mth
 import org.joml.Matrix4f
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.max
@@ -19,12 +20,14 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 
 /**
- * Shared 2D Modern UI rendering primitives & frame-independent Mth.lerp animation helpers.
- * Uses Minecraft's Tesselator/BufferUploader with smooth alpha blending and anti-aliased edges.
+ * Shared 2D Modern UI rendering primitives, single-pass SDF shader geometry,
+ * and frame-independent Mth.lerp animation helpers.
  */
 object ModernUiRenderer {
 
     private const val CORNER_SEGMENTS = 6
+
+    enum class ChevronDirection { RIGHT, DOWN, LEFT, UP }
 
     // --- Animation & Interpolation Helpers ---
 
@@ -60,6 +63,26 @@ object ModernUiRenderer {
             } else {
                 states[key] = snapped
             }
+            return snapped
+        }
+
+        fun clear() {
+            states.clear()
+        }
+    }
+
+    /**
+     * Tracks smooth 0f..1f switch knob interpolation per toggle key without sudden jumps.
+     */
+    class SwitchAnimator(private val speed: Float = 18f) {
+        private val states = HashMap<Any, Float>()
+
+        fun step(key: Any, enabled: Boolean, dtSeconds: Float): Float {
+            val target = if (enabled) 1f else 0f
+            val cur = states[key] ?: target
+            val next = Mth.lerp(expLerpFactor(speed, dtSeconds), cur, target)
+            val snapped = if (abs(next - target) < 0.004f) target else next
+            states[key] = snapped
             return snapped
         }
 
@@ -200,6 +223,134 @@ object ModernUiRenderer {
         BufferUploader.drawWithShader(strip.buildOrThrow())
     }
 
+    private fun argbToRgbaFloats(argb: Int): FloatArray {
+        val a = ((argb ushr 24) and 0xFF) / 255f
+        val r = ((argb ushr 16) and 0xFF) / 255f
+        val g = ((argb ushr 8) and 0xFF) / 255f
+        val b = (argb and 0xFF) / 255f
+        return floatArrayOf(r, g, b, a)
+    }
+
+    private fun restoreGlState() {
+        RenderSystem.setShader(GameRenderer::getPositionColorShader)
+        RenderSystem.setShaderColor(1f, 1f, 1f, 1f)
+        RenderSystem.enableBlend()
+        RenderSystem.defaultBlendFunc()
+        RenderSystem.enableCull()
+    }
+
+    private fun tryDrawSdfRoundedBox(
+        guiGraphics: GuiGraphics,
+        x: Float,
+        y: Float,
+        w: Float,
+        h: Float,
+        radius: Float,
+        fillColor: Int,
+        borderThickness: Float,
+        borderColor: Int,
+        glowSpread: Float,
+        glowColor: Int,
+        topHighlightAlpha: Float
+    ): Boolean {
+        val shader = ModernUiShaders.sdfRoundedRectShader ?: return false
+        if (w <= 0.2f || h <= 0.2f) return true
+
+        val halfW = w * 0.5f
+        val halfH = h * 0.5f
+        val clampedR = radius.coerceIn(0f, min(halfW, halfH))
+        val pad = max(1.25f, glowSpread + 1.0f)
+
+        val borderFloats = argbToRgbaFloats(borderColor)
+        val glowFloats = argbToRgbaFloats(glowColor)
+
+        shader.getUniform("RectHalfSize")?.set(halfW, halfH)
+        shader.getUniform("Radius")?.set(clampedR)
+        shader.getUniform("BorderWidth")?.set(borderThickness.coerceAtLeast(0f))
+        shader.getUniform("BorderColor")?.set(borderFloats[0], borderFloats[1], borderFloats[2], borderFloats[3])
+        shader.getUniform("GlowSpread")?.set(glowSpread.coerceAtLeast(0f))
+        shader.getUniform("GlowColor")?.set(glowFloats[0], glowFloats[1], glowFloats[2], glowFloats[3])
+        shader.getUniform("TopHighlightAlpha")?.set(topHighlightAlpha.coerceIn(0f, 1f))
+
+        guiGraphics.flush()
+        val matrix = guiGraphics.pose().last().pose()
+        RenderSystem.enableBlend()
+        RenderSystem.defaultBlendFunc()
+        RenderSystem.disableCull()
+        RenderSystem.setShaderColor(1f, 1f, 1f, 1f)
+        RenderSystem.setShader { shader }
+
+        val minX = x - pad
+        val minY = y - pad
+        val maxX = x + w + pad
+        val maxY = y + h + pad
+        val uMax = halfW + pad
+        val vMax = halfH + pad
+
+        val buf = Tesselator.getInstance().begin(VertexFormat.Mode.QUADS, DefaultVertexFormat.POSITION_TEX_COLOR)
+        buf.addVertex(matrix, minX, maxY, 0f).setUv(-uMax, vMax).setColor(fillColor)
+        buf.addVertex(matrix, maxX, maxY, 0f).setUv(uMax, vMax).setColor(fillColor)
+        buf.addVertex(matrix, maxX, minY, 0f).setUv(uMax, -vMax).setColor(fillColor)
+        buf.addVertex(matrix, minX, minY, 0f).setUv(-uMax, -vMax).setColor(fillColor)
+        BufferUploader.drawWithShader(buf.buildOrThrow())
+
+        restoreGlState()
+        return true
+    }
+
+    /**
+     * Draws a rounded box with fill + border + optional glow + optional curved top inner highlight
+     * in a single SDF shader pass (with clean triangle-mesh fallback if shader is not loaded yet).
+     */
+    fun drawRoundedBox(
+        guiGraphics: GuiGraphics,
+        x: Float,
+        y: Float,
+        w: Float,
+        h: Float,
+        radius: Float,
+        fillColor: Int,
+        borderThickness: Float = 0f,
+        borderColor: Int = 0,
+        glowSpread: Float = 0f,
+        glowColor: Int = 0,
+        topHighlightAlpha: Float = 0f
+    ) {
+        if (w <= 0.2f || h <= 0.2f) return
+        val hasFill = ((fillColor ushr 24) and 0xFF) > 0
+        val hasBorder = borderThickness > 0.05f && ((borderColor ushr 24) and 0xFF) > 0
+        val hasGlow = glowSpread > 0.05f && ((glowColor ushr 24) and 0xFF) > 0
+        if (!hasFill && !hasBorder && !hasGlow) return
+
+        if (tryDrawSdfRoundedBox(
+                guiGraphics = guiGraphics,
+                x = x,
+                y = y,
+                w = w,
+                h = h,
+                radius = radius,
+                fillColor = fillColor,
+                borderThickness = borderThickness,
+                borderColor = borderColor,
+                glowSpread = glowSpread,
+                glowColor = glowColor,
+                topHighlightAlpha = topHighlightAlpha
+            )
+        ) {
+            return
+        }
+
+        if (hasGlow) {
+            drawDropShadow(guiGraphics, x, y - 2f, w, h, radius, glowSpread, ((glowColor ushr 24) and 0xFF) / 255f)
+        }
+        if (hasFill) {
+            drawRoundedRectFallback(guiGraphics, x, y, w, h, radius, fillColor)
+        }
+        if (hasBorder) {
+            drawRoundedOutlineFallback(guiGraphics, x, y, w, h, radius, borderThickness, borderColor)
+        }
+    }
+
     // --- 2D Primitives ---
 
     fun drawRoundedRect(
@@ -227,13 +378,37 @@ object ModernUiRenderer {
         val alpha = (color ushr 24) and 0xFF
         if (alpha == 0) return
 
-        val clampedR = radius.coerceIn(0f, min(w, h) * 0.5f)
-        if (clampedR <= 0.4f) {
-            guiGraphics.fill(x.roundToInt(), y.roundToInt(), (x + w).roundToInt(), (y + h).roundToInt(), color)
+        if (tryDrawSdfRoundedBox(
+                guiGraphics = guiGraphics,
+                x = x,
+                y = y,
+                w = w,
+                h = h,
+                radius = radius,
+                fillColor = color,
+                borderThickness = 0f,
+                borderColor = 0,
+                glowSpread = 0f,
+                glowColor = 0,
+                topHighlightAlpha = 0f
+            )
+        ) {
             return
         }
+        drawRoundedRectFallback(guiGraphics, x, y, w, h, radius, color)
+    }
 
-        val feather = min(0.55f, clampedR * 0.25f)
+    private fun drawRoundedRectFallback(
+        guiGraphics: GuiGraphics,
+        x: Float,
+        y: Float,
+        w: Float,
+        h: Float,
+        radius: Float,
+        color: Int
+    ) {
+        val clampedR = radius.coerceIn(0f, min(w, h) * 0.5f)
+        val feather = if (clampedR > 0.4f) min(0.55f, clampedR * 0.25f) else 0f
         val innerPts = buildRoundedPerimeter(
             x + feather,
             y + feather,
@@ -263,7 +438,7 @@ object ModernUiRenderer {
             drawClosedRingStrip(matrix, outerPts, innerPts, zeroAlpha, color)
         }
 
-        RenderSystem.enableCull()
+        restoreGlState()
     }
 
     fun drawRoundedOutline(
@@ -293,6 +468,36 @@ object ModernUiRenderer {
         val alpha = (color ushr 24) and 0xFF
         if (alpha == 0) return
 
+        if (tryDrawSdfRoundedBox(
+                guiGraphics = guiGraphics,
+                x = x,
+                y = y,
+                w = w,
+                h = h,
+                radius = radius,
+                fillColor = 0x00000000,
+                borderThickness = thickness.coerceAtMost(min(w, h) * 0.48f),
+                borderColor = color,
+                glowSpread = 0f,
+                glowColor = 0,
+                topHighlightAlpha = 0f
+            )
+        ) {
+            return
+        }
+        drawRoundedOutlineFallback(guiGraphics, x, y, w, h, radius, thickness, color)
+    }
+
+    private fun drawRoundedOutlineFallback(
+        guiGraphics: GuiGraphics,
+        x: Float,
+        y: Float,
+        w: Float,
+        h: Float,
+        radius: Float,
+        thickness: Float,
+        color: Int
+    ) {
         val clampedR = radius.coerceIn(0f, min(w, h) * 0.5f)
         val t = thickness.coerceAtMost(min(w, h) * 0.45f)
         val outerPts = buildRoundedPerimeter(x, y, w, h, clampedR)
@@ -313,7 +518,7 @@ object ModernUiRenderer {
 
         drawClosedRingStrip(matrix, outerPts, innerPts, color, color)
 
-        RenderSystem.enableCull()
+        restoreGlState()
     }
 
     fun drawDropShadow(
@@ -373,12 +578,12 @@ object ModernUiRenderer {
         drawClosedRingStrip(matrix, midPts, rimPts, aMid, aCore)
         drawClosedRingStrip(matrix, outerPts, midPts, aEdge, aMid)
 
-        RenderSystem.enableCull()
+        restoreGlState()
     }
 
     /**
-     * Draws a dark translucent Figma-style floating panel with optional soft drop shadow,
-     * configurable border thickness/glow, and optional soft top inner specular rim.
+     * Draws a dark translucent floating panel in a single pass with soft drop shadow,
+     * anti-aliased SDF rounded corners, border glow, and curved top inner specular rim.
      */
     fun drawFloatingPanel(
         guiGraphics: GuiGraphics,
@@ -390,7 +595,7 @@ object ModernUiRenderer {
         fillColor: Int = UiTheme.PANEL_BG,
         borderColor: Int = UiTheme.PANEL_BORDER,
         shadowSpread: Float = 8f,
-        shadowAlpha: Float = 0.38f,
+        shadowAlpha: Float = 0.34f,
         topHighlight: Boolean = true,
         borderThickness: Float = UiTheme.BORDER_THICKNESS,
         borderGlow: Boolean = UiTheme.BORDER_GLOW
@@ -398,24 +603,281 @@ object ModernUiRenderer {
         if (shadowSpread > 0.5f && shadowAlpha > 0.01f) {
             drawDropShadow(guiGraphics, x, y, w, h, radius, shadowSpread, shadowAlpha)
         }
-        drawRoundedRect(guiGraphics, x, y, w, h, radius, fillColor)
-        if (topHighlight && w > 12 && h > 6) {
-            val inset = radius.coerceIn(2f, 6f).roundToInt()
-            guiGraphics.fill(x + inset, y + 1, x + w - inset, y + 2, UiTheme.PANEL_TOP_HIGHLIGHT)
+        drawRoundedBox(
+            guiGraphics = guiGraphics,
+            x = x.toFloat(),
+            y = y.toFloat(),
+            w = w.toFloat(),
+            h = h.toFloat(),
+            radius = radius,
+            fillColor = fillColor,
+            borderThickness = borderThickness,
+            borderColor = borderColor,
+            glowSpread = if (borderGlow) 2.5f else 0f,
+            glowColor = if (borderGlow) withAlpha(borderColor, 0.24f) else 0,
+            topHighlightAlpha = if (topHighlight) 0.12f else 0f
+        )
+    }
+
+    fun drawSubPanel(
+        guiGraphics: GuiGraphics,
+        x: Int,
+        y: Int,
+        w: Int,
+        h: Int,
+        radius: Float = UiTheme.RADIUS_SUBPANEL,
+        fillColor: Int = UiTheme.SUBPANEL_BG,
+        borderColor: Int = UiTheme.SUBPANEL_BORDER
+    ) {
+        drawRoundedBox(
+            guiGraphics = guiGraphics,
+            x = x.toFloat(),
+            y = y.toFloat(),
+            w = w.toFloat(),
+            h = h.toFloat(),
+            radius = radius,
+            fillColor = fillColor,
+            borderThickness = 1.0f,
+            borderColor = borderColor,
+            topHighlightAlpha = 0.06f
+        )
+    }
+
+    fun drawDivider(
+        guiGraphics: GuiGraphics,
+        x: Int,
+        y: Int,
+        w: Int,
+        h: Int = 1,
+        color: Int = UiTheme.DIVIDER
+    ) {
+        drawRoundedRect(guiGraphics, x.toFloat(), y.toFloat(), w.toFloat(), h.toFloat(), 0f, color)
+    }
+
+    fun drawModernSwitch(
+        guiGraphics: GuiGraphics,
+        x: Int,
+        y: Int,
+        width: Int = 26,
+        height: Int = 14,
+        enabled: Boolean,
+        animT: Float = if (enabled) 1f else 0f,
+        hoverT: Float = 0f,
+        onColor: Int = UiTheme.SWITCH_ON,
+        offColor: Int = UiTheme.SWITCH_OFF
+    ) {
+        val t = animT.coerceIn(0f, 1f)
+        val ht = hoverT.coerceIn(0f, 1f)
+        val radius = height * 0.5f
+        val baseTrack = lerpColor(t, offColor, onColor)
+        val trackColor = lerpColor(ht * 0.18f, baseTrack, 0xFFFFFFFF.toInt())
+        val border = lerpColor(t, 0x36FFFFFF, withAlpha(onColor, 0.90f))
+
+        drawRoundedBox(
+            guiGraphics = guiGraphics,
+            x = x.toFloat(),
+            y = y.toFloat(),
+            w = width.toFloat(),
+            h = height.toFloat(),
+            radius = radius,
+            fillColor = trackColor,
+            borderThickness = 1.0f,
+            borderColor = border,
+            glowSpread = if (ht > 0.05f) 2.0f * ht else 0f,
+            glowColor = if (ht > 0.05f) withAlpha(trackColor, 0.25f * ht) else 0
+        )
+
+        val knobMargin = 2.0f
+        val knobDia = max(4f, height - knobMargin * 2f)
+        val minCenterX = x + height * 0.5f
+        val maxCenterX = x + width - height * 0.5f
+        val knobCx = Mth.lerp(t, minCenterX, maxCenterX)
+        val knobX = knobCx - knobDia * 0.5f
+        val knobY = y + (height - knobDia) * 0.5f
+        drawRoundedBox(
+            guiGraphics = guiGraphics,
+            x = knobX,
+            y = knobY,
+            w = knobDia,
+            h = knobDia,
+            radius = knobDia * 0.5f,
+            fillColor = UiTheme.SLIDER_THUMB,
+            borderThickness = 0.6f,
+            borderColor = 0x33000000
+        )
+    }
+
+    fun drawModernSlider(
+        guiGraphics: GuiGraphics,
+        x: Int,
+        trackCenterY: Int,
+        width: Int,
+        ratio: Float,
+        hoverT: Float = 0f,
+        dragging: Boolean = false,
+        accentColor: Int = UiTheme.CYAN_ACCENT
+    ) {
+        val clamped = ratio.coerceIn(0f, 1f)
+        val ht = (if (dragging) 1f else hoverT).coerceIn(0f, 1f)
+        val trackH = 4f
+        val trackY = trackCenterY - trackH * 0.5f
+
+        drawRoundedRect(guiGraphics, x.toFloat(), trackY, width.toFloat(), trackH, 2f, UiTheme.SLIDER_TRACK_BG)
+        val fillW = (width * clamped).coerceAtLeast(if (clamped > 0.01f) 4f else 0f)
+        if (fillW > 0f) {
+            drawRoundedRect(guiGraphics, x.toFloat(), trackY, fillW, trackH, 2f, accentColor)
         }
-        if (borderGlow) {
-            drawRoundedOutline(
-                guiGraphics,
-                x - 1f,
-                y - 1f,
-                w + 2f,
-                h + 2f,
-                radius + 1f,
-                2.2f,
-                withAlpha(borderColor, 0.24f)
-            )
+
+        val thumbDia = 12f
+        val thumbR = 6f
+        val thumbCx = x + width * clamped
+        drawRoundedBox(
+            guiGraphics = guiGraphics,
+            x = thumbCx - thumbR,
+            y = trackCenterY - thumbR,
+            w = thumbDia,
+            h = thumbDia,
+            radius = thumbR,
+            fillColor = UiTheme.SLIDER_THUMB,
+            borderThickness = 1.25f,
+            borderColor = accentColor,
+            glowSpread = if (ht > 0.02f) 3.5f * ht else 0f,
+            glowColor = if (ht > 0.02f) withAlpha(accentColor, 0.35f * ht) else 0
+        )
+    }
+
+    /**
+     * Renders a pill-shaped keyboard keycap hint badge (background `#1E293B`, border `#44FFFFFF`,
+     * horizontal padding 6px, vertical padding 4px) and returns its rendered width in pixels.
+     */
+    fun drawKeycapHint(
+        guiGraphics: GuiGraphics,
+        font: Font,
+        keyLabel: String,
+        x: Int,
+        centerY: Int,
+        scale: Float = 0.72f,
+        textColor: Int = UiTheme.TEXT_PRIMARY,
+        bgColor: Int = UiTheme.KEYCAP_HINT_BG,
+        borderColor: Int = UiTheme.KEYCAP_HINT_BORDER
+    ): Int {
+        val textW = (font.width(keyLabel) * scale).roundToInt()
+        val textH = (font.lineHeight * scale).roundToInt()
+        val w = (textW + 12).coerceAtLeast(18)
+        val h = (textH + 8).coerceAtLeast(14)
+        val topY = (centerY - h * 0.5f).roundToInt()
+        drawRoundedBox(
+            guiGraphics = guiGraphics,
+            x = x.toFloat(),
+            y = topY.toFloat(),
+            w = w.toFloat(),
+            h = h.toFloat(),
+            radius = 4.5f,
+            fillColor = bgColor,
+            borderThickness = 1.0f,
+            borderColor = borderColor
+        )
+        RadialRenderUtils.drawScaledCenteredText(
+            guiGraphics = guiGraphics,
+            font = font,
+            text = keyLabel,
+            centerX = x + w * 0.5f,
+            centerY = centerY.toFloat(),
+            scale = scale,
+            color = textColor,
+            shadow = false
+        )
+        return w
+    }
+
+    fun drawVectorCross(
+        guiGraphics: GuiGraphics,
+        cx: Float,
+        cy: Float,
+        size: Float,
+        thickness: Float = 1.4f,
+        color: Int
+    ) {
+        val r = size * 0.5f
+        RadialRenderUtils.drawSmoothLine(guiGraphics, cx - r, cy - r, cx + r, cy + r, thickness, color)
+        RadialRenderUtils.drawSmoothLine(guiGraphics, cx - r, cy + r, cx + r, cy - r, thickness, color)
+    }
+
+    fun drawVectorCheck(
+        guiGraphics: GuiGraphics,
+        cx: Float,
+        cy: Float,
+        size: Float,
+        thickness: Float = 1.5f,
+        color: Int
+    ) {
+        val r = size * 0.5f
+        RadialRenderUtils.drawSmoothLine(guiGraphics, cx - r * 0.9f, cy + r * 0.05f, cx - r * 0.2f, cy + r * 0.75f, thickness, color)
+        RadialRenderUtils.drawSmoothLine(guiGraphics, cx - r * 0.2f, cy + r * 0.75f, cx + r * 0.95f, cy - r * 0.65f, thickness, color)
+    }
+
+    fun drawVectorChevron(
+        guiGraphics: GuiGraphics,
+        cx: Float,
+        cy: Float,
+        size: Float,
+        direction: ChevronDirection,
+        thickness: Float = 1.4f,
+        color: Int
+    ) {
+        val r = size * 0.5f
+        when (direction) {
+            ChevronDirection.RIGHT -> {
+                RadialRenderUtils.drawSmoothLine(guiGraphics, cx - r * 0.45f, cy - r * 0.8f, cx + r * 0.45f, cy, thickness, color)
+                RadialRenderUtils.drawSmoothLine(guiGraphics, cx + r * 0.45f, cy, cx - r * 0.45f, cy + r * 0.8f, thickness, color)
+            }
+            ChevronDirection.DOWN -> {
+                RadialRenderUtils.drawSmoothLine(guiGraphics, cx - r * 0.8f, cy - r * 0.38f, cx, cy + r * 0.45f, thickness, color)
+                RadialRenderUtils.drawSmoothLine(guiGraphics, cx, cy + r * 0.45f, cx + r * 0.8f, cy - r * 0.38f, thickness, color)
+            }
+            ChevronDirection.LEFT -> {
+                RadialRenderUtils.drawSmoothLine(guiGraphics, cx + r * 0.45f, cy - r * 0.8f, cx - r * 0.45f, cy, thickness, color)
+                RadialRenderUtils.drawSmoothLine(guiGraphics, cx - r * 0.45f, cy, cx + r * 0.45f, cy + r * 0.8f, thickness, color)
+            }
+            ChevronDirection.UP -> {
+                RadialRenderUtils.drawSmoothLine(guiGraphics, cx - r * 0.8f, cy + r * 0.38f, cx, cy - r * 0.45f, thickness, color)
+                RadialRenderUtils.drawSmoothLine(guiGraphics, cx, cy - r * 0.45f, cx + r * 0.8f, cy + r * 0.38f, thickness, color)
+            }
         }
-        drawRoundedOutline(guiGraphics, x.toFloat(), y.toFloat(), w.toFloat(), h.toFloat(), radius, borderThickness, borderColor)
+    }
+
+    fun drawVectorArrow(
+        guiGraphics: GuiGraphics,
+        cx: Float,
+        cy: Float,
+        size: Float,
+        pointUp: Boolean,
+        thickness: Float = 1.45f,
+        color: Int
+    ) {
+        val r = size * 0.5f
+        val sign = if (pointUp) -1f else 1f
+        val tipY = cy + sign * r * 0.85f
+        val baseY = cy - sign * r * 0.85f
+        RadialRenderUtils.drawSmoothLine(guiGraphics, cx, baseY, cx, tipY, thickness, color)
+        RadialRenderUtils.drawSmoothLine(guiGraphics, cx, tipY, cx - r * 0.68f, tipY - sign * r * 0.65f, thickness, color)
+        RadialRenderUtils.drawSmoothLine(guiGraphics, cx, tipY, cx + r * 0.68f, tipY - sign * r * 0.65f, thickness, color)
+    }
+
+    fun drawVectorPlusMinus(
+        guiGraphics: GuiGraphics,
+        cx: Float,
+        cy: Float,
+        size: Float,
+        isPlus: Boolean,
+        thickness: Float = 1.45f,
+        color: Int
+    ) {
+        val r = size * 0.5f
+        RadialRenderUtils.drawSmoothLine(guiGraphics, cx - r, cy, cx + r, cy, thickness, color)
+        if (isPlus) {
+            RadialRenderUtils.drawSmoothLine(guiGraphics, cx, cy - r, cx, cy + r, thickness, color)
+        }
     }
 
     fun drawPillBadge(
@@ -543,27 +1005,25 @@ object ModernUiRenderer {
         // 1. Bottom bevel skirt (3D physical keycap depth)
         drawRoundedRect(guiGraphics, fx, fy, fw, fh, r, skirtFill)
 
-        // 2. Elevated top face (either solid or clean diagonal split inside the rounded polygon)
+        // 2. Elevated top face (either solid SDF pass or crisp diagonal split + border)
         if (!isDualSplit) {
-            drawRoundedRect(guiGraphics, fx, fy, fw, faceH, r, topFill)
-        } else {
-            drawDiagonalRoundedFace(guiGraphics, fx, fy, fw, faceH, r, topFill, modTopFill)
-        }
-
-        // 3. Subtle top inner specular sheen
-        if (fw > 10f && faceH > 6f) {
-            val inset = min(r, 3.5f).roundToInt().coerceAtLeast(2)
-            guiGraphics.fill(x + inset, y + 1, x + w - inset, y + 2, 0x20FFFFFF)
-        }
-
-        // 4. Crisp 1px rounded border
-        if (!isDualSplit) {
+            drawRoundedBox(
+                guiGraphics = guiGraphics,
+                x = fx,
+                y = fy,
+                w = fw,
+                h = faceH,
+                radius = r,
+                fillColor = topFill,
+                topHighlightAlpha = 0.12f
+            )
             drawRoundedOutline(guiGraphics, fx, fy, fw, fh, r, 1.0f, borderColor)
         } else {
+            drawDiagonalRoundedFace(guiGraphics, fx, fy, fw, faceH, r, topFill, modTopFill)
             drawDiagonalRoundedOutline(guiGraphics, fx, fy, fw, fh, r, 1.0f, borderColor, modBorderColor)
         }
 
-        // 5. Optional outer/inner highlight ring (selected / search / drag target)
+        // 3. Optional outer/inner highlight ring (selected / search / drag target)
         if (selectedRingColor != 0) {
             drawRoundedOutline(guiGraphics, fx, fy, fw, fh, r, 1.5f, selectedRingColor)
         }
@@ -636,7 +1096,7 @@ object ModernUiRenderer {
             }
         }
         BufferUploader.drawWithShader(tris.buildOrThrow())
-        RenderSystem.enableCull()
+        restoreGlState()
     }
 
     private fun drawDiagonalRoundedOutline(
@@ -678,6 +1138,6 @@ object ModernUiRenderer {
             strip.addVertex(matrix, ix, iy, 0f).setColor(c)
         }
         BufferUploader.drawWithShader(strip.buildOrThrow())
-        RenderSystem.enableCull()
+        restoreGlState()
     }
 }

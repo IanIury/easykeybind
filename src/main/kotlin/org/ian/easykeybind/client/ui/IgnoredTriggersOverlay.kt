@@ -149,7 +149,7 @@ class IgnoredTriggersOverlay(
             w = closeSize,
             h = closeSize,
             radius = UiTheme.RADIUS_BUTTON,
-            label = "×",
+            label = "",
             hoverT = closeT,
             fillNormal = UiTheme.CARD_BG_SOFT,
             fillHover = UiTheme.RED_FILL_HOVER,
@@ -159,9 +159,17 @@ class IgnoredTriggersOverlay(
             textHover = UiTheme.TEXT_PRIMARY,
             scale = 0.85f
         )
+        ModernUiRenderer.drawVectorCross(
+            guiGraphics = guiGraphics,
+            cx = closeX + closeSize * 0.5f,
+            cy = closeY + closeSize * 0.5f,
+            size = 5.5f,
+            thickness = 1.4f,
+            color = ModernUiRenderer.lerpColor(closeT, UiTheme.TEXT_SECONDARY, UiTheme.TEXT_PRIMARY)
+        )
         clickRegions += ClickRegion(closeX, closeY, closeSize, closeSize, onClose)
 
-        guiGraphics.fill(panelX + 8, panelY + 26, panelX + panelWidth - 8, panelY + 27, UiTheme.DIVIDER)
+        ModernUiRenderer.drawDivider(guiGraphics, panelX + 8, panelY + 26, panelWidth - 16)
 
         // Scrollable list
         val rowH = 32
@@ -278,7 +286,7 @@ class IgnoredTriggersOverlay(
         }
 
         // Footer: "Designorar Todos desta Tecla"
-        guiGraphics.fill(panelX + 8, panelY + panelHeight - 28, panelX + panelWidth - 8, panelY + panelHeight - 27, UiTheme.DIVIDER)
+        ModernUiRenderer.drawDivider(guiGraphics, panelX + 8, panelY + panelHeight - 28, panelWidth - 16)
         val footerY = panelY + panelHeight - 23
         val allEnabled = ignoredBindings.isNotEmpty()
         val allLabel = Component.translatable("easykeybind.ignored_panel.unignore_all").string

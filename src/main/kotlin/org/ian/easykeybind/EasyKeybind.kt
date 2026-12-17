@@ -6,10 +6,12 @@ import net.neoforged.fml.common.Mod
 import net.neoforged.fml.event.lifecycle.FMLClientSetupEvent
 import net.neoforged.fml.loading.FMLPaths
 import net.neoforged.neoforge.client.event.RegisterKeyMappingsEvent
+import net.neoforged.neoforge.client.event.RegisterShadersEvent
 import net.neoforged.neoforge.client.settings.KeyConflictContext
 import org.apache.logging.log4j.Level
 import org.apache.logging.log4j.LogManager
 import org.apache.logging.log4j.Logger
+import org.ian.easykeybind.client.ui.ModernUiShaders
 import org.ian.easykeybind.core.config.KeybindConfigStore
 import org.ian.easykeybind.platform.ClientEventBridge
 import org.ian.easykeybind.platform.ClientPlatformAdapter
@@ -39,6 +41,7 @@ object EasyKeybind {
             clientTarget = {
                 MOD_BUS.addListener(::onRegisterKeyMappings)
                 MOD_BUS.addListener(::onClientSetup)
+                MOD_BUS.addListener(ModernUiShaders::onRegisterShaders)
                 ClientPlatformAdapter.registerModConfigScreen()
             },
             serverTarget = {

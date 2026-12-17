@@ -189,9 +189,9 @@ class ContextMenuOverlay(
         }
         val smartRuleBadge = if (slice.isGroup) {
             when {
-                groupRule != null -> "${groupRule.totalConditionCount} ▸"
-                memberRuleCount > 0 -> "$memberRuleCount ▸"
-                else -> "▸"
+                groupRule != null -> "${groupRule.totalConditionCount}"
+                memberRuleCount > 0 -> "$memberRuleCount"
+                else -> null
             }
         } else {
             binding.smartRule?.takeIf { !it.isEmpty }?.let { rule ->
@@ -249,7 +249,7 @@ class ContextMenuOverlay(
                 action = ContextMenuActionType.SET_CONTEXT_OVERRIDE,
                 label = Component.translatable("easykeybind.context.conflict_context").string,
                 description = Component.translatable("easykeybind.context.desc.conflict_context").string,
-                badge = "${binding.contextOverride.badgeLabel} ▸",
+                badge = binding.contextOverride.badgeLabel,
                 enabled = true,
                 tone = if (binding.contextOverride != ContextOverrideMode.DEFAULT) MenuTone.PRIORITY else MenuTone.STANDARD,
                 submenuKind = SubmenuKind.CONTEXT_OVERRIDE,
@@ -295,7 +295,7 @@ class ContextMenuOverlay(
                         action = ContextMenuActionType.TOGGLE_IGNORE,
                         label = Component.translatable("easykeybind.context.ignore").string,
                         description = Component.translatable("easykeybind.context.desc.ignore").string,
-                        badge = "▸",
+                        badge = null,
                         enabled = canIgnore,
                         tone = MenuTone.DANGER,
                         submenuKind = if (canIgnore) SubmenuKind.IGNORE_TIMING else null,
@@ -322,7 +322,7 @@ class ContextMenuOverlay(
                         action = ContextMenuActionType.SET_IGNORE_TIMING,
                         label = Component.translatable("easykeybind.context.ignore_timing").string,
                         description = Component.translatable("easykeybind.context.desc.ignore_timing").string,
-                        badge = "${binding.ignoreTiming.badgeLabel} ▸",
+                        badge = binding.ignoreTiming.badgeLabel,
                         enabled = canIgnore,
                         tone = MenuTone.MODIFIER,
                         submenuKind = if (canIgnore) SubmenuKind.IGNORE_TIMING else null,
@@ -730,9 +730,9 @@ class ContextMenuOverlay(
         )
 
         // Header bottom divider + logical group dividers
-        guiGraphics.fill(x + 8, y + headerHeight - 1, x + w - 8, y + headerHeight, UiTheme.DIVIDER)
+        ModernUiRenderer.drawDivider(guiGraphics, x + 8, y + headerHeight - 1, w - 16)
         for (divY in dividerYs) {
-            guiGraphics.fill(x + padX, divY, x + w - padX, divY + 1, UiTheme.DIVIDER)
+            ModernUiRenderer.drawDivider(guiGraphics, x + padX, divY, w - padX * 2)
         }
 
         // Action rows with smooth Mth.lerp hover transitions
@@ -785,15 +785,17 @@ class ContextMenuOverlay(
             }
             val textColor = ModernUiRenderer.lerpColor(hoverT, normalTxt, hoverTxt)
 
+            val hasSub = row.submenuKind != null
+            val chevronReserve = if (hasSub) 10 else 0
             val pillW = row.badge?.let { max(18, (font.width(it) * badgeScale).roundToInt() + 10) }
-            val badgeReserve = pillW?.let { it + 10 } ?: 0
+            val badgeReserve = (pillW?.let { it + 8 } ?: 0) + chevronReserve
             val maxLabelW = (w - padX * 2 - badgeReserve).coerceAtLeast(24)
             val clippedLabel = RadialRenderUtils.ellipsize(font, row.label, maxLabelW)
             val textY = row.y + (row.height - font.lineHeight) / 2
             guiGraphics.drawString(font, clippedLabel, x + padX, textY, textColor, false)
 
             if (row.badge != null && pillW != null) {
-                val pillX = x + w - padX - pillW
+                val pillX = x + w - padX - chevronReserve - pillW
                 val pillY = row.y + (row.height - pillH) / 2
                 val (pillFill, pillBorder, pillTxt) = when {
                     !row.enabled -> Triple(UiTheme.CARD_BG_SOFT, UiTheme.PANEL_BORDER_SUBTLE, UiTheme.TEXT_DISABLED)
@@ -814,6 +816,18 @@ class ContextMenuOverlay(
                     borderColor = pillBorder,
                     textColor = pillTxt,
                     scale = badgeScale
+                )
+            }
+            if (hasSub) {
+                val chevCol = if (!row.enabled) UiTheme.TEXT_DISABLED else textColor
+                ModernUiRenderer.drawVectorChevron(
+                    guiGraphics = guiGraphics,
+                    cx = x + w - padX - 2.5f,
+                    cy = row.y + row.height * 0.5f,
+                    size = 4.6f,
+                    direction = ModernUiRenderer.ChevronDirection.RIGHT,
+                    thickness = 1.35f,
+                    color = chevCol
                 )
             }
         }
@@ -944,7 +958,7 @@ class ContextMenuOverlay(
         sub.items.forEachIndexed { idx, entry ->
             if (entry.isDivider) {
                 val divY = entry.y + entry.height / 2
-                guiGraphics.fill(sx + padX, divY, sx + sw - padX, divY + 1, 0x33FFFFFF)
+                ModernUiRenderer.drawDivider(guiGraphics, sx + padX, divY, sw - padX * 2, color = 0x33FFFFFF)
                 return@forEachIndexed
             }
             val useViolet = defaultUseViolet || entry.isGroupTarget
@@ -1000,7 +1014,14 @@ class ContextMenuOverlay(
 
             val textY = entry.y + (entry.height - font.lineHeight) / 2
             if (entry.selected) {
-                guiGraphics.drawString(font, "✓", sx + 7, textY, entryAccent, false)
+                ModernUiRenderer.drawVectorCheck(
+                    guiGraphics = guiGraphics,
+                    cx = sx + 10.0f,
+                    cy = entry.y + entry.height * 0.5f,
+                    size = 5.5f,
+                    thickness = 1.45f,
+                    color = entryAccent
+                )
             }
             val badgeW = entry.badge?.let { max(18, (font.width(it) * badgeScale).roundToInt() + 8) }
             val badgeReserve = badgeW?.let { it + 8 } ?: 0

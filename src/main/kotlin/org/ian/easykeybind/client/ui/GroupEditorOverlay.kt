@@ -261,7 +261,7 @@ class GroupEditorOverlay(
         guiGraphics.pose().translate(0f, 0f, 415f)
 
         // Subtle backdrop scrim behind the modal
-        guiGraphics.fill(0, 0, screenWidth, screenHeight, 0x55060A12)
+        guiGraphics.fill(0, 0, screenWidth, screenHeight, UiTheme.MODAL_SCRIM)
 
         ModernUiRenderer.drawFloatingPanel(
             guiGraphics = guiGraphics,
@@ -295,7 +295,7 @@ class GroupEditorOverlay(
             w = closeSize,
             h = closeSize,
             radius = UiTheme.RADIUS_BUTTON,
-            label = "×",
+            label = "",
             hoverT = closeT,
             fillNormal = UiTheme.CARD_BG_SOFT,
             fillHover = UiTheme.RED_FILL_HOVER,
@@ -304,6 +304,14 @@ class GroupEditorOverlay(
             textNormal = UiTheme.TEXT_SECONDARY,
             textHover = UiTheme.TEXT_PRIMARY,
             scale = 0.85f
+        )
+        ModernUiRenderer.drawVectorCross(
+            guiGraphics = guiGraphics,
+            cx = closeX + closeSize * 0.5f,
+            cy = closeY + closeSize * 0.5f,
+            size = 5.5f,
+            thickness = 1.4f,
+            color = ModernUiRenderer.lerpColor(closeT, UiTheme.TEXT_SECONDARY, UiTheme.TEXT_PRIMARY)
         )
         clickRegions += ClickRegion(closeX, closeY, closeSize, closeSize, onClose)
 
@@ -337,7 +345,7 @@ class GroupEditorOverlay(
             false
         )
 
-        guiGraphics.fill(panelX + 8, panelY + 26, panelX + panelWidth - 8, panelY + 27, UiTheme.DIVIDER)
+        ModernUiRenderer.drawDivider(guiGraphics, panelX + 8, panelY + 26, panelWidth - 16)
 
         // Group Name input row
         val nameLabelStr = Component.translatable("easykeybind.group_editor.name_label").string
@@ -382,11 +390,11 @@ class GroupEditorOverlay(
                 (inputInnerMaxW / inputScale).toInt(),
                 font.width(beforeCursor)
             )
-            guiGraphics.fill(cursorPx, -1, cursorPx + 1, font.lineHeight, UiTheme.CYAN_ACCENT)
+            ModernUiRenderer.drawRoundedRect(guiGraphics, cursorPx, -1, 1, font.lineHeight + 1, 0f, UiTheme.CYAN_ACCENT)
         }
         guiGraphics.pose().popPose()
 
-        guiGraphics.fill(panelX + 8, panelY + 55, panelX + panelWidth - 8, panelY + 56, UiTheme.DIVIDER)
+        ModernUiRenderer.drawDivider(guiGraphics, panelX + 8, panelY + 55, panelWidth - 16)
 
         // Scrollable content area
         val avail = availableList()
@@ -499,7 +507,7 @@ class GroupEditorOverlay(
                         w = btnSize,
                         h = btnSize,
                         radius = UiTheme.RADIUS_BUTTON,
-                        label = "↑",
+                        label = "",
                         hoverT = upT,
                         fillNormal = UiTheme.CARD_BG_SOFT,
                         fillHover = UiTheme.CYAN_FILL_SOFT,
@@ -508,6 +516,15 @@ class GroupEditorOverlay(
                         textNormal = if (canUp) UiTheme.TEXT_SECONDARY else UiTheme.TEXT_DISABLED,
                         textHover = UiTheme.CYAN_TEXT,
                         scale = 0.78f
+                    )
+                    ModernUiRenderer.drawVectorArrow(
+                        guiGraphics = guiGraphics,
+                        cx = upX + btnSize * 0.5f,
+                        cy = btnY + btnSize * 0.5f,
+                        size = 5.5f,
+                        pointUp = true,
+                        thickness = 1.4f,
+                        color = ModernUiRenderer.lerpColor(upT, if (canUp) UiTheme.TEXT_SECONDARY else UiTheme.TEXT_DISABLED, UiTheme.CYAN_TEXT)
                     )
                     if (canUp) {
                         registerScrollClick(upX, btnY, btnSize, btnSize) {
@@ -530,7 +547,7 @@ class GroupEditorOverlay(
                         w = btnSize,
                         h = btnSize,
                         radius = UiTheme.RADIUS_BUTTON,
-                        label = "↓",
+                        label = "",
                         hoverT = downT,
                         fillNormal = UiTheme.CARD_BG_SOFT,
                         fillHover = UiTheme.CYAN_FILL_SOFT,
@@ -539,6 +556,15 @@ class GroupEditorOverlay(
                         textNormal = if (canDown) UiTheme.TEXT_SECONDARY else UiTheme.TEXT_DISABLED,
                         textHover = UiTheme.CYAN_TEXT,
                         scale = 0.78f
+                    )
+                    ModernUiRenderer.drawVectorArrow(
+                        guiGraphics = guiGraphics,
+                        cx = downX + btnSize * 0.5f,
+                        cy = btnY + btnSize * 0.5f,
+                        size = 5.5f,
+                        pointUp = false,
+                        thickness = 1.4f,
+                        color = ModernUiRenderer.lerpColor(downT, if (canDown) UiTheme.TEXT_SECONDARY else UiTheme.TEXT_DISABLED, UiTheme.CYAN_TEXT)
                     )
                     if (canDown) {
                         registerScrollClick(downX, btnY, btnSize, btnSize) {
@@ -561,7 +587,7 @@ class GroupEditorOverlay(
                         w = btnSize,
                         h = btnSize,
                         radius = UiTheme.RADIUS_BUTTON,
-                        label = "−",
+                        label = "",
                         hoverT = remT,
                         fillNormal = UiTheme.CARD_BG_SOFT,
                         fillHover = UiTheme.RED_FILL_HOVER,
@@ -570,6 +596,15 @@ class GroupEditorOverlay(
                         textNormal = if (canRemove) UiTheme.RED_TEXT else UiTheme.TEXT_DISABLED,
                         textHover = UiTheme.TEXT_PRIMARY,
                         scale = 0.82f
+                    )
+                    ModernUiRenderer.drawVectorPlusMinus(
+                        guiGraphics = guiGraphics,
+                        cx = removeX + btnSize * 0.5f,
+                        cy = btnY + btnSize * 0.5f,
+                        size = 5.5f,
+                        isPlus = false,
+                        thickness = 1.45f,
+                        color = ModernUiRenderer.lerpColor(remT, if (canRemove) UiTheme.RED_TEXT else UiTheme.TEXT_DISABLED, UiTheme.TEXT_PRIMARY)
                     )
                     if (canRemove) {
                         registerScrollClick(removeX, btnY, btnSize, btnSize) {
@@ -724,7 +759,7 @@ class GroupEditorOverlay(
 
         // Footer
         val footerTop = panelY + panelHeight - 28
-        guiGraphics.fill(panelX + 8, footerTop - 2, panelX + panelWidth - 8, footerTop - 1, UiTheme.DIVIDER)
+        ModernUiRenderer.drawDivider(guiGraphics, panelX + 8, footerTop - 2, panelWidth - 16)
 
         val btnH = 18
         val btnY = footerTop + 4

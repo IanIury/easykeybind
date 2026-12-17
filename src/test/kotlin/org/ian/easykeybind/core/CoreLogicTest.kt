@@ -3888,6 +3888,9 @@ class CoreLogicTest {
     fun `BuiltInThemes contains 6 valid themes and ThemeCustomizationState resolves overrides cleanly`() {
         assertEquals(6, BuiltInThemes.ALL.size)
         assertEquals(6, BuiltInThemes.ALL.map { it.id }.distinct().size)
+        assertEquals(0xFF111622.toInt(), BuiltInThemes.MODERN_DARK.panelBgColor)
+        assertEquals(0.90f, BuiltInThemes.MODERN_DARK.panelOpacity, 0.0001f)
+        assertEquals(0xFF94A3B8.toInt(), BuiltInThemes.MODERN_DARK.mutedTextColor)
         for (theme in BuiltInThemes.ALL) {
             assertTrue(theme.isBuiltIn)
             assertTrue(theme.radialQualitySegments in UiThemeProfile.MIN_RADIAL_SEGMENTS..UiThemeProfile.MAX_RADIAL_SEGMENTS)
@@ -4548,6 +4551,146 @@ class CoreLogicTest {
             tempDir.toFile().deleteRecursively()
         }
     }
+
+    @Test
+    fun `ignoredKeyMappings without explicit ignoreTimings fall back and normalize to ALWAYS_ON_PRESS while preserving explicit BEFORE_OPEN`() {
+        val tempDir = Files.createTempDirectory("easykeybind-drop-timing-fallback-test")
+        try {
+            // Legacy easykeybind-ignored.json with key.drop and custom ignored binds omitting ignoreTimings
+            Files.writeString(
+                tempDir.resolve("easykeybind-ignored.json"),
+                """
+                {
+                  "defaultsSeeded": true,
+                  "ignoredKeyMappings": ["key.drop", "key.inventory", "key.mod.custom_ignored"],
+                  "manuallyUnignoredTriggers": [],
+                  "ignoreTimings": {}
+                }
+                """.trimIndent()
+            )
+            val store = KeybindConfigStore(tempDir)
+            store.load()
+
+            assertTrue(store.isIgnored("key.drop"))
+            assertTrue(store.isIgnored("key.inventory"))
+            assertTrue(store.isIgnored("key.mod.custom_ignored"))
+            assertEquals(IgnoreExecutionTiming.ALWAYS_ON_PRESS, store.getIgnoreTiming("key.drop"))
+            assertEquals(IgnoreExecutionTiming.ALWAYS_ON_PRESS, store.getIgnoreTiming("key.inventory"))
+            assertEquals(IgnoreExecutionTiming.ALWAYS_ON_PRESS, store.getIgnoreTiming("key.mod.custom_ignored"))
+            // Non-ignored key still defaults to BEFORE_OPEN
+            assertEquals(IgnoreExecutionTiming.BEFORE_OPEN, store.getIgnoreTiming("key.mod.not_ignored"))
+
+            // Normalization persisted ALWAYS_ON_PRESS to disk for those ignored entries
+            val savedJson = Files.readString(tempDir.resolve("easykeybind-ignored.json"))
+            assertTrue(savedJson.contains("\"key.drop\": \"ALWAYS_ON_PRESS\""))
+            assertTrue(savedJson.contains("\"key.mod.custom_ignored\": \"ALWAYS_ON_PRESS\""))
+
+            // Explicit BEFORE_OPEN on an ignored key survives save & reload (is not overwritten by ALWAYS_ON_PRESS fallback)
+            store.setIgnoredWithTiming("key.mod.custom_ignored", ignored = true, timing = IgnoreExecutionTiming.BEFORE_OPEN)
+            val reloaded = KeybindConfigStore(tempDir)
+            reloaded.load()
+            assertTrue(reloaded.isIgnored("key.mod.custom_ignored"))
+            assertEquals(IgnoreExecutionTiming.BEFORE_OPEN, reloaded.getIgnoreTiming("key.mod.custom_ignored"))
+            assertEquals(IgnoreExecutionTiming.ALWAYS_ON_PRESS, reloaded.getIgnoreTiming("key.drop"))
+
+            // Parsing & applying a Preset 1-style JSON omitting ignoreTimings for key.drop normalizes to ALWAYS_ON_PRESS
+            val legacyPresetJson = """
+                {
+                  "schemaVersion": 1,
+                  "name": "Preset 1",
+                  "replaceIgnored": true,
+                  "ignoredKeyMappings": ["key.drop", "key.hotbar.1", "key.mod.explicit_before"],
+                  "ignoreTimings": {
+                    "key.mod.explicit_before": "BEFORE_OPEN"
+                  }
+                }
+            """.trimIndent()
+            val parsedLegacyPreset = reloaded.parsePresetFromJson(legacyPresetJson)
+            assertNotNull(parsedLegacyPreset)
+            assertEquals("ALWAYS_ON_PRESS", parsedLegacyPreset.ignoreTimings["key.drop"])
+            assertEquals("ALWAYS_ON_PRESS", parsedLegacyPreset.ignoreTimings["key.hotbar.1"])
+            assertEquals("BEFORE_OPEN", parsedLegacyPreset.ignoreTimings["key.mod.explicit_before"])
+
+            val parsedTimings = parsedLegacyPreset.ignoreTimings.mapNotNull { (id, raw) ->
+                runCatching { IgnoreExecutionTiming.valueOf(raw) }.getOrNull()?.let { id to it }
+            }.toMap()
+            reloaded.applyIgnoreConfigBatch(
+                ignoredFromPreset = parsedLegacyPreset.ignoredKeyMappings,
+                timingsFromPreset = parsedTimings,
+                replaceExisting = true,
+                knownIds = setOf("key.drop", "key.hotbar.1", "key.mod.explicit_before")
+            )
+            assertEquals(IgnoreExecutionTiming.ALWAYS_ON_PRESS, reloaded.getIgnoreTiming("key.drop"))
+            assertEquals(IgnoreExecutionTiming.ALWAYS_ON_PRESS, reloaded.getIgnoreTiming("key.hotbar.1"))
+            assertEquals(IgnoreExecutionTiming.BEFORE_OPEN, reloaded.getIgnoreTiming("key.mod.explicit_before"))
+
+            // Built-in recommended_preset.json also resolves key.drop and all ignoredKeyMappings to ALWAYS_ON_PRESS
+            val recStream = KeybindConfigStore::class.java.getResourceAsStream("/assets/easykeybind/presets/recommended_preset.json")
+            assertNotNull(recStream)
+            val recPreset = recStream.bufferedReader().use { reloaded.parsePresetFromJson(it.readText()) }
+            assertNotNull(recPreset)
+            assertTrue("key.drop" in recPreset.ignoredKeyMappings)
+            assertEquals("ALWAYS_ON_PRESS", recPreset.ignoreTimings["key.drop"])
+            for (ignoredId in recPreset.ignoredKeyMappings) {
+                assertEquals(
+                    "ALWAYS_ON_PRESS",
+                    recPreset.ignoreTimings[ignoredId],
+                    "Expected $ignoredId in recommended_preset.json to resolve to ALWAYS_ON_PRESS"
+                )
+            }
+        } finally {
+            tempDir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `key_drop Q and Ctrl_Q never trigger radial conflicts alone and follow ALWAYS_ON_PRESS when sharing Q`() {
+        val keyQ = KeyCode(KeyInputType.KEYBOARD, 81, "key.keyboard.q", "Q")
+        val dropIgnored = binding("key.drop", key = keyQ, ignored = true)
+            .copy(ignoreTiming = IgnoreExecutionTiming.ALWAYS_ON_PRESS)
+        val dropUnignored = binding("key.drop", key = keyQ, ignored = false)
+
+        // Single key.drop (ignored or unignored) on Q with NONE or CONTROL modifier has zero conflict/interception
+        for (dropSnap in listOf(dropIgnored, dropUnignored)) {
+            for (mods in listOf(emptySet(), setOf(KeyModifierType.CONTROL))) {
+                assertNull(
+                    ConflictDetector.detectRealConflict(
+                        pressedKey = keyQ,
+                        activeModifiers = mods,
+                        allBindings = listOf(dropSnap),
+                        screenAllowsExecution = true,
+                        isScreenOpen = false
+                    )
+                )
+                assertFalse(
+                    ConflictDetector.shouldOpenManagerDirectly(
+                        pressedKey = keyQ,
+                        activeModifiers = mods,
+                        allBindings = listOf(dropSnap),
+                        screenAllowsExecution = true,
+                        isScreenOpen = false
+                    )
+                )
+                assertNull(
+                    ConflictDetector.findSmartRuleFilterOutcome(
+                        pressedKey = keyQ,
+                        activeModifiers = mods,
+                        allBindings = listOf(dropSnap),
+                        screenAllowsExecution = true,
+                        isScreenOpen = false
+                    )
+                )
+            }
+        }
+
+        // If Q becomes a conflicted radial key while key.drop is ignored (ALWAYS_ON_PRESS), key.drop executes immediately
+        val secondaryEval = ConflictDetector.evaluateRadialSecondaryIgnoredBindings(
+            pressedKey = keyQ,
+            activeModifiers = emptySet(),
+            allBindings = listOf(dropIgnored),
+            isScreenOpen = false
+        )
+        assertEquals(listOf("key.drop"), secondaryEval.alwaysOnPressBindings.map { it.id })
+        assertTrue(secondaryEval.onCloseBindings.isEmpty())
+    }
 }
-
-

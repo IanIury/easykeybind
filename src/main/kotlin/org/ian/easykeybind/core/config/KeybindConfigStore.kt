@@ -475,7 +475,8 @@ class KeybindConfigStore(private val configDir: Path) {
     fun getManuallyUnignoredSnapshot(): Set<String> = manuallyUnignoredIds.toSet()
 
     fun getIgnoreTiming(keyMappingId: String): IgnoreExecutionTiming =
-        ignoreTimings[keyMappingId] ?: defaultIgnoreTimingFor(keyMappingId)
+        ignoreTimings[keyMappingId]
+            ?: defaultIgnoreTimingFor(keyMappingId, isIgnored = keyMappingId in ignoredIds)
 
     fun getIgnoreTimingsSnapshot(knownIds: Set<String> = emptySet()): Map<String, IgnoreExecutionTiming> {
         return if (knownIds.isEmpty()) {
@@ -528,9 +529,15 @@ class KeybindConfigStore(private val configDir: Path) {
             return
         }
         if (ignored) {
-            if (keyMappingId in ignoredIds && keyMappingId !in manuallyUnignoredIds) return
+            val needsTimingSeed = keyMappingId !in ignoreTimings
+            if (keyMappingId in ignoredIds && keyMappingId !in manuallyUnignoredIds && !needsTimingSeed) return
             val nextIgnored = HashSet(ignoredIds).apply { add(keyMappingId) }
             val nextManual = HashSet(manuallyUnignoredIds).apply { remove(keyMappingId) }
+            if (needsTimingSeed) {
+                ignoreTimings = HashMap(ignoreTimings).apply {
+                    put(keyMappingId, IgnoreExecutionTiming.ALWAYS_ON_PRESS)
+                }
+            }
             ignoredIds = nextIgnored
             manuallyUnignoredIds = nextManual
             saveIgnored()
@@ -564,9 +571,10 @@ class KeybindConfigStore(private val configDir: Path) {
             if (nextIgnored.remove(keyMappingId)) changed = true
             if (nextManual.add(keyMappingId)) changed = true
         }
-        val existingTiming = nextTimings[keyMappingId] ?: defaultIgnoreTimingFor(keyMappingId)
-        if (existingTiming != timing || (keyMappingId in DEFAULT_ALWAYS_ON_PRESS_TRIGGERS && keyMappingId !in nextTimings)) {
-            if (timing == IgnoreExecutionTiming.BEFORE_OPEN && keyMappingId !in DEFAULT_ALWAYS_ON_PRESS_TRIGGERS) {
+        val mustPersistTiming = ignored || keyMappingId in DEFAULT_ALWAYS_ON_PRESS_TRIGGERS
+        val existingTiming = nextTimings[keyMappingId] ?: defaultIgnoreTimingFor(keyMappingId, isIgnored = ignored)
+        if (existingTiming != timing || (mustPersistTiming && keyMappingId !in nextTimings)) {
+            if (timing == IgnoreExecutionTiming.BEFORE_OPEN && !mustPersistTiming) {
                 if (nextTimings.remove(keyMappingId) != null) changed = true
             } else {
                 if (nextTimings.put(keyMappingId, timing) != timing) changed = true
@@ -583,10 +591,12 @@ class KeybindConfigStore(private val configDir: Path) {
     @Synchronized
     fun setIgnoreTiming(keyMappingId: String, timing: IgnoreExecutionTiming) {
         if (keyMappingId == MOD_OPEN_MANAGER_KEY_ID) return
-        val existing = ignoreTimings[keyMappingId] ?: defaultIgnoreTimingFor(keyMappingId)
-        if (existing == timing && (keyMappingId !in DEFAULT_ALWAYS_ON_PRESS_TRIGGERS || keyMappingId in ignoreTimings)) return
+        val isCurrentlyIgnored = keyMappingId in ignoredIds
+        val mustPersistTiming = isCurrentlyIgnored || keyMappingId in DEFAULT_ALWAYS_ON_PRESS_TRIGGERS
+        val existing = ignoreTimings[keyMappingId] ?: defaultIgnoreTimingFor(keyMappingId, isIgnored = isCurrentlyIgnored)
+        if (existing == timing && (!mustPersistTiming || keyMappingId in ignoreTimings)) return
         val next = HashMap(ignoreTimings)
-        if (timing == IgnoreExecutionTiming.BEFORE_OPEN && keyMappingId !in DEFAULT_ALWAYS_ON_PRESS_TRIGGERS) {
+        if (timing == IgnoreExecutionTiming.BEFORE_OPEN && !mustPersistTiming) {
             next.remove(keyMappingId)
         } else {
             next[keyMappingId] = timing
@@ -702,10 +712,16 @@ class KeybindConfigStore(private val configDir: Path) {
         for ((id, timing) in timingsFromPreset) {
             if (id.isBlank() || id == MOD_OPEN_MANAGER_KEY_ID) continue
             if (knownIds.isNotEmpty() && id !in knownIds) continue
-            if (timing == IgnoreExecutionTiming.BEFORE_OPEN && id !in DEFAULT_ALWAYS_ON_PRESS_TRIGGERS) {
+            val mustPersistTiming = id in nextIgnored || id in DEFAULT_ALWAYS_ON_PRESS_TRIGGERS
+            if (timing == IgnoreExecutionTiming.BEFORE_OPEN && !mustPersistTiming) {
                 nextTimings.remove(id)
             } else {
                 nextTimings[id] = timing
+            }
+        }
+        for (ignoredId in nextIgnored) {
+            if (ignoredId !in nextTimings) {
+                nextTimings[ignoredId] = IgnoreExecutionTiming.ALWAYS_ON_PRESS
             }
         }
         for (alwaysId in DEFAULT_ALWAYS_ON_PRESS_TRIGGERS) {
@@ -734,6 +750,7 @@ class KeybindConfigStore(private val configDir: Path) {
         if (keyMappingIds.isEmpty()) return
         val nextIgnored = HashSet(ignoredIds)
         val nextManual = HashSet(manuallyUnignoredIds)
+        val nextTimings = HashMap(ignoreTimings)
         var changed = false
         for (id in keyMappingIds) {
             if (ignored && id == MOD_OPEN_MANAGER_KEY_ID) {
@@ -743,6 +760,10 @@ class KeybindConfigStore(private val configDir: Path) {
             if (ignored) {
                 if (nextIgnored.add(id)) changed = true
                 if (nextManual.remove(id)) changed = true
+                if (id.isNotBlank() && id !in nextTimings) {
+                    nextTimings[id] = IgnoreExecutionTiming.ALWAYS_ON_PRESS
+                    changed = true
+                }
             } else {
                 if (nextIgnored.remove(id)) {
                     changed = true
@@ -753,6 +774,7 @@ class KeybindConfigStore(private val configDir: Path) {
         if (changed) {
             ignoredIds = nextIgnored
             manuallyUnignoredIds = nextManual
+            ignoreTimings = nextTimings
             saveIgnored()
         }
     }
@@ -781,9 +803,10 @@ class KeybindConfigStore(private val configDir: Path) {
                 if (nextIgnored.remove(id)) changed = true
                 if (nextManual.add(id)) changed = true
             }
-            val existingTiming = nextTimings[id] ?: defaultIgnoreTimingFor(id)
-            if (existingTiming != timing || (id in DEFAULT_ALWAYS_ON_PRESS_TRIGGERS && id !in nextTimings)) {
-                if (timing == IgnoreExecutionTiming.BEFORE_OPEN && id !in DEFAULT_ALWAYS_ON_PRESS_TRIGGERS) {
+            val mustPersistTiming = ignored || id in DEFAULT_ALWAYS_ON_PRESS_TRIGGERS
+            val existingTiming = nextTimings[id] ?: defaultIgnoreTimingFor(id, isIgnored = ignored)
+            if (existingTiming != timing || (mustPersistTiming && id !in nextTimings)) {
+                if (timing == IgnoreExecutionTiming.BEFORE_OPEN && !mustPersistTiming) {
                     if (nextTimings.remove(id) != null) changed = true
                 } else {
                     if (nextTimings.put(id, timing) != timing) changed = true
@@ -816,6 +839,11 @@ class KeybindConfigStore(private val configDir: Path) {
         } else {
             nextIgnored.add(keyMappingId)
             nextManual.remove(keyMappingId)
+            if (keyMappingId !in ignoreTimings) {
+                ignoreTimings = HashMap(ignoreTimings).apply {
+                    put(keyMappingId, IgnoreExecutionTiming.ALWAYS_ON_PRESS)
+                }
+            }
             true
         }
         ignoredIds = nextIgnored
@@ -858,7 +886,7 @@ class KeybindConfigStore(private val configDir: Path) {
                 if (nextIgnored.add(defaultId)) {
                     changed = true
                 }
-                if (defaultId in DEFAULT_ALWAYS_ON_PRESS_TRIGGERS && defaultId !in nextTimings) {
+                if (defaultId !in nextTimings) {
                     nextTimings[defaultId] = IgnoreExecutionTiming.ALWAYS_ON_PRESS
                     changed = true
                 }
@@ -888,12 +916,19 @@ class KeybindConfigStore(private val configDir: Path) {
                 if (newlyAdded) {
                     changed = true
                 }
-                if ((isDefaultAlwaysOnPress || ((sharesPropagatedCombo || bothMainAndModifierAreMovementKeys) && newlyAdded)) &&
+                if ((isDefaultCore || isDefaultAlwaysOnPress || ((sharesPropagatedCombo || bothMainAndModifierAreMovementKeys) && newlyAdded)) &&
                     binding.id !in nextTimings
                 ) {
                     nextTimings[binding.id] = IgnoreExecutionTiming.ALWAYS_ON_PRESS
                     changed = true
                 }
+            }
+        }
+
+        for (ignoredId in nextIgnored) {
+            if (ignoredId != MOD_OPEN_MANAGER_KEY_ID && ignoredId !in nextTimings) {
+                nextTimings[ignoredId] = IgnoreExecutionTiming.ALWAYS_ON_PRESS
+                changed = true
             }
         }
 
@@ -1393,14 +1428,7 @@ class KeybindConfigStore(private val configDir: Path) {
             .associate { it.key to it.value.name }
         val timingMap = ignoredIds.asSequence()
             .filter { it != MOD_OPEN_MANAGER_KEY_ID }
-            .mapNotNull { id ->
-                val timing = getIgnoreTiming(id)
-                if (timing != IgnoreExecutionTiming.BEFORE_OPEN || id in DEFAULT_ALWAYS_ON_PRESS_TRIGGERS) {
-                    id to timing.name
-                } else {
-                    null
-                }
-            }
+            .map { id -> id to getIgnoreTiming(id).name }
             .sortedBy { it.first }
             .toMap()
         val smartRulesMap = LinkedHashMap<String, SmartRuleDto>()
@@ -1446,8 +1474,29 @@ class KeybindConfigStore(private val configDir: Path) {
         return runCatching {
             val parsed = gson.fromJson(json, PresetDocumentDto::class.java) ?: return null
             if (parsed.schemaVersion <= 0) return null
-            parsed
+            normalizePresetDocument(parsed)
         }.getOrNull()
+    }
+
+    private fun normalizePresetDocument(doc: PresetDocumentDto): PresetDocumentDto {
+        val ignoredList: List<String> = doc.ignoredKeyMappings ?: emptyList()
+        val rawTimings: Map<String, String> = doc.ignoreTimings ?: emptyMap()
+        if (ignoredList.isEmpty() && rawTimings.isEmpty()) return doc
+        val normalizedTimings = LinkedHashMap<String, String>(rawTimings.size + ignoredList.size)
+        for ((id, rawTiming) in rawTimings) {
+            if (id.isBlank() || id == MOD_OPEN_MANAGER_KEY_ID) continue
+            val valid = runCatching { IgnoreExecutionTiming.valueOf(rawTiming.trim().uppercase()) }.getOrNull()
+            if (valid != null) {
+                normalizedTimings[id] = valid.name
+            }
+        }
+        for (id in ignoredList) {
+            if (id.isBlank() || id == MOD_OPEN_MANAGER_KEY_ID) continue
+            if (id !in normalizedTimings) {
+                normalizedTimings[id] = IgnoreExecutionTiming.ALWAYS_ON_PRESS.name
+            }
+        }
+        return if (normalizedTimings == rawTimings) doc else doc.copy(ignoreTimings = normalizedTimings)
     }
 
     fun sanitizePresetFileName(rawName: String): String {
@@ -1670,8 +1719,8 @@ class KeybindConfigStore(private val configDir: Path) {
         defaultsSeeded = false
         if (!Files.exists(ignoredFile)) {
             loadedIgnored.addAll(DEFAULT_IGNORED_TRIGGERS)
-            for (alwaysId in DEFAULT_ALWAYS_ON_PRESS_TRIGGERS) {
-                loadedTimings[alwaysId] = IgnoreExecutionTiming.ALWAYS_ON_PRESS
+            for (ignoredId in loadedIgnored) {
+                loadedTimings[ignoredId] = IgnoreExecutionTiming.ALWAYS_ON_PRESS
             }
             ignoredIds = loadedIgnored
             manuallyUnignoredIds = loadedManual
@@ -1699,35 +1748,43 @@ class KeybindConfigStore(private val configDir: Path) {
                 for ((id, timingName) in dto.ignoreTimings) {
                     if (id.isBlank() || id == MOD_OPEN_MANAGER_KEY_ID) continue
                     val parsedTiming = runCatching { IgnoreExecutionTiming.valueOf(timingName) }.getOrNull()
-                    if (parsedTiming != null && (parsedTiming != IgnoreExecutionTiming.BEFORE_OPEN || id in DEFAULT_ALWAYS_ON_PRESS_TRIGGERS)) {
+                    val mustKeepBeforeOpen = id in loadedIgnored || id in DEFAULT_ALWAYS_ON_PRESS_TRIGGERS
+                    if (parsedTiming != null && (parsedTiming != IgnoreExecutionTiming.BEFORE_OPEN || mustKeepBeforeOpen)) {
                         loadedTimings[id] = parsedTiming
                     }
                 }
             }
-            manuallyUnignoredIds = loadedManual
-            ignoreTimings = loadedTimings
+            var shouldSave = false
             if (dto?.defaultsSeeded != true) {
                 for (coreId in DEFAULT_IGNORED_TRIGGERS) {
                     if (coreId != MOD_OPEN_MANAGER_KEY_ID && coreId !in loadedManual) loadedIgnored.add(coreId)
                 }
-                for (alwaysId in DEFAULT_ALWAYS_ON_PRESS_TRIGGERS) {
-                    if (alwaysId !in loadedManual && alwaysId !in loadedTimings) {
-                        loadedTimings[alwaysId] = IgnoreExecutionTiming.ALWAYS_ON_PRESS
-                    }
+                shouldSave = true
+            }
+            for (ignoredId in loadedIgnored) {
+                if (ignoredId !in loadedTimings) {
+                    loadedTimings[ignoredId] = IgnoreExecutionTiming.ALWAYS_ON_PRESS
+                    shouldSave = true
                 }
-                ignoredIds = loadedIgnored
-                ignoreTimings = loadedTimings
-                defaultsSeeded = true
+            }
+            for (alwaysId in DEFAULT_ALWAYS_ON_PRESS_TRIGGERS) {
+                if (alwaysId !in loadedManual && alwaysId !in loadedTimings) {
+                    loadedTimings[alwaysId] = IgnoreExecutionTiming.ALWAYS_ON_PRESS
+                    shouldSave = true
+                }
+            }
+            manuallyUnignoredIds = loadedManual
+            ignoredIds = loadedIgnored
+            ignoreTimings = loadedTimings
+            defaultsSeeded = true
+            if (shouldSave) {
                 saveIgnored()
-            } else {
-                ignoredIds = loadedIgnored
-                defaultsSeeded = true
             }
         }.onFailure { err ->
             if (err is JsonSyntaxException) {
                 loadedIgnored.addAll(DEFAULT_IGNORED_TRIGGERS)
-                for (alwaysId in DEFAULT_ALWAYS_ON_PRESS_TRIGGERS) {
-                    loadedTimings[alwaysId] = IgnoreExecutionTiming.ALWAYS_ON_PRESS
+                for (ignoredId in loadedIgnored) {
+                    loadedTimings[ignoredId] = IgnoreExecutionTiming.ALWAYS_ON_PRESS
                 }
                 ignoredIds = loadedIgnored
                 manuallyUnignoredIds = loadedManual
@@ -1745,7 +1802,11 @@ class KeybindConfigStore(private val configDir: Path) {
     private fun saveIgnored() {
         Files.createDirectories(configDir)
         val timingDtoMap = ignoreTimings.entries
-            .filter { (id, timing) -> timing != IgnoreExecutionTiming.BEFORE_OPEN || id in DEFAULT_ALWAYS_ON_PRESS_TRIGGERS }
+            .filter { (id, timing) ->
+                timing != IgnoreExecutionTiming.BEFORE_OPEN ||
+                    id in ignoredIds ||
+                    id in DEFAULT_ALWAYS_ON_PRESS_TRIGGERS
+            }
             .sortedBy { it.key }
             .associateTo(LinkedHashMap()) { it.key to it.value.name }
         val dto = IgnoredConfigDto(
@@ -2166,8 +2227,11 @@ class KeybindConfigStore(private val configDir: Path) {
             "key.loadToolbarActivator" to ContextOverrideMode.IN_GAME
         )
 
-        fun defaultIgnoreTimingFor(keyMappingId: String): IgnoreExecutionTiming =
-            if (keyMappingId in DEFAULT_ALWAYS_ON_PRESS_TRIGGERS) {
+        fun defaultIgnoreTimingFor(
+            keyMappingId: String,
+            isIgnored: Boolean = false
+        ): IgnoreExecutionTiming =
+            if (isIgnored || keyMappingId in DEFAULT_ALWAYS_ON_PRESS_TRIGGERS) {
                 IgnoreExecutionTiming.ALWAYS_ON_PRESS
             } else {
                 IgnoreExecutionTiming.BEFORE_OPEN

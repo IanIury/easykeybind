@@ -27,6 +27,7 @@ import net.neoforged.fml.ModList
 import net.neoforged.neoforge.client.settings.IKeyConflictContext
 import net.neoforged.neoforge.client.settings.KeyConflictContext
 import net.neoforged.neoforge.client.settings.KeyModifier
+import org.ian.easykeybind.client.TextInputFocusDetector
 import org.ian.easykeybind.client.ui.RadialKeybindScreen
 import org.ian.easykeybind.client.ui.SmartVisibilityRulesScreen
 import org.ian.easykeybind.client.ui.ThemeTextureCache
@@ -681,7 +682,7 @@ class NeoForgeKeyMappingBridge(
         val isExplicitInGameOverride = contextOverride == ContextOverrideMode.IN_GAME
         val isContainerCloseException = !isExplicitInGameOverride &&
             effectiveScreen is AbstractContainerScreen<*> &&
-            !ScreenTextFocusDetector.isTextInputFocused(effectiveScreen) &&
+            !TextInputFocusDetector.isTextInputFocused(effectiveScreen) &&
             mapping === mc.options.keyInventory
 
         val isActive = if (effectiveScreen != null) {
@@ -1870,7 +1871,7 @@ class NeoForgeKeyMappingBridge(
         val mc = Minecraft.getInstance()
         if (mc.level == null || mc.player == null) return false
         if (isBlockedNonGameplayScreen(screen)) return false
-        if (ScreenTextFocusDetector.isTextInputFocused(screen)) return false
+        if (TextInputFocusDetector.isTextInputFocused(screen)) return false
         return true
     }
 

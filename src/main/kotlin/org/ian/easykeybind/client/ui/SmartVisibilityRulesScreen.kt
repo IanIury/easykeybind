@@ -526,7 +526,7 @@ class SmartVisibilityRulesScreen(
         val y = panelY
         val w = panelW
 
-        guiGraphics.fill(x + 6, y + headerH - 1, x + w - 6, y + headerH, UiTheme.DIVIDER)
+        ModernUiRenderer.drawDivider(guiGraphics, x + 6, y + headerH - 1, w - 12)
 
         // Close button (top-right)
         val closeSize = 16
@@ -542,7 +542,7 @@ class SmartVisibilityRulesScreen(
             w = closeSize,
             h = closeSize,
             radius = UiTheme.RADIUS_BUTTON,
-            label = "×",
+            label = "",
             hoverT = closeT,
             fillNormal = UiTheme.CARD_BG_SOFT,
             fillHover = UiTheme.RED_FILL_HOVER,
@@ -551,6 +551,14 @@ class SmartVisibilityRulesScreen(
             textNormal = UiTheme.TEXT_SECONDARY,
             textHover = UiTheme.TEXT_PRIMARY,
             scale = 0.92f
+        )
+        ModernUiRenderer.drawVectorCross(
+            guiGraphics = guiGraphics,
+            cx = closeX + closeSize * 0.5f,
+            cy = closeY + closeSize * 0.5f,
+            size = 6.0f,
+            thickness = 1.45f,
+            color = ModernUiRenderer.lerpColor(closeT, UiTheme.TEXT_SECONDARY, UiTheme.TEXT_PRIMARY)
         )
         headerClickRegions += ClickRegion(closeX, closeY, closeSize, closeSize) { cancelAndClose() }
 
@@ -675,7 +683,7 @@ class SmartVisibilityRulesScreen(
             Component.translatable(binding.id).string
         }
         val actionTitle = RadialRenderUtils.ellipsize(font, rawTitle, maxTitleW)
-        guiGraphics.drawString(font, actionTitle, titleX, y + 9, UiTheme.TEXT_PRIMARY, true)
+        guiGraphics.drawString(font, actionTitle, titleX, y + 9, UiTheme.TEXT_PRIMARY, false)
 
         val maxSubW = (capX - 10 - textLeft).coerceAtLeast(48)
         val screenSubtitle = if (isGroupTarget) {
@@ -790,7 +798,7 @@ class SmartVisibilityRulesScreen(
         val y = panelY + headerH
         val w = panelW
 
-        guiGraphics.fill(x + 8, y + toolbarH - 1, x + w - 8, y + toolbarH, UiTheme.DIVIDER)
+        ModernUiRenderer.drawDivider(guiGraphics, x + 8, y + toolbarH - 1, w - 16)
 
         // "+ Add Group" button on right
         val addGroupLabel = Component.translatable("easykeybind.smart_screen.add_group").string
@@ -931,8 +939,8 @@ class SmartVisibilityRulesScreen(
                     val orLabel = Component.translatable("easykeybind.smart_screen.or").string
                     val orW = (font.width(orLabel) * 0.72f).roundToInt() + 14
                     val orX = bodyLeft + (viewW - orW) / 2
-                    guiGraphics.fill(bodyLeft + 16, divY + 5, orX - 6, divY + 6, UiTheme.DIVIDER)
-                    guiGraphics.fill(orX + orW + 6, divY + 5, bodyRight - 16, divY + 6, UiTheme.DIVIDER)
+                    ModernUiRenderer.drawDivider(guiGraphics, bodyLeft + 16, divY + 5, (orX - 6 - (bodyLeft + 16)).coerceAtLeast(4))
+                    ModernUiRenderer.drawDivider(guiGraphics, orX + orW + 6, divY + 5, (bodyRight - 16 - (orX + orW + 6)).coerceAtLeast(4))
                     ModernUiRenderer.drawPillBadge(
                         guiGraphics = guiGraphics,
                         font = font,
@@ -1023,24 +1031,15 @@ class SmartVisibilityRulesScreen(
         }
 
         if (cardY + cardH >= bodyTop - 4 && cardY <= bodyBottom + 4) {
-            ModernUiRenderer.drawRoundedRect(
-                guiGraphics,
-                cardX,
-                cardY,
-                cardW,
-                cardH,
-                UiTheme.RADIUS_CARD,
-                UiTheme.CARD_BG
-            )
-            ModernUiRenderer.drawRoundedOutline(
-                guiGraphics,
-                cardX,
-                cardY,
-                cardW,
-                cardH,
-                UiTheme.RADIUS_CARD,
-                1.0f,
-                borderColor
+            ModernUiRenderer.drawSubPanel(
+                guiGraphics = guiGraphics,
+                x = cardX,
+                y = cardY,
+                w = cardW,
+                h = cardH,
+                radius = UiTheme.RADIUS_SUBPANEL,
+                fillColor = UiTheme.SUBPANEL_BG,
+                borderColor = borderColor
             )
             // 3px scope-colored left accent stripe inside rounded bounds
             ModernUiRenderer.drawRoundedRect(
@@ -1053,22 +1052,32 @@ class SmartVisibilityRulesScreen(
                 scopeAccent
             )
             // Group header hairline divider
-            guiGraphics.fill(cardX + 8, cardY + groupHeaderH - 1, cardX + cardW - 6, cardY + groupHeaderH, UiTheme.DIVIDER)
+            ModernUiRenderer.drawDivider(guiGraphics, cardX + 8, cardY + groupHeaderH - 1, cardW - 14)
 
             // Left: Group # + status tag
             val groupLabel = Component.translatable("easykeybind.smart_screen.group_title", groupIdx + 1).string
             guiGraphics.drawString(font, groupLabel, innerX, cardY + 7, UiTheme.TEXT_PRIMARY, false)
             val titleW = font.width(groupLabel)
 
-            // Live group status tag
+            // Live group status tag (vector indicator + crisp label)
             val (statusText, statusColor) = when {
                 group.conditions.isEmpty() -> Component.translatable("easykeybind.smart_screen.group_empty_tag").string to UiTheme.TEXT_MUTED
                 !scopeMatches -> Component.translatable("easykeybind.smart_screen.scope_inactive").string to UiTheme.AMBER_ACCENT
                 groupMatches -> Component.translatable("easykeybind.smart_screen.match_yes").string to UiTheme.EMERALD_BRIGHT
                 else -> Component.translatable("easykeybind.smart_screen.match_no").string to UiTheme.TEXT_SECONDARY
             }
+            var statusX = innerX + titleW + 7
+            if (group.conditions.isNotEmpty() && scopeMatches) {
+                val dotCy = cardY + 10.5f
+                if (groupMatches) {
+                    RadialRenderUtils.drawSmoothCircle(guiGraphics, statusX + 2.2f, dotCy, 2.2f, UiTheme.EMERALD_BRIGHT)
+                } else {
+                    RadialRenderUtils.drawSmoothArcRing(guiGraphics, statusX + 2.2f, dotCy, 2.2f, 1.0f, 0.0, kotlin.math.PI * 2.0, UiTheme.TEXT_MUTED)
+                }
+                statusX += 7
+            }
             guiGraphics.pose().pushPose()
-            guiGraphics.pose().translate((innerX + titleW + 6).toFloat(), (cardY + 8).toFloat(), 0f)
+            guiGraphics.pose().translate(statusX.toFloat(), (cardY + 8).toFloat(), 0f)
             guiGraphics.pose().scale(0.70f, 0.70f, 1f)
             guiGraphics.drawString(font, statusText, 0, 0, statusColor, false)
             guiGraphics.pose().popPose()
@@ -1087,7 +1096,7 @@ class SmartVisibilityRulesScreen(
                 w = delSize,
                 h = delSize,
                 radius = UiTheme.RADIUS_BUTTON,
-                label = "×",
+                label = "",
                 hoverT = delT,
                 fillNormal = UiTheme.CARD_BG_SOFT,
                 fillHover = UiTheme.RED_FILL_HOVER,
@@ -1096,6 +1105,14 @@ class SmartVisibilityRulesScreen(
                 textNormal = UiTheme.RED_TEXT,
                 textHover = UiTheme.TEXT_PRIMARY,
                 scale = 0.85f
+            )
+            ModernUiRenderer.drawVectorCross(
+                guiGraphics = guiGraphics,
+                cx = delX + delSize * 0.5f,
+                cy = delY + delSize * 0.5f,
+                size = 5.0f,
+                thickness = 1.35f,
+                color = ModernUiRenderer.lerpColor(delT, UiTheme.RED_TEXT, UiTheme.TEXT_PRIMARY)
             )
             registerBodyClick(delX, delY, delSize, delSize) {
                 commitActiveEditBox()
@@ -1564,7 +1581,7 @@ class SmartVisibilityRulesScreen(
             w = delSize,
             h = delSize,
             radius = UiTheme.RADIUS_BUTTON,
-            label = "×",
+            label = "",
             hoverT = delT,
             fillNormal = UiTheme.CARD_BG_SOFT,
             fillHover = UiTheme.RED_FILL_HOVER,
@@ -1573,6 +1590,14 @@ class SmartVisibilityRulesScreen(
             textNormal = UiTheme.RED_TEXT,
             textHover = UiTheme.TEXT_PRIMARY,
             scale = 0.84f
+        )
+        ModernUiRenderer.drawVectorCross(
+            guiGraphics = guiGraphics,
+            cx = delX + delSize * 0.5f,
+            cy = delY + delSize * 0.5f,
+            size = 4.8f,
+            thickness = 1.35f,
+            color = ModernUiRenderer.lerpColor(delT, UiTheme.RED_TEXT, UiTheme.TEXT_PRIMARY)
         )
         registerBodyClick(delX, delY, delSize, delSize) {
             commitActiveEditBox()
@@ -1585,13 +1610,19 @@ class SmartVisibilityRulesScreen(
 
         // Condition live match check icon just left of delete button
         val condMatches = SmartRuleEvaluator.evaluateCondition(cond.toImmutable(), previewContext)
-        val statusIcon = if (cond.targets.isEmpty()) "!" else if (condMatches) "✓" else "✕"
-        val statusCol = when {
-            cond.targets.isEmpty() -> UiTheme.AMBER_ACCENT
-            condMatches -> UiTheme.EMERALD_BRIGHT
-            else -> UiTheme.TEXT_MUTED
+        val iconCx = delX - 8.5f
+        val iconCy = curY + 7.0f
+        when {
+            cond.targets.isEmpty() -> {
+                guiGraphics.drawString(font, "!", delX - 10, curY + 3, UiTheme.AMBER_ACCENT, false)
+            }
+            condMatches -> {
+                ModernUiRenderer.drawVectorCheck(guiGraphics, iconCx, iconCy, 6.2f, 1.5f, UiTheme.EMERALD_BRIGHT)
+            }
+            else -> {
+                ModernUiRenderer.drawVectorCross(guiGraphics, iconCx, iconCy, 5.2f, 1.35f, UiTheme.TEXT_MUTED)
+            }
         }
-        guiGraphics.drawString(font, statusIcon, delX - 11, curY + 3, statusCol, false)
 
         // Mode selector pill(s) between ALLOW/BLOCK and status icon
         val modeStartX = invX + invW + 6
@@ -1696,18 +1727,22 @@ class SmartVisibilityRulesScreen(
             val sliderW = min(150, (innerW - lblW - 8).coerceAtLeast(60))
             val sliderY = curY + 5
 
-            // Track & active fill
-            ModernUiRenderer.drawRoundedRect(guiGraphics, sliderX, sliderY + 2, sliderW, 3, 1.5f, UiTheme.SCROLLBAR_TRACK)
-            val norm = ((cond.nearbyRadius - 1.0) / (maxR - 1.0)).coerceIn(0.0, 1.0)
-            val fillW = (sliderW * norm).roundToInt()
-            if (fillW > 0) {
-                ModernUiRenderer.drawRoundedRect(guiGraphics, sliderX, sliderY + 2, fillW, 3, 1.5f, accent)
-            }
-            // Pill thumb
-            val knobX = sliderX + fillW - 4
-            ModernUiRenderer.drawRoundedRect(guiGraphics, knobX, sliderY - 1, 8, 9, 4.0f, UiTheme.TEXT_PRIMARY)
-            ModernUiRenderer.drawRoundedOutline(guiGraphics, knobX, sliderY - 1, 8, 9, 4.0f, 1.0f, accent)
-            sliderRegions += SliderRegion(groupIdx, condIdx, sliderX, sliderY - 2, sliderW, 12)
+            val norm = ((cond.nearbyRadius - 1.0) / (maxR - 1.0)).coerceIn(0.0, 1.0).toFloat()
+            val sliderHover = !blockHover && mouseX in sliderX..(sliderX + sliderW) &&
+                mouseY in (sliderY - 3)..(sliderY + 11) && mouseY in bodyTop..bodyBottom
+            val sliderDrag = draggingSlider == (groupIdx to condIdx)
+            val sliderT = hoverAnimator.step("smart_slider_${groupIdx}_${condIdx}", sliderHover || sliderDrag, lastDt)
+            ModernUiRenderer.drawModernSlider(
+                guiGraphics = guiGraphics,
+                x = sliderX,
+                trackCenterY = sliderY + 4,
+                width = sliderW,
+                ratio = norm,
+                hoverT = sliderT,
+                dragging = sliderDrag,
+                accentColor = accent
+            )
+            sliderRegions += SliderRegion(groupIdx, condIdx, sliderX, sliderY - 3, sliderW, 14)
             curY += 18
         }
 
@@ -1777,18 +1812,14 @@ class SmartVisibilityRulesScreen(
                 guiGraphics.drawString(font, token, 0, 0, drawText, false)
                 guiGraphics.pose().popPose()
 
-                guiGraphics.pose().pushPose()
-                guiGraphics.pose().translate((chipX + chipW - 8).toFloat(), (rowStartY + 3).toFloat(), 0f)
-                guiGraphics.pose().scale(0.76f, 0.76f, 1f)
-                guiGraphics.drawString(
-                    font,
-                    "×",
-                    0,
-                    0,
-                    ModernUiRenderer.lerpColor(chipT, UiTheme.TEXT_MUTED, UiTheme.RED_TEXT),
-                    false
+                ModernUiRenderer.drawVectorCross(
+                    guiGraphics = guiGraphics,
+                    cx = chipX + chipW - 5.5f,
+                    cy = rowStartY + chipH * 0.5f,
+                    size = 4.2f,
+                    thickness = 1.25f,
+                    color = ModernUiRenderer.lerpColor(chipT, UiTheme.TEXT_MUTED, UiTheme.RED_TEXT)
                 )
-                guiGraphics.pose().popPose()
 
                 registerBodyClick(chipX, rowStartY, chipW, chipH) {
                     cond.targets.remove(token)
@@ -1945,11 +1976,11 @@ class SmartVisibilityRulesScreen(
             qx += qw + 4
         }
 
-        // "+ Held Tag ▾" popover button for HOLDING_ITEM / INVENTORY_CURIOS when held/hovered item has tags
+        // "+ Held Tag" popover button for HOLDING_ITEM / INVENTORY_CURIOS when held/hovered item has tags
         val heldTags = getHeldTagsForCondition(cond)
         if (heldTags.isNotEmpty()) {
             val tagLbl = Component.translatable("easykeybind.smart_screen.quick.held_tag").string
-            val tagW = (font.width(tagLbl) * 0.68f).roundToInt() + 10
+            val tagW = (font.width(tagLbl) * 0.68f).roundToInt() + 17
             if (qx > innerX && qx + tagW > innerX + innerW) {
                 qx = innerX
                 qy += 17
@@ -1976,15 +2007,25 @@ class SmartVisibilityRulesScreen(
                 1.0f,
                 ModernUiRenderer.lerpColor(tagT, UiTheme.AMBER_BORDER, UiTheme.AMBER_ACCENT)
             )
+            val tagTxtColor = ModernUiRenderer.lerpColor(tagT, UiTheme.AMBER_TEXT, UiTheme.TEXT_PRIMARY)
             RadialRenderUtils.drawScaledCenteredText(
                 guiGraphics,
                 font,
                 tagLbl,
-                qx + tagW * 0.5f,
-                qy + inputH * 0.5f + 0.5f,
+                qx + (tagW - 9) * 0.5f,
+                qy + inputH * 0.5f,
                 0.68f,
-                ModernUiRenderer.lerpColor(tagT, UiTheme.AMBER_TEXT, UiTheme.TEXT_PRIMARY),
+                tagTxtColor,
                 false
+            )
+            ModernUiRenderer.drawVectorChevron(
+                guiGraphics = guiGraphics,
+                cx = qx + tagW - 6.5f,
+                cy = qy + inputH * 0.5f,
+                size = 4.2f,
+                direction = ModernUiRenderer.ChevronDirection.DOWN,
+                thickness = 1.25f,
+                color = tagTxtColor
             )
             val anchorX = qx
             val anchorY = qy + inputH + 2
@@ -2115,27 +2156,40 @@ class SmartVisibilityRulesScreen(
             }
         } else {
             // Compact single cycle button when space is tight
-            val lbl = "${labelFn(selected)} ▾"
-            val pw = min(availW, (font.width(lbl) * 0.68f).roundToInt() + 10)
+            val lbl = labelFn(selected)
+            val pw = min(availW, (font.width(lbl) * 0.68f).roundToInt() + 18)
             val hover = !blockHover && mouseX in x..(x + pw) && mouseY in y..(y + height) && mouseY in bodyTop..bodyBottom
             val hT = hoverAnimator.step("${hoverKeyPrefix}_cycle", hover, lastDt)
-            ModernUiRenderer.drawModernButton(
+            ModernUiRenderer.drawRoundedBox(
                 guiGraphics = guiGraphics,
-                font = font,
-                x = x,
-                y = y,
-                w = pw,
-                h = height,
+                x = x.toFloat(),
+                y = y.toFloat(),
+                w = pw.toFloat(),
+                h = height.toFloat(),
                 radius = pillR,
-                label = lbl,
-                hoverT = hT,
-                fillNormal = UiTheme.CARD_BG_SOFT,
-                fillHover = UiTheme.CARD_BG_HOVER,
-                borderNormal = accent,
-                borderHover = accent,
-                textNormal = UiTheme.TEXT_PRIMARY,
-                textHover = UiTheme.TEXT_PRIMARY,
-                scale = 0.68f
+                fillColor = ModernUiRenderer.lerpColor(hT, UiTheme.CARD_BG_SOFT, UiTheme.CARD_BG_HOVER),
+                borderThickness = 1.0f,
+                borderColor = accent
+            )
+            val clippedLbl = RadialRenderUtils.ellipsize(font, lbl, ((pw - 16) / 0.68f).roundToInt().coerceAtLeast(8))
+            RadialRenderUtils.drawScaledCenteredText(
+                guiGraphics,
+                font,
+                clippedLbl,
+                x + (pw - 9) * 0.5f,
+                y + height * 0.5f,
+                0.68f,
+                UiTheme.TEXT_PRIMARY,
+                false
+            )
+            ModernUiRenderer.drawVectorChevron(
+                guiGraphics = guiGraphics,
+                cx = x + pw - 6.5f,
+                cy = y + height * 0.5f,
+                size = 4.2f,
+                direction = ModernUiRenderer.ChevronDirection.DOWN,
+                thickness = 1.25f,
+                color = UiTheme.TEXT_PRIMARY
             )
             registerBodyClick(x, y, pw, height) {
                 val nextIdx = (options.indexOf(selected) + 1) % options.size
@@ -2149,7 +2203,7 @@ class SmartVisibilityRulesScreen(
         val y = panelY + panelH - footerH
         val w = panelW
 
-        guiGraphics.fill(x + 6, y, x + w - 6, y + 1, UiTheme.DIVIDER)
+        ModernUiRenderer.drawDivider(guiGraphics, x + 6, y, w - 12)
 
         val btnH = 20
         val btnY = y + (footerH - btnH) / 2
@@ -2443,7 +2497,7 @@ class SmartVisibilityRulesScreen(
         )
 
         // Header title bar
-        guiGraphics.fill(popX + 6, popY + headerBarH - 1, popX + popW - 6, popY + headerBarH, UiTheme.DIVIDER)
+        ModernUiRenderer.drawDivider(guiGraphics, popX + 6, popY + headerBarH - 1, popW - 12)
         val titleStr = Component.translatable("easykeybind.smart_screen.pick_gui.title").string
         guiGraphics.pose().pushPose()
         guiGraphics.pose().translate((popX + 7).toFloat(), (popY + 5).toFloat(), 0f)
@@ -2616,7 +2670,7 @@ class SmartVisibilityRulesScreen(
 
         // Pinned footer quick-add: "+ Same Mod GUIs (#modid / #vanilla)"
         val footerTop = popY + popH - footerBarH
-        guiGraphics.fill(popX + 6, footerTop, popX + popW - 6, footerTop + 1, UiTheme.DIVIDER)
+        ModernUiRenderer.drawDivider(guiGraphics, popX + 6, footerTop, popW - 12)
         val sameModToken = if (primaryTargetModId == "minecraft" || primaryTargetModId == "unknown") {
             "#vanilla"
         } else {
@@ -2694,7 +2748,7 @@ class SmartVisibilityRulesScreen(
         )
 
         // Title bar hairline divider
-        guiGraphics.fill(popX + 6, popY + headerBarH - 1, popX + popW - 6, popY + headerBarH, UiTheme.DIVIDER)
+        ModernUiRenderer.drawDivider(guiGraphics, popX + 6, popY + headerBarH - 1, popW - 12)
         val titleStr = Component.translatable("easykeybind.smart_screen.held_tags.title").string
         guiGraphics.pose().pushPose()
         guiGraphics.pose().translate((popX + 7).toFloat(), (popY + 5).toFloat(), 0f)

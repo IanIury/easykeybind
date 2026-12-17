@@ -352,7 +352,7 @@ class VirtualKeyboardWidget(
             w = closeBtnSize,
             h = closeBtnSize,
             radius = UiTheme.RADIUS_BUTTON,
-            label = "×",
+            label = "",
             hoverT = closeT,
             fillNormal = UiTheme.CARD_BG_SOFT,
             fillHover = UiTheme.RED_FILL_HOVER,
@@ -361,6 +361,14 @@ class VirtualKeyboardWidget(
             textNormal = UiTheme.TEXT_SECONDARY,
             textHover = UiTheme.TEXT_PRIMARY,
             scale = 0.82f
+        )
+        ModernUiRenderer.drawVectorCross(
+            guiGraphics = guiGraphics,
+            cx = closeBtnX + closeBtnSize * 0.5f,
+            cy = closeBtnY + closeBtnSize * 0.5f,
+            size = 5.2f,
+            thickness = 1.4f,
+            color = ModernUiRenderer.lerpColor(closeT, UiTheme.TEXT_SECONDARY, UiTheme.TEXT_PRIMARY)
         )
 
         // Modifier pill bar with smooth Mth.lerp hover transitions

@@ -8,6 +8,7 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.MouseHandler;
 import net.minecraft.client.gui.screens.Screen;
 import net.neoforged.neoforge.client.ClientHooks;
+import org.ian.easykeybind.client.TextInputFocusDetector;
 import org.ian.easykeybind.client.ui.RadialKeybindScreen;
 import org.ian.easykeybind.mixin.MinecraftAccessor;
 import org.ian.easykeybind.platform.CombatMouseAccess;
@@ -255,6 +256,7 @@ public abstract class MouseHandlerMixin implements CombatMouseAccess {
         }
 
         if (action == GLFW.GLFW_PRESS) {
+            TextInputFocusDetector.INSTANCE.onMouseClick(this.minecraft.screen);
             KeyConflictResolver.INSTANCE.recordMouseButton(button);
 
             if (window == this.minecraft.getWindow().getWindow()

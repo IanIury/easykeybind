@@ -4,13 +4,14 @@ import com.mojang.blaze3d.platform.InputConstants;
 import net.minecraft.client.KeyboardHandler;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen;
 import net.minecraft.client.gui.screens.options.OptionsScreen;
 import net.minecraft.client.gui.screens.options.controls.ControlsScreen;
 import net.minecraft.client.gui.screens.options.controls.KeyBindsScreen;
+import org.ian.easykeybind.client.TextInputFocusDetector;
 import org.ian.easykeybind.client.ui.RadialKeybindScreen;
 import org.ian.easykeybind.client.ui.VisualKeybindManagerScreen;
 import org.ian.easykeybind.platform.KeyConflictResolver;
-import org.ian.easykeybind.platform.ScreenTextFocusDetector;
 import org.ian.easykeybind.platform.SimulatedKeyDispatcher;
 import org.lwjgl.glfw.GLFW;
 import org.spongepowered.asm.mixin.Mixin;
@@ -175,12 +176,24 @@ public abstract class KeyboardHandlerMixin {
                 return;
             }
 
+            if (key == GLFW.GLFW_KEY_ESCAPE || key == GLFW.GLFW_KEY_ENTER || key == GLFW.GLFW_KEY_KP_ENTER) {
+                TextInputFocusDetector.INSTANCE.clearCharTypedFallback();
+            }
+
             if (currentScreen instanceof VisualKeybindManagerScreen
                 || currentScreen instanceof KeyBindsScreen
                 || currentScreen instanceof OptionsScreen
                 || currentScreen instanceof ControlsScreen
-                || ScreenTextFocusDetector.INSTANCE.isTextInputFocused(currentScreen)) {
+                || TextInputFocusDetector.INSTANCE.isTextInputFocused(currentScreen)) {
                 KeyConflictResolver.INSTANCE.cancelModShortcutTap();
+                return;
+            }
+
+            // For non-container screens (e.g. FTB Quests, Cloth Config, YACL, custom mod UIs),
+            // defer radial/chord handling to ScreenEvent.KeyPressed.Post so any screen or Pre-event
+            // that consumes the key prevents the radial from ever opening.
+            if (currentScreen != null && !(currentScreen instanceof AbstractContainerScreen<?>)) {
+                KeyConflictResolver.INSTANCE.beginDeferredScreenKeyPress(currentScreen, key, scanCode, modifiers);
                 return;
             }
 
@@ -198,5 +211,35 @@ public abstract class KeyboardHandlerMixin {
 
             KeyConflictResolver.INSTANCE.trackModShortcutKeyPressIfMatched(window, key, scanCode);
         }
+    }
+
+    @Inject(
+        method = "keyPress(JIIII)V",
+        at = @At("RETURN")
+    )
+    private void easykeybind$onKeyPressReturn(
+        long window,
+        int key,
+        int scanCode,
+        int action,
+        int modifiers,
+        CallbackInfo ci
+    ) {
+        if (action == GLFW.GLFW_PRESS) {
+            KeyConflictResolver.INSTANCE.finishDeferredScreenKeyPress(key, scanCode);
+        }
+    }
+
+    @Inject(
+        method = "charTyped(JII)V",
+        at = @At("RETURN")
+    )
+    private void easykeybind$onCharTypedReturn(
+        long window,
+        int codePoint,
+        int modifiers,
+        CallbackInfo ci
+    ) {
+        TextInputFocusDetector.INSTANCE.onCharTypedFinish(Minecraft.getInstance().screen);
     }
 }

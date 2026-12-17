@@ -278,6 +278,7 @@ class RadialKeybindScreen(
     private var initialPointerY: Double = Double.NaN
     private val frameTimer = ModernUiRenderer.FrameTimer()
     private val hoverAnimator = ModernUiRenderer.HoverAnimator(speed = 20f)
+    private val switchAnimator = ModernUiRenderer.SwitchAnimator(speed = 18f)
     private val particleSystem = ThemeParticleSystem()
     private var combatToggleRect: CombatButtonRect? = null
     private var rememberToggleRect: CombatButtonRect? = null
@@ -1878,15 +1879,14 @@ class RadialKeybindScreen(
             val emptyMsg = Component.translatable(
                 if (showIgnoredOnly) "easykeybind.radial.empty_ignored" else "easykeybind.radial.empty_forced"
             ).string
-            RadialRenderUtils.drawScaledCenteredText(
+            RadialRenderUtils.drawCrispShadowedCenteredText(
                 guiGraphics = guiGraphics,
                 font = font,
                 text = emptyMsg,
                 centerX = radialCenterX,
                 centerY = radialCenterY + (curInner + curOuter) * 0.5f,
                 scale = 0.85f,
-                color = UiTheme.TEXT_MUTED,
-                shadow = true
+                color = UiTheme.TEXT_MUTED
             )
         } else {
             val labelRadius = (curInner + curOuter) * 0.50
@@ -1962,39 +1962,72 @@ class RadialKeybindScreen(
                     else -> ModernUiRenderer.lerpColor(0.35f, UiTheme.TEXT_PRIMARY, UiTheme.TEXT_SECONDARY)
                 }
                 if (lines.size == 1) {
-                    RadialRenderUtils.drawScaledCenteredText(
-                        guiGraphics = guiGraphics,
-                        font = font,
-                        text = lines[0],
-                        centerX = lx.toFloat(),
-                        centerY = (ly + if (hasBottomBadge) 4.8f else 7.5f).toFloat(),
-                        scale = textScale,
-                        color = textColor,
-                        shadow = !isDragSource
-                    )
+                    if (!isDragSource) {
+                        RadialRenderUtils.drawCrispShadowedCenteredText(
+                            guiGraphics = guiGraphics,
+                            font = font,
+                            text = lines[0],
+                            centerX = lx.toFloat(),
+                            centerY = (ly + if (hasBottomBadge) 4.8f else 7.5f).toFloat(),
+                            scale = textScale,
+                            color = textColor
+                        )
+                    } else {
+                        RadialRenderUtils.drawScaledCenteredText(
+                            guiGraphics = guiGraphics,
+                            font = font,
+                            text = lines[0],
+                            centerX = lx.toFloat(),
+                            centerY = (ly + if (hasBottomBadge) 4.8f else 7.5f).toFloat(),
+                            scale = textScale,
+                            color = textColor,
+                            shadow = false
+                        )
+                    }
                 } else if (lines.size >= 2) {
                     val firstLineY = (ly + if (hasBottomBadge) 1.2f else 4f).toFloat()
                     val lineStep = (font.lineHeight * textScale + 0.8f).coerceIn(6.2f, 8.2f)
-                    RadialRenderUtils.drawScaledCenteredText(
-                        guiGraphics = guiGraphics,
-                        font = font,
-                        text = lines[0],
-                        centerX = lx.toFloat(),
-                        centerY = firstLineY,
-                        scale = textScale,
-                        color = textColor,
-                        shadow = !isDragSource
-                    )
-                    RadialRenderUtils.drawScaledCenteredText(
-                        guiGraphics = guiGraphics,
-                        font = font,
-                        text = lines[1],
-                        centerX = lx.toFloat(),
-                        centerY = firstLineY + lineStep,
-                        scale = textScale,
-                        color = textColor,
-                        shadow = !isDragSource
-                    )
+                    if (!isDragSource) {
+                        RadialRenderUtils.drawCrispShadowedCenteredText(
+                            guiGraphics = guiGraphics,
+                            font = font,
+                            text = lines[0],
+                            centerX = lx.toFloat(),
+                            centerY = firstLineY,
+                            scale = textScale,
+                            color = textColor
+                        )
+                        RadialRenderUtils.drawCrispShadowedCenteredText(
+                            guiGraphics = guiGraphics,
+                            font = font,
+                            text = lines[1],
+                            centerX = lx.toFloat(),
+                            centerY = firstLineY + lineStep,
+                            scale = textScale,
+                            color = textColor
+                        )
+                    } else {
+                        RadialRenderUtils.drawScaledCenteredText(
+                            guiGraphics = guiGraphics,
+                            font = font,
+                            text = lines[0],
+                            centerX = lx.toFloat(),
+                            centerY = firstLineY,
+                            scale = textScale,
+                            color = textColor,
+                            shadow = false
+                        )
+                        RadialRenderUtils.drawScaledCenteredText(
+                            guiGraphics = guiGraphics,
+                            font = font,
+                            text = lines[1],
+                            centerX = lx.toFloat(),
+                            centerY = firstLineY + lineStep,
+                            scale = textScale,
+                            color = textColor,
+                            shadow = false
+                        )
+                    }
                 }
 
                 if (slice.isGroup && !isDragSource) {
@@ -2022,15 +2055,14 @@ class RadialKeybindScreen(
                             textColor = UiTheme.PURPLE_TEXT,
                             scale = badgeScale
                         )
-                        RadialRenderUtils.drawScaledCenteredText(
+                        RadialRenderUtils.drawCrispShadowedCenteredText(
                             guiGraphics = guiGraphics,
                             font = font,
                             text = ignoredTag,
                             centerX = (startX + badgeW + gap + tagW * 0.5f),
                             centerY = badgeY + badgeH * 0.5f,
                             scale = tagScale,
-                            color = UiTheme.GOLD_ACCENT,
-                            shadow = true
+                            color = UiTheme.GOLD_ACCENT
                         )
                     } else {
                         ModernUiRenderer.drawPillBadge(
@@ -2049,15 +2081,14 @@ class RadialKeybindScreen(
                     }
                 } else if (isIgnored && !isDragSource) {
                     val tagY = if (lines.size >= 2) (ly + 17.5f).toFloat() else (ly + 14.5f).toFloat()
-                    RadialRenderUtils.drawScaledCenteredText(
+                    RadialRenderUtils.drawCrispShadowedCenteredText(
                         guiGraphics = guiGraphics,
                         font = font,
                         text = ignoredTag,
                         centerX = lx.toFloat(),
                         centerY = tagY,
                         scale = 0.60f,
-                        color = UiTheme.GOLD_ACCENT,
-                        shadow = true
+                        color = UiTheme.GOLD_ACCENT
                     )
                 }
 
@@ -2073,15 +2104,13 @@ class RadialKeybindScreen(
                     } else {
                         ModernUiRenderer.withAlpha(UiTheme.PURPLE_BRIGHT, 0.78f)
                     }
-                    RadialRenderUtils.drawScaledCenteredText(
+                    ModernUiIcons.drawTintedIcon(
                         guiGraphics = guiGraphics,
-                        font = font,
-                        text = "✥",
+                        texture = ModernUiIcons.GRIP,
                         centerX = hx.toFloat(),
                         centerY = hy.toFloat(),
-                        scale = 0.65f,
-                        color = handleColor,
-                        shadow = false
+                        size = 8.5f,
+                        tintArgb = handleColor
                     )
                 }
             }
@@ -2251,15 +2280,38 @@ class RadialKeybindScreen(
             } else {
                 Component.translatable("easykeybind.screen.radial.hint", triggerHintLabel).string
             }
+            val hintScale = if (width < 520) 0.72f else 0.78f
+            val clippedHint = RadialRenderUtils.ellipsize(
+                font,
+                hintText,
+                ((width - 36) / hintScale).roundToInt().coerceAtLeast(60)
+            )
+            val pillW = ((font.width(clippedHint) * hintScale).roundToInt() + 18).coerceAtMost(width - 16)
+            val pillH = 15
+            val pillX = (radialCenterX - pillW * 0.5f).roundToInt().coerceIn(8, (width - pillW - 8).coerceAtLeast(8))
+            val pillY = (hintCenterY - pillH * 0.5f).roundToInt()
+            ModernUiRenderer.drawFloatingPanel(
+                guiGraphics = guiGraphics,
+                x = pillX,
+                y = pillY,
+                w = pillW,
+                h = pillH,
+                radius = UiTheme.RADIUS_PILL,
+                fillColor = UiTheme.PANEL_BG,
+                borderColor = UiTheme.PANEL_BORDER_SUBTLE,
+                shadowSpread = 4f,
+                shadowAlpha = 0.25f,
+                topHighlight = false
+            )
             RadialRenderUtils.drawScaledCenteredText(
                 guiGraphics = guiGraphics,
                 font = font,
-                text = hintText,
-                centerX = radialCenterX,
-                centerY = hintCenterY,
-                scale = if (width < 520) 0.72f else 0.80f,
+                text = clippedHint,
+                centerX = pillX + pillW * 0.5f,
+                centerY = pillY + pillH * 0.5f,
+                scale = hintScale,
                 color = UiTheme.TEXT_SECONDARY,
-                shadow = true
+                shadow = false
             )
         }
 
@@ -2503,7 +2555,7 @@ class RadialKeybindScreen(
             // Subtle progress bar at bottom of drag card when charging Hold-to-Group (< 400ms)
             if (!drag.isSatellite && !isHoldToGroupReady && holdToGroupProgress > 0.05f) {
                 val barW = ((cardW - padX * 2) * holdToGroupProgress).roundToInt().coerceAtLeast(2)
-                guiGraphics.fill(cardX + padX, cardY + cardH - 3, cardX + padX + barW, cardY + cardH - 2, UiTheme.EMERALD_BRIGHT)
+                ModernUiRenderer.drawRoundedRect(guiGraphics, cardX + padX, cardY + cardH - 3, barW, 2, 1.0f, UiTheme.EMERALD_BRIGHT)
             }
         }
         guiGraphics.flush()
@@ -2555,8 +2607,8 @@ class RadialKeybindScreen(
                 startColor = mainAccent,
                 endColor = satAccent
             )
-            guiGraphics.fill((bx1 - 1).toInt(), (by1 - 1).toInt(), (bx1 + 2).toInt(), (by1 + 2).toInt(), mainAccent)
-            guiGraphics.fill((bx2 - 1).toInt(), (by2 - 1).toInt(), (bx2 + 2).toInt(), (by2 + 2).toInt(), satAccent)
+            RadialRenderUtils.drawSmoothCircle(guiGraphics, bx1, by1, 2.0f, mainAccent)
+            RadialRenderUtils.drawSmoothCircle(guiGraphics, bx2, by2, 2.0f, satAccent)
         }
 
         // Soft ambient drop shadow behind satellite wheel
@@ -2800,15 +2852,14 @@ class RadialKeybindScreen(
         } else {
             0xFFE9D5FF.toInt()
         }
-        RadialRenderUtils.drawScaledCenteredComponent(
+        RadialRenderUtils.drawCrispShadowedCenteredComponent(
             guiGraphics = guiGraphics,
             font = font,
             component = Component.literal(hubText).withStyle(ChatFormatting.BOLD),
             centerX = satCenterX,
             centerY = satCenterY,
             scale = hubScale,
-            color = hubTextColor,
-            shadow = true
+            color = hubTextColor
         )
         if (satCenterInteractive) {
             val countLabel = "x${satelliteCenterIgnoredBindings.size}"
@@ -2924,62 +2975,107 @@ class RadialKeybindScreen(
                 else -> 0xFFE2E8F0.toInt()
             }
             if (lines.size == 1) {
-                RadialRenderUtils.drawScaledCenteredText(
-                    guiGraphics = guiGraphics,
-                    font = font,
-                    text = lines[0],
-                    centerX = lx.toFloat(),
-                    centerY = curY + lineH * 0.5f,
-                    scale = titleScale,
-                    color = textColor,
-                    shadow = !isDragSource
-                )
+                if (!isDragSource) {
+                    RadialRenderUtils.drawCrispShadowedCenteredText(
+                        guiGraphics = guiGraphics,
+                        font = font,
+                        text = lines[0],
+                        centerX = lx.toFloat(),
+                        centerY = curY + lineH * 0.5f,
+                        scale = titleScale,
+                        color = textColor
+                    )
+                } else {
+                    RadialRenderUtils.drawScaledCenteredText(
+                        guiGraphics = guiGraphics,
+                        font = font,
+                        text = lines[0],
+                        centerX = lx.toFloat(),
+                        centerY = curY + lineH * 0.5f,
+                        scale = titleScale,
+                        color = textColor,
+                        shadow = false
+                    )
+                }
             } else if (lines.size >= 2) {
-                RadialRenderUtils.drawScaledCenteredText(
-                    guiGraphics = guiGraphics,
-                    font = font,
-                    text = lines[0],
-                    centerX = lx.toFloat(),
-                    centerY = curY + lineH * 0.5f,
-                    scale = titleScale,
-                    color = textColor,
-                    shadow = !isDragSource
-                )
-                RadialRenderUtils.drawScaledCenteredText(
-                    guiGraphics = guiGraphics,
-                    font = font,
-                    text = lines[1],
-                    centerX = lx.toFloat(),
-                    centerY = curY + lineH * 1.5f + lineGap,
-                    scale = titleScale,
-                    color = textColor,
-                    shadow = !isDragSource
-                )
+                if (!isDragSource) {
+                    RadialRenderUtils.drawCrispShadowedCenteredText(
+                        guiGraphics = guiGraphics,
+                        font = font,
+                        text = lines[0],
+                        centerX = lx.toFloat(),
+                        centerY = curY + lineH * 0.5f,
+                        scale = titleScale,
+                        color = textColor
+                    )
+                    RadialRenderUtils.drawCrispShadowedCenteredText(
+                        guiGraphics = guiGraphics,
+                        font = font,
+                        text = lines[1],
+                        centerX = lx.toFloat(),
+                        centerY = curY + lineH * 1.5f + lineGap,
+                        scale = titleScale,
+                        color = textColor
+                    )
+                } else {
+                    RadialRenderUtils.drawScaledCenteredText(
+                        guiGraphics = guiGraphics,
+                        font = font,
+                        text = lines[0],
+                        centerX = lx.toFloat(),
+                        centerY = curY + lineH * 0.5f,
+                        scale = titleScale,
+                        color = textColor,
+                        shadow = false
+                    )
+                    RadialRenderUtils.drawScaledCenteredText(
+                        guiGraphics = guiGraphics,
+                        font = font,
+                        text = lines[1],
+                        centerX = lx.toFloat(),
+                        centerY = curY + lineH * 1.5f + lineGap,
+                        scale = titleScale,
+                        color = textColor,
+                        shadow = false
+                    )
+                }
             }
             curY += textBlockH + gapTextToBadge
 
-            RadialRenderUtils.drawScaledCenteredText(
-                guiGraphics = guiGraphics,
-                font = font,
-                text = keyBadgeRaw,
-                centerX = lx.toFloat(),
-                centerY = curY + badgeH * 0.5f,
-                scale = keyBadgeScale,
-                color = if (isDragSource) 0x5594A3B8 else if (isHovered) 0xFFF3E8FF.toInt() else 0xFFD8B4FE.toInt(),
-                shadow = !isDragSource
-            )
+            val keyBadgeCol = if (isDragSource) 0x5594A3B8 else if (isHovered) 0xFFF3E8FF.toInt() else 0xFFD8B4FE.toInt()
+            if (!isDragSource) {
+                RadialRenderUtils.drawCrispShadowedCenteredText(
+                    guiGraphics = guiGraphics,
+                    font = font,
+                    text = keyBadgeRaw,
+                    centerX = lx.toFloat(),
+                    centerY = curY + badgeH * 0.5f,
+                    scale = keyBadgeScale,
+                    color = keyBadgeCol
+                )
+            } else {
+                RadialRenderUtils.drawScaledCenteredText(
+                    guiGraphics = guiGraphics,
+                    font = font,
+                    text = keyBadgeRaw,
+                    centerX = lx.toFloat(),
+                    centerY = curY + badgeH * 0.5f,
+                    scale = keyBadgeScale,
+                    color = keyBadgeCol,
+                    shadow = false
+                )
+            }
 
             if (isIgnored && !isDragSource) {
                 curY += badgeH + gapBadgeToIgnored
-                RadialRenderUtils.drawScaledCenteredText(
+                RadialRenderUtils.drawCrispShadowedCenteredText(
                     guiGraphics = guiGraphics,
                     font = font,
                     text = ignoredTag,
                     centerX = lx.toFloat(),
                     centerY = curY + ignoredH * 0.5f,
                     scale = ignoredScale,
-                    color = 0xFFFBBF24.toInt(),
-                    shadow = true
+                    color = 0xFFFBBF24.toInt()
                 )
             }
 
@@ -2995,15 +3091,13 @@ class RadialKeybindScreen(
                 } else {
                     ModernUiRenderer.withAlpha(UiTheme.PURPLE_BRIGHT, 0.78f)
                 }
-                RadialRenderUtils.drawScaledCenteredText(
+                ModernUiIcons.drawTintedIcon(
                     guiGraphics = guiGraphics,
-                    font = font,
-                    text = "✥",
+                    texture = ModernUiIcons.GRIP,
                     centerX = hx.toFloat(),
                     centerY = hy.toFloat(),
-                    scale = 0.54f,
-                    color = handleColor,
-                    shadow = false
+                    size = 7.5f,
+                    tintArgb = handleColor
                 )
             }
         }
@@ -3058,27 +3152,25 @@ class RadialKeybindScreen(
                 button = conflictedKey.value,
                 fallbackDisplayLabel = conflictedKey.displayLabel
             )
-            RadialRenderUtils.drawScaledCenteredComponent(
+            RadialRenderUtils.drawCrispShadowedCenteredComponent(
                 guiGraphics = guiGraphics,
                 font = font,
                 component = Component.literal(shortMouseLabel).withStyle(ChatFormatting.BOLD),
                 centerX = radialCenterX,
                 centerY = iconCenterY + iconSize * 0.5f + 5.5f,
                 scale = 0.72f * hubScaleFactor,
-                color = labelColor,
-                shadow = true
+                color = labelColor
             )
             if (subtitle != null) {
                 val clippedSub = RadialRenderUtils.ellipsize(font, subtitle, (curInner * 1.5f).toInt())
-                RadialRenderUtils.drawScaledCenteredText(
+                RadialRenderUtils.drawCrispShadowedCenteredText(
                     guiGraphics = guiGraphics,
                     font = font,
                     text = clippedSub,
                     centerX = radialCenterX,
                     centerY = radialCenterY + curInner * 0.56f,
                     scale = 0.56f,
-                    color = subtitleColor,
-                    shadow = true
+                    color = subtitleColor
                 )
             }
         } else {
@@ -3104,29 +3196,27 @@ class RadialKeybindScreen(
             )
 
             val finalKeyScale = min(keyScale, (capW - 6f).coerceAtLeast(10f) / rawKeyWidth.toFloat()).coerceAtLeast(0.52f)
-            RadialRenderUtils.drawScaledCenteredComponent(
+            RadialRenderUtils.drawCrispShadowedCenteredComponent(
                 guiGraphics = guiGraphics,
                 font = font,
                 component = boldKeyComp,
                 centerX = radialCenterX,
                 centerY = keyCenterY - 1.0f,
                 scale = finalKeyScale,
-                color = labelColor,
-                shadow = true
+                color = labelColor
             )
 
             if (subtitle != null) {
                 val clippedSub = RadialRenderUtils.ellipsize(font, subtitle, (curInner * 1.58f).toInt())
                 val subY = min(radialCenterY + curInner - 5.5f, max(keyCenterY + capH * 0.5f + 5.0f, radialCenterY + 11.5f))
-                RadialRenderUtils.drawScaledCenteredText(
+                RadialRenderUtils.drawCrispShadowedCenteredText(
                     guiGraphics = guiGraphics,
                     font = font,
                     text = clippedSub,
                     centerX = radialCenterX,
                     centerY = subY,
                     scale = 0.62f,
-                    color = subtitleColor,
-                    shadow = true
+                    color = subtitleColor
                 )
             }
         }
@@ -3195,26 +3285,28 @@ class RadialKeybindScreen(
         ).string
         val themesLabel = Component.translatable("easykeybind.radial.themes.btn").string
 
-        var pad = 16
+        var pad = 34
+        val switchW = 20
+        val switchH = 10
         var freeLookW = (font.width(freeLookLabel) * scale).roundToInt() + pad
         var rememberW = (font.width(rememberLabel) * scale).roundToInt() + pad
         var smartRulesW = (font.width(smartRulesLabel) * scale).roundToInt() + pad
         var editLayoutW = (font.width(editLayoutLabel) * scale).roundToInt() + pad
         var ignoredW = (font.width(ignoredLabel) * scale).roundToInt() + pad
-        var themesW = (font.width(themesLabel) * scale).roundToInt() + pad + 10
+        var themesW = (font.width(themesLabel) * scale).roundToInt() + 26
 
         var col1W = max(max(freeLookW, rememberW), ignoredW)
         var col0W = max(max(smartRulesW, editLayoutW), themesW)
         val reservedRightEdge = topCardRight ?: ((width + min(260, (width * 0.54f).toInt().coerceAtLeast(180))) / 2)
         if (width - marginR - col1W - colGap - col0W < reservedRightEdge + 4) {
             scale = 0.66f
-            pad = 12
+            pad = 29
             freeLookW = (font.width(freeLookLabel) * scale).roundToInt() + pad
             rememberW = (font.width(rememberLabel) * scale).roundToInt() + pad
             smartRulesW = (font.width(smartRulesLabel) * scale).roundToInt() + pad
             editLayoutW = (font.width(editLayoutLabel) * scale).roundToInt() + pad
             ignoredW = (font.width(ignoredLabel) * scale).roundToInt() + pad
-            themesW = (font.width(themesLabel) * scale).roundToInt() + pad + 10
+            themesW = (font.width(themesLabel) * scale).roundToInt() + 22
             col1W = max(max(freeLookW, rememberW), ignoredW)
             col0W = max(max(smartRulesW, editLayoutW), themesW)
         }
@@ -3328,99 +3420,83 @@ class RadialKeybindScreen(
         guiGraphics.flush()
         guiGraphics.pose().pushPose()
         guiGraphics.pose().translate(0f, 0f, 220f)
+        fun drawTogglePill(
+            key: String,
+            px: Int,
+            py: Int,
+            pw: Int,
+            fill: Int,
+            border: Int,
+            txt: Int,
+            label: String,
+            enabled: Boolean,
+            hoverT: Float,
+            onColor: Int
+        ) {
+            ModernUiRenderer.drawFloatingPanel(
+                guiGraphics, px, py, pw, bh, UiTheme.RADIUS_PILL,
+                fill, border, shadowSpread = 4f, shadowAlpha = 0.25f, topHighlight = false
+            )
+            val sx = px + pw - switchW - 5
+            val sy = py + (bh - switchH) / 2
+            val textAreaW = sx - px - 6
+            val clipped = RadialRenderUtils.ellipsize(font, label, (textAreaW / scale).roundToInt().coerceAtLeast(12))
+            RadialRenderUtils.drawScaledCenteredText(
+                guiGraphics = guiGraphics,
+                font = font,
+                text = clipped,
+                centerX = px + 4 + textAreaW * 0.5f,
+                centerY = py + bh * 0.5f,
+                scale = scale,
+                color = txt,
+                shadow = false
+            )
+            ModernUiRenderer.drawModernSwitch(
+                guiGraphics = guiGraphics,
+                x = sx,
+                y = sy,
+                width = switchW,
+                height = switchH,
+                enabled = enabled,
+                animT = switchAnimator.step(key, enabled, dt),
+                hoverT = hoverT,
+                onColor = onColor
+            )
+        }
+
         // Row 1 Right: Free Look
-        ModernUiRenderer.drawFloatingPanel(
-            guiGraphics, col1X, row1Y, col1W, bh, UiTheme.RADIUS_PILL,
-            freeLookFill, freeLookBorder, shadowSpread = 5f, shadowAlpha = 0.28f, topHighlight = false
-        )
-        RadialRenderUtils.drawScaledCenteredText(
-            guiGraphics = guiGraphics,
-            font = font,
-            text = freeLookLabel,
-            centerX = col1X + col1W * 0.5f,
-            centerY = row1Y + bh * 0.5f + 0.3f,
-            scale = scale,
-            color = freeLookTxt,
-            shadow = false
-        )
+        drawTogglePill("sw_free_look", col1X, row1Y, col1W, freeLookFill, freeLookBorder, freeLookTxt, freeLookLabel, freeLookEnabled, freeLookHoverT, UiTheme.AMBER_ACCENT)
         // Row 2 Right: Remember Choice
-        ModernUiRenderer.drawFloatingPanel(
-            guiGraphics, col1X, row2Y, col1W, bh, UiTheme.RADIUS_PILL,
-            rememberFill, rememberBorder, shadowSpread = 5f, shadowAlpha = 0.28f, topHighlight = false
-        )
-        RadialRenderUtils.drawScaledCenteredText(
-            guiGraphics = guiGraphics,
-            font = font,
-            text = rememberLabel,
-            centerX = col1X + col1W * 0.5f,
-            centerY = row2Y + bh * 0.5f + 0.3f,
-            scale = scale,
-            color = rememberTxt,
-            shadow = false
-        )
+        drawTogglePill("sw_remember", col1X, row2Y, col1W, rememberFill, rememberBorder, rememberTxt, rememberLabel, rememberEnabled, rememberHoverT, UiTheme.TEAL_ACCENT)
         // Row 1 Left: Smart Rules
-        ModernUiRenderer.drawFloatingPanel(
-            guiGraphics, col0X, row1Y, col0W, bh, UiTheme.RADIUS_PILL,
-            smartFill, smartBorder, shadowSpread = 5f, shadowAlpha = 0.28f, topHighlight = false
-        )
-        RadialRenderUtils.drawScaledCenteredText(
-            guiGraphics = guiGraphics,
-            font = font,
-            text = smartRulesLabel,
-            centerX = col0X + col0W * 0.5f,
-            centerY = row1Y + bh * 0.5f + 0.3f,
-            scale = scale,
-            color = smartTxt,
-            shadow = false
-        )
+        drawTogglePill("sw_smart_rules", col0X, row1Y, col0W, smartFill, smartBorder, smartTxt, smartRulesLabel, smartRulesEnabled, smartHoverT, UiTheme.SWITCH_ON)
         // Row 2 Left: Edit Layout
-        ModernUiRenderer.drawFloatingPanel(
-            guiGraphics, col0X, row2Y, col0W, bh, UiTheme.RADIUS_PILL,
-            editFill, editBorder, shadowSpread = 5f, shadowAlpha = 0.28f, topHighlight = false
-        )
-        RadialRenderUtils.drawScaledCenteredText(
-            guiGraphics = guiGraphics,
-            font = font,
-            text = editLayoutLabel,
-            centerX = col0X + col0W * 0.5f,
-            centerY = row2Y + bh * 0.5f + 0.3f,
-            scale = scale,
-            color = editTxt,
-            shadow = false
-        )
+        drawTogglePill("sw_edit_layout", col0X, row2Y, col0W, editFill, editBorder, editTxt, editLayoutLabel, isLayoutEditMode, editHoverT, UiTheme.PURPLE_BRIGHT)
         // Row 3 Left: Themes
         ModernUiRenderer.drawFloatingPanel(
             guiGraphics, col0X, row3Y, col0W, bh, UiTheme.RADIUS_PILL,
-            themesFill, themesBorder, shadowSpread = 5f, shadowAlpha = 0.28f, topHighlight = false
+            themesFill, themesBorder, shadowSpread = 4f, shadowAlpha = 0.25f, topHighlight = false
         )
-        val dotX = col0X + 6
-        val dotY = row3Y + (bh - 6) / 2
-        ModernUiRenderer.drawRoundedRect(guiGraphics, dotX, dotY, 6, 6, 2.5f, UiTheme.CYAN_ACCENT)
+        ModernUiIcons.drawTintedIcon(
+            guiGraphics = guiGraphics,
+            texture = ModernUiIcons.PALETTE,
+            centerX = col0X + 10.5f,
+            centerY = row3Y + bh * 0.5f,
+            size = 9.5f,
+            tintArgb = themesTxt
+        )
         RadialRenderUtils.drawScaledCenteredText(
             guiGraphics = guiGraphics,
             font = font,
             text = themesLabel,
-            centerX = col0X + 8 + (col0W - 8) * 0.5f,
-            centerY = row3Y + bh * 0.5f + 0.3f,
+            centerX = col0X + 12 + (col0W - 14) * 0.5f,
+            centerY = row3Y + bh * 0.5f,
             scale = scale,
             color = themesTxt,
             shadow = false
         )
         // Row 3 Right: Ignored Filter
-        ModernUiRenderer.drawFloatingPanel(
-            guiGraphics, col1X, row3Y, col1W, bh, UiTheme.RADIUS_PILL,
-            ignoredFill, ignoredBorder, shadowSpread = 5f, shadowAlpha = 0.28f, topHighlight = false
-        )
-        RadialRenderUtils.drawScaledCenteredText(
-            guiGraphics = guiGraphics,
-            font = font,
-            text = ignoredLabel,
-            centerX = col1X + col1W * 0.5f,
-            centerY = row3Y + bh * 0.5f + 0.3f,
-            scale = scale,
-            color = ignoredTxt,
-            shadow = false
-        )
+        drawTogglePill("sw_ignored", col1X, row3Y, col1W, ignoredFill, ignoredBorder, ignoredTxt, ignoredLabel, showIgnoredOnly, ignoredHoverT, UiTheme.RED_ACCENT)
         guiGraphics.flush()
         guiGraphics.pose().popPose()
     }
@@ -3935,9 +4011,12 @@ class RadialKeybindScreen(
         }
         guiGraphics.drawString(font, Component.literal(headerTitle).withStyle(ChatFormatting.BOLD), tx, ty, headerColor, false)
         ty += 11
-        guiGraphics.fill(
-            tx, ty, tx + innerW, ty + 1,
-            when {
+        ModernUiRenderer.drawDivider(
+            guiGraphics = guiGraphics,
+            x = tx,
+            y = ty,
+            w = innerW,
+            color = when {
                 freeLookEnabled -> ModernUiRenderer.withAlpha(UiTheme.AMBER_ACCENT, 0.35f)
                 slice.isGroup -> ModernUiRenderer.withAlpha(UiTheme.PURPLE_BRIGHT, 0.35f)
                 else -> UiTheme.DIVIDER
@@ -4096,12 +4175,12 @@ class RadialKeybindScreen(
             false
         )
         ty += 11
-        guiGraphics.fill(
-            tx,
-            ty,
-            tx + innerW,
-            ty + 1,
-            ModernUiRenderer.withAlpha(if (freeLookEnabled) UiTheme.AMBER_ACCENT else UiTheme.GOLD_ACCENT, 0.40f)
+        ModernUiRenderer.drawDivider(
+            guiGraphics = guiGraphics,
+            x = tx,
+            y = ty,
+            w = innerW,
+            color = ModernUiRenderer.withAlpha(if (freeLookEnabled) UiTheme.AMBER_ACCENT else UiTheme.GOLD_ACCENT, 0.40f)
         )
         ty += 5
 

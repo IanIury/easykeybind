@@ -18,13 +18,13 @@ object BuiltInThemes {
         displayName = "Modern Dark",
         accentColor = 0xFF38BDF8.toInt(),
         secondaryColor = 0xFFA855F7.toInt(),
-        panelBgColor = 0xFF0D1117.toInt(),
-        panelOpacity = 0.80f,
+        panelBgColor = 0xFF111622.toInt(),
+        panelOpacity = 0.90f,
         borderColor = 0xFFFFFFFF.toInt(),
-        borderAlpha = 0.14f,
+        borderAlpha = 0.16f,
         borderStyle = ThemeBorderStyle.THIN,
         textColor = 0xFFF8FAFC.toInt(),
-        mutedTextColor = 0xFF8B98AC.toInt(),
+        mutedTextColor = 0xFF94A3B8.toInt(),
         radialQualitySegments = 160,
         pulseAnimation = true,
         particleEffect = ThemeParticleEffect.NONE,
@@ -156,7 +156,7 @@ object BuiltInThemes {
     )
 
     val BG_TINT_SWATCHES: List<Int> = listOf(
-        0xFF0D1117.toInt(), // Modern Dark
+        0xFF111622.toInt(), // Modern Dark
         0xFF1A0F16.toInt(), // Cherry Dark
         0xFF061218.toInt(), // Abyssal Sculk
         0xFF10091D.toInt(), // End Obsidian

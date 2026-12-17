@@ -22,6 +22,8 @@ import net.neoforged.neoforge.client.gui.IConfigScreenFactory
 import net.neoforged.neoforge.client.settings.KeyConflictContext
 import net.neoforged.neoforge.client.settings.KeyModifier
 import org.ian.easykeybind.EasyKeybind
+import org.ian.easykeybind.client.ui.ModernUiRenderer
+import org.ian.easykeybind.client.ui.UiTheme
 import org.ian.easykeybind.client.ui.VisualKeybindManagerScreen
 import org.lwjgl.opengl.GL11
 import thedarkcolour.kotlinforforge.neoforge.forge.LOADING_CONTEXT
@@ -148,6 +150,9 @@ object ClientPlatformAdapter {
         },
         DEFAULT_NARRATION
     ) {
+        private val frameTimer = ModernUiRenderer.FrameTimer()
+        private val hoverAnimator = ModernUiRenderer.HoverAnimator(speed = 18f)
+
         init {
             tooltip = Tooltip.create(tooltipComponent)
         }
@@ -171,8 +176,34 @@ object ClientPlatformAdapter {
                 return
             }
 
+            val dt = frameTimer.nextDeltaSeconds()
+            val hoverT = hoverAnimator.step("controls_btn", active && isHovered, dt)
+
             guiGraphics.enableScissor(optionsList.x, optionsList.y, optionsList.right, optionsList.bottom)
-            super.renderWidget(guiGraphics, mouseX, mouseY, partialTick)
+
+            val fill = if (!active) {
+                0x99111622.toInt()
+            } else {
+                ModernUiRenderer.lerpColor(hoverT, UiTheme.CARD_BG, UiTheme.CARD_BG_HOVER)
+            }
+            val border = if (!active) {
+                UiTheme.PANEL_BORDER_SUBTLE
+            } else {
+                ModernUiRenderer.lerpColor(hoverT, UiTheme.PANEL_BORDER, UiTheme.CYAN_ACCENT)
+            }
+            ModernUiRenderer.drawRoundedBox(
+                guiGraphics = guiGraphics,
+                x = x.toFloat(),
+                y = y.toFloat(),
+                w = width.toFloat(),
+                h = height.toFloat(),
+                radius = UiTheme.RADIUS_BUTTON,
+                fillColor = fill,
+                borderThickness = if (isHovered && active) 1.25f else 1.0f,
+                borderColor = border,
+                glowSpread = if (active && hoverT > 0.05f) 2.5f * hoverT else 0f,
+                glowColor = if (active && hoverT > 0.05f) ModernUiRenderer.withAlpha(UiTheme.CYAN_ACCENT, 0.25f * hoverT) else 0
+            )
 
             guiGraphics.flush()
             val iconSize = 14
@@ -193,6 +224,9 @@ object ClientPlatformAdapter {
             guiGraphics.blit(ICON_TEXTURE, iconX, iconY, iconSize, iconSize, 0f, 0f, 1, 1, 1, 1)
             guiGraphics.flush()
             guiGraphics.setColor(1f, 1f, 1f, 1f)
+            RenderSystem.setShaderColor(1f, 1f, 1f, 1f)
+            RenderSystem.enableBlend()
+            RenderSystem.defaultBlendFunc()
             guiGraphics.disableScissor()
         }
 

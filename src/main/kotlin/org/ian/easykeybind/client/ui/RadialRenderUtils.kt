@@ -344,6 +344,18 @@ object RadialRenderUtils {
         RenderSystem.enableCull()
     }
 
+    fun drawSmoothLine(
+        guiGraphics: GuiGraphics,
+        x1: Float,
+        y1: Float,
+        x2: Float,
+        y2: Float,
+        thickness: Float,
+        color: Int
+    ) {
+        drawSmoothSegment(guiGraphics, x1, y1, x2, y2, thickness, color, color)
+    }
+
     private fun drawStripBand(
         matrix: org.joml.Matrix4f,
         centerX: Float,
@@ -524,6 +536,9 @@ object RadialRenderUtils {
         )
         guiGraphics.flush()
         guiGraphics.setColor(1f, 1f, 1f, 1f)
+        RenderSystem.setShaderColor(1f, 1f, 1f, 1f)
+        RenderSystem.enableBlend()
+        RenderSystem.defaultBlendFunc()
     }
 
     fun drawScaledCenteredText(
@@ -534,14 +549,18 @@ object RadialRenderUtils {
         centerY: Float,
         scale: Float,
         color: Int,
-        shadow: Boolean = true
+        shadow: Boolean = false
     ) {
+        val sx = centerX.roundToInt().toFloat()
+        val sy = centerY.roundToInt().toFloat()
         val pose = guiGraphics.pose()
         pose.pushPose()
-        pose.translate(centerX, centerY, 0f)
+        pose.translate(sx, sy, 0f)
         pose.scale(scale, scale, 1f)
         val w = font.width(text)
-        guiGraphics.drawString(font, text, -w / 2f, -font.lineHeight / 2f, color, shadow)
+        val drawX = (-w / 2f).roundToInt().toFloat()
+        val drawY = (-font.lineHeight / 2f).roundToInt().toFloat()
+        guiGraphics.drawString(font, text, drawX, drawY, color, shadow)
         pose.popPose()
     }
 
@@ -553,14 +572,76 @@ object RadialRenderUtils {
         centerY: Float,
         scale: Float,
         color: Int,
-        shadow: Boolean = true
+        shadow: Boolean = false
     ) {
+        val sx = centerX.roundToInt().toFloat()
+        val sy = centerY.roundToInt().toFloat()
         val pose = guiGraphics.pose()
         pose.pushPose()
-        pose.translate(centerX, centerY, 0f)
+        pose.translate(sx, sy, 0f)
         pose.scale(scale, scale, 1f)
         val w = font.width(component)
-        guiGraphics.drawString(font, component.visualOrderText, -w / 2f, -font.lineHeight / 2f, color, shadow)
+        val drawX = (-w / 2f).roundToInt().toFloat()
+        val drawY = (-font.lineHeight / 2f).roundToInt().toFloat()
+        guiGraphics.drawString(font, component.visualOrderText, drawX, drawY, color, shadow)
+        pose.popPose()
+    }
+
+    /**
+     * Renders crisp centered text over open 3D world geometry with a subtle soft `0.5px` `#44000000`
+     * shadow instead of vanilla Minecraft's heavy 1px offset shadow.
+     */
+    fun drawCrispShadowedCenteredText(
+        guiGraphics: GuiGraphics,
+        font: Font,
+        text: String,
+        centerX: Float,
+        centerY: Float,
+        scale: Float,
+        color: Int
+    ) {
+        val sx = centerX.roundToInt().toFloat()
+        val sy = centerY.roundToInt().toFloat()
+        val textAlpha = ((color ushr 24) and 0xFF) / 255f
+        val shadowAlpha = (0x44 * textAlpha).roundToInt().coerceIn(0, 255) shl 24
+        val w = font.width(text)
+        val drawX = (-w / 2f).roundToInt().toFloat()
+        val drawY = (-font.lineHeight / 2f).roundToInt().toFloat()
+        val pose = guiGraphics.pose()
+        pose.pushPose()
+        pose.translate(sx, sy, 0f)
+        pose.scale(scale, scale, 1f)
+        if (shadowAlpha != 0) {
+            guiGraphics.drawString(font, text, drawX + 0.5f, drawY + 0.5f, shadowAlpha, false)
+        }
+        guiGraphics.drawString(font, text, drawX, drawY, color, false)
+        pose.popPose()
+    }
+
+    fun drawCrispShadowedCenteredComponent(
+        guiGraphics: GuiGraphics,
+        font: Font,
+        component: net.minecraft.network.chat.Component,
+        centerX: Float,
+        centerY: Float,
+        scale: Float,
+        color: Int
+    ) {
+        val sx = centerX.roundToInt().toFloat()
+        val sy = centerY.roundToInt().toFloat()
+        val textAlpha = ((color ushr 24) and 0xFF) / 255f
+        val shadowAlpha = (0x44 * textAlpha).roundToInt().coerceIn(0, 255) shl 24
+        val w = font.width(component)
+        val drawX = (-w / 2f).roundToInt().toFloat()
+        val drawY = (-font.lineHeight / 2f).roundToInt().toFloat()
+        val pose = guiGraphics.pose()
+        pose.pushPose()
+        pose.translate(sx, sy, 0f)
+        pose.scale(scale, scale, 1f)
+        if (shadowAlpha != 0) {
+            guiGraphics.drawString(font, component.visualOrderText, drawX + 0.5f, drawY + 0.5f, shadowAlpha, false)
+        }
+        guiGraphics.drawString(font, component.visualOrderText, drawX, drawY, color, false)
         pose.popPose()
     }
 
@@ -798,16 +879,19 @@ object RadialRenderUtils {
         val bodyBase = if (mouseButton >= 5) activeFill else bodyFill
         ModernUiRenderer.drawRoundedRect(guiGraphics, x, y, w, h, outerR, bodyBase)
 
-        // Top button highlights (clipped cleanly inside rounded top)
+        // Top button highlights using anti-aliased rounded sectors inside upper cap
+        val btnH = (splitY - y - 1).coerceAtLeast(3)
+        val halfBtnW = ((w - 4) * 0.5f).coerceAtLeast(3f)
+        val innerR = min(outerR - 1f, halfBtnW * 0.45f).coerceAtLeast(1.5f)
         val lmbFill = if (mouseButton == 0) activeFill else passiveBtnFill
-        guiGraphics.fill(x + 2, y + 1, midX, splitY, lmbFill)
+        ModernUiRenderer.drawRoundedRect(guiGraphics, x + 1.5f, y + 1.5f, halfBtnW, btnH.toFloat(), innerR, lmbFill)
 
         val rmbFill = if (mouseButton == 1) activeFill else passiveBtnFill
-        guiGraphics.fill(midX, y + 1, x + w - 2, splitY, rmbFill)
+        ModernUiRenderer.drawRoundedRect(guiGraphics, midX + 0.5f, y + 1.5f, halfBtnW, btnH.toFloat(), innerR, rmbFill)
 
-        // Button separator lines + smooth rounded outer border
-        guiGraphics.fill(x + 1, splitY, x + w - 1, splitY + 1, dividerColor)
-        guiGraphics.fill(midX, y + 1, midX + 1, splitY, dividerColor)
+        // Crisp anti-aliased button separator lines + rounded outer border
+        drawSmoothLine(guiGraphics, x + 1f, splitY.toFloat(), x + w - 1f, splitY.toFloat(), 1.0f, dividerColor)
+        drawSmoothLine(guiGraphics, midX.toFloat(), y + 1f, midX.toFloat(), splitY.toFloat(), 1.0f, dividerColor)
         ModernUiRenderer.drawRoundedOutline(guiGraphics, x, y, w, h, outerR, 1.0f + 0.4f * clampedT, borderColor)
 
         // Center scroll wheel (button == 2)
